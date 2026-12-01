@@ -77,6 +77,7 @@ def plan(config):
 
 
 def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=None):
+    from . import cli_events
     cfg = validate_config(config)
     if preflight_only:
         cfg["mode"] = "smoke"
@@ -95,10 +96,12 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         launcher(args, log, deadline - time.monotonic())
 
     try:
+        cli_events.stage("environment")
         data, manifest, indices = inputs(cfg)
         sources = source_inventory()
         reference = read_reference(cfg["baseline_ref"]) if cfg["mode"] == "search" else None
         if reference:
+            cli_events.stage("reference")
             check_reference(cfg, reference, sources, indices)
         python = Path(cfg["environment"]) / "venv/bin/python"
         if not python.is_file():
@@ -213,6 +216,7 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
             launch_group(group, group_index)
         state["status"] = "completed"
     except BaseException as error:
+        cli_events.failure(error)
         state.update(status="timeout" if isinstance(error, TimeoutError) else "failed", error_type=type(error).__name__)
         if isinstance(error, ReferenceMismatch):
             state["diagnostic_code"] = error.code
@@ -221,15 +225,18 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         write(directory / "status.json", state)
         if (directory / "resolved_run.json").exists():
             try:
+                cli_events.stage("report")
                 from .v4_report import build
                 summary = build(directory)
                 if state["status"] == "completed":
                     state["status"] = summary["status"]
                 write(directory / "status.json", state)
             except Exception as error:
+                cli_events.failure(error)
                 state["report_error_type"] = type(error).__name__
                 if state["status"] == "completed":
                     state["status"] = "failed"
                 write(directory / "status.json", state)
+        cli_events.stage("archive")
         finish_archive(directory, state, directory / "status.json")
     return state

@@ -7,13 +7,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import zipfile
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-from .jsonl_process import PersistentJSONLRunner
-from .rules import select_rules
+from .jsonl_process import PersistentJSONLRunner, drain_diagnostics
 
 
 class CheckoutRequired(ValueError):
@@ -40,37 +41,55 @@ def module(name: str) -> Any:
     return importlib.import_module("u1_benchmark." + name)
 
 
+def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
+    """Read the declared SDK config, never instantiate its model or preparer."""
+    from .rules import rule_features
+
+    source = spec["sdk_assets"]["config"]
+    path = module("v4_preparation").source_path(source, [source["file"]])
+    path = path if path.is_file() else path / source["file"]
+    config = read_document(str(path))
+    if spec["adapter"] == "gliner":
+        source = spec["weights"]
+        filename = "encoder_config/config.json"
+        path = module("v4_preparation").source_path(source, [filename]) / filename
+        config = read_document(str(path))
+    return {
+        "rule_features": rule_features(config),
+        "source": {k: source[k] for k in ("repo", "revision", "file") if k in source},
+    }
+
+
 def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     if raw.get("candidate") is not None or raw.get("mode", "baseline") != "baseline":
         raise ValueError("plan --config requires a baseline-only U1 configuration")
     config = module("v4_config").validate_config(raw)
     family = config["baseline"]["adapter"]
-    task = (
-        {"hf_sequence_classification": "sequence_classification", "d3_decision": "system_one"}.get(
-            family
-        )
-        if isinstance(family, str)
-        else None
+    proposal = module("rule_capabilities").propose(
+        config["baseline"],
+        metadata["rule_features"],
+        config["comparison"],
+        config["batch_sizes_by_bucket"],
+        config["buckets"],
     )
-    if task is None:
+    if proposal is None:
         return {
             "plan_version": 2,
             "status": "needs_inference_contract",
             "missing": ["team_rule_capabilities"],
             "config": config,
         }
-    proposal = select_rules(
-        metadata["rule_features"], {"task": task, "runtime": "transformers", "device": "cuda"}
-    )
     candidate = deepcopy(config["baseline"])
     candidate["execution"]["rules"] = proposal["rules"]
+    if family == "halo" and "c7" in proposal["rules"]:
+        candidate["execution"]["linear_attention"] = "fla"
     checked = module("v4_config").validate_config(
         {**config, "mode": "smoke", "candidate": candidate}
     )
     checked["mode"] = "search"
     return {
         "plan_version": 2,
-        "status": "unverified",
+        "status": "unverified" if proposal["rules"] else "no_applicable_rules",
         "config": checked,
         "rules": proposal,
         "comparison_design": "unpaired_reference",
@@ -78,18 +97,54 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_plan(document: dict[str, Any]) -> dict[str, Any]:
+def validate_plan(document: dict[str, Any], *, for_eval: bool = True) -> dict[str, Any]:
     if document.get("plan_version") != 2 or not isinstance(document.get("config"), dict):
         raise ValueError("eval requires a version 2 plan from plan --config")
     if document.get("status") == "needs_inference_contract":
         raise ValueError("Complete the native inference contract before eval")
+    if for_eval and document.get("status") == "no_applicable_rules":
+        raise ValueError("No applicable rules; eval would compare unchanged configurations")
     config = deepcopy(document["config"])
     if "candidate" not in config:
         raise ValueError("Plan must contain a complete candidate")
     config.pop("baseline_ref", None)
     config["mode"] = "smoke"
     config["pilot"] = False
-    return module("v4_config").validate_config(config)
+    checked = module("v4_config").validate_config(config)
+    declared = document.get("rules", {}).get("applicability")
+    if declared is not None:
+        caps = module("rule_capabilities")
+        spec = checked["candidate"]
+        cap = caps.capability(spec["adapter"])
+        if (
+            cap is None
+            or declared.get("adapter") != spec["adapter"]
+            or declared.get("target") != cap.target
+        ):
+            raise ValueError("Saved rule capability differs from adapter")
+        expected_cells = {
+            f"{bucket}x{size}"
+            for bucket, sizes in checked["batch_sizes_by_bucket"].items()
+            for size in sizes
+        }
+        if set(declared.get("cells", {})) != expected_cells:
+            raise ValueError("Saved rule scope has an incomplete grid")
+        for key, cell in declared.get("cells", {}).items():
+            bucket, size = key.rsplit("x", 1)
+            if (
+                bucket not in checked["buckets"]
+                or int(size) not in checked["batch_sizes_by_bucket"][bucket]
+            ):
+                raise ValueError("Saved rule scope differs from configured grid")
+            active, _ = caps.scope(
+                spec["adapter"],
+                spec["execution"].get("rules", []),
+                int(size),
+                checked["buckets"][bucket]["max"],
+            )
+            if active != cell["eligible"]:
+                raise ValueError("Saved rule scope differs from requested rules")
+    return checked
 
 
 def read_document(path: str) -> dict[str, Any]:
@@ -109,7 +164,7 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
     if document.get("execution", {}).get("version") == 2:
         result = deepcopy(document["execution"])
     else:
-        config = validate_plan(document)
+        config = validate_plan(document, for_eval=False)
         result = {
             "version": 2,
             "variant": config[variant],
@@ -159,7 +214,73 @@ def offline_report(source: str | Path) -> dict[str, Any]:
         return module("v4_report").build(root, save=False)
 
 
+def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]:
+    from .report_view import pick, report_summary, report_view
+
+    path = Path(source).expanduser().resolve()
+    identity: dict[str, Any] = {"status": "unavailable"}
+    artifacts: dict[str, Any] = {}
+    if path.exists():
+        with module("v4_evidence").reference_folder(path) as root:
+            for name in ("candidate/resolved_run.json", "resolved_run.json", "requested_plan.json"):
+                if (root / name).is_file():
+                    saved = read_document(str(root / name)).get("config", {})
+                    identity = {"status": "recorded", "variants": {}}
+                    for side in ("baseline", "candidate"):
+                        if side in saved:
+                            spec = saved[side]
+                            identity["variants"][side] = {
+                                "adapter": spec.get("adapter")
+                                if isinstance(spec.get("adapter"), str)
+                                else "external",
+                                "weights": pick(spec.get("weights"), "repo revision kind"),
+                                "requested_execution": pick(
+                                    spec.get("execution"),
+                                    "runtime dtype attention linear_attention",
+                                ),
+                            }
+                    identity["data"] = pick(saved.get("data"), "repo revision profile") or {
+                        "status": "unavailable_in_configuration"
+                    }
+                    break
+            observations: list[dict[str, Any]] = []
+            for job_file in sorted(root.rglob("jobs/*/job.json")):
+                result_file = job_file.with_name("result.json")
+                if not result_file.is_file():
+                    continue
+                job = read_document(str(job_file))
+                metadata = read_document(str(result_file)).get("metadata", {})
+                actual = pick(metadata, "backend_actual attention linear_attention dtype")
+                if actual:
+                    entry = {**pick(job, "variant bucket batch_size"), **actual}
+                    if entry not in observations:
+                        observations.append(entry)
+            identity["observed_execution"] = observations or {"status": "unavailable"}
+            members = set()
+            if path.is_file():
+                with zipfile.ZipFile(path) as archive:
+                    members = set(archive.namelist())
+            for name in (
+                "report.json",
+                "report.md",
+                "status.json",
+                "requested_plan.json",
+                "resolved_run.json",
+            ):
+                if (root / name).is_file() or name in members:
+                    artifacts[name] = (
+                        {"archive": str(path), "member": name}
+                        if path.is_file()
+                        else str(path / name)
+                    )
+            if path.is_dir() and Path(str(path) + ".zip").is_file():
+                artifacts["archive"] = str(path) + ".zip"
+    return report_summary(report_view(report, artifacts=artifacts, identity=identity))
+
+
 def evaluate(path: str, output: str, baseline_ref: str | None) -> dict[str, Any]:
+    events = module("cli_events")
+    events.stage("environment")
     document = read_document(path)
     cfg = validate_plan(document)
     root = checkout()
@@ -181,23 +302,54 @@ def evaluate(path: str, output: str, baseline_ref: str | None) -> dict[str, Any]
     with subprocess.Popen(
         command,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
         start_new_session=True,
         env=module("process").child_environment(),
     ) as process:
+        assert process.stderr is not None
+        diagnostics: list[dict[str, Any]] = []
+
+        def receive(record: dict[str, Any]) -> None:
+            safe = events.sanitize(record)
+            if safe and safe not in diagnostics:
+                diagnostics.append(safe)
+                if safe["kind"] == "warning":
+                    print(
+                        "guardrail-tuner: progress observation unavailable; run continues.",
+                        file=sys.stderr,
+                    )
+
+        reader = threading.Thread(
+            target=drain_diagnostics, args=(process.stderr, receive), daemon=True
+        )
+        reader.start()
         try:
             process.wait(timeout=cfg["timeout_seconds"])
-        except BaseException:
-            os.killpg(process.pid, signal.SIGTERM)
+        except BaseException as error:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise events.NativeFailure(events.error_record(error, phase="unknown")) from error
             raise
+        finally:
+            reader.join(timeout=2)
     report = destination / "report.json"
     if not report.is_file():
-        raise ValueError("Evaluation stopped before report; inspect the partial result directory")
+        errors = [d for d in diagnostics if d["kind"] == "error"]
+        if errors:
+            raise events.NativeFailure(errors[0])
+        raise events.NativeFailure(
+            events.error_record(code="worker_exit", phase="unknown", returncode=process.returncode)
+        )
     return read_document(str(report))
 
 
@@ -205,6 +357,7 @@ class NativeInference:
     def __init__(self, config: dict[str, Any]) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-")
         self.runner: PersistentJSONLRunner | None = None
+        self.diagnostics: list[dict[str, Any]] = []
         try:
             path = Path(self.temp.name) / "execution.json"
             write_document(path, config)
@@ -219,27 +372,51 @@ class NativeInference:
                 ],
                 config["timeout_seconds"],
                 env=module("process").child_environment(),
+                diagnostic_sink=self.diagnostics.append,
             )
             ready = self.runner.run({"operation": "load"})
             if ready.get("status") != "ready":
-                raise ValueError(
-                    "Native runtime initialization failed; verify its pinned environment"
-                )
+                raise module("cli_events").NativeFailure(ready.get("diagnostic", {}))
             self.metadata = ready.get("metadata", {})
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            try:
+                self.close()
+            except Exception:
+                pass
+            if self.diagnostics and not isinstance(error, module("cli_events").NativeFailure):
+                raise self.worker_failure() from error
             raise
+
+    def worker_failure(self) -> Any:
+        events = module("cli_events")
+        records = [events.sanitize(item) for item in self.diagnostics]
+        errors = [item for item in records if item and item["kind"] == "error"]
+        # A transport EOF must not replace the worker's known original exception.
+        primary = next(
+            (item for item in errors if item["error_type"] != "UnknownError"),
+            errors[-1] if errors else {},
+        )
+        return events.NativeFailure(primary)
 
     def predict(self, inputs: list[Any]) -> list[dict[str, Any]]:
         assert self.runner is not None
-        result = self.runner.run({"operation": "predict", "inputs": inputs})
+        try:
+            result = self.runner.run({"operation": "predict", "inputs": inputs})
+        except ValueError as error:
+            try:
+                self.close()
+            except Exception:
+                pass
+            if self.diagnostics:
+                raise self.worker_failure() from error
+            raise
         if result.get("status") != "passed":
-            self.close()
-            raise ValueError("Native inference failed; no fallback was used")
+            raise module("cli_events").NativeFailure(result.get("diagnostic", {}))
         values = result.get("outputs")
         if not isinstance(values, list) or len(values) != len(inputs):
-            self.close()
-            raise ValueError("Native inference returned an invalid response count")
+            raise module("cli_events").NativeFailure(
+                module("cli_events").error_record(code="worker_response", phase="inference")
+            )
         self.metadata = result.get("metadata", self.metadata)
         return values
 
@@ -252,13 +429,20 @@ class NativeInference:
 def run_native(config: dict[str, Any], inputs: list[Any]) -> dict[str, Any]:
     runtime = load_native(config)
     try:
-        return {
+        result = {
             "outputs": runtime.predict(inputs),
             "metadata": runtime.metadata,
             "quality_evaluated": False,
         }
-    finally:
+    except BaseException:
+        try:
+            runtime.close()
+        except Exception:
+            pass
+        raise
+    else:
         runtime.close()
+        return result
 
 
 def serve_native(config: dict[str, Any], port: int) -> None:
@@ -278,7 +462,11 @@ def serve_native(config: dict[str, Any], port: int) -> None:
                     raise ValueError
                 answer = {"outputs": runtime.predict(inputs)}
                 status = 200
-            except (ValueError, OSError, TypeError):
+            except (ValueError, OSError, TypeError) as error:
+                events = module("cli_events")
+                diagnostic = events.error_record(error, phase="inference")
+                diagnostic["diagnostic_path"] = events.persist(diagnostic)
+                print(json.dumps(diagnostic), file=sys.stderr)
                 status, answer = 400, {"error": "Invalid input or native inference failed"}
             payload = json.dumps(answer, allow_nan=False).encode()
             self.send_response(status)

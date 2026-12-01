@@ -6,15 +6,45 @@ import queue
 import signal
 import subprocess
 import threading
-from typing import Any
+from collections.abc import Callable
+from typing import IO, Any
+
+
+def drain_diagnostics(stream: IO[str], sink: Callable[[dict[str, Any]], None]) -> None:
+    """Drain arbitrary stderr with bounded buffers; forward only protocol records."""
+    continuation = False
+    try:
+        while True:
+            line = stream.readline(16385)
+            if not line:
+                return
+            complete = line.endswith("\n")
+            if not continuation and complete and line.startswith("U1_DIAGNOSTIC "):
+                try:
+                    value = json.loads(line[len("U1_DIAGNOSTIC ") :])
+                    if isinstance(value, dict):
+                        sink(value)
+                except Exception:
+                    # Diagnostics never decide whether a model operation succeeded.
+                    pass
+            continuation = not complete
+    except (OSError, ValueError, UnicodeError):
+        return
 
 
 class PersistentJSONLRunner:
     def __init__(
-        self, command: list[str], timeout: float, *, env: dict[str, str] | None = None
+        self,
+        command: list[str],
+        timeout: float,
+        *,
+        env: dict[str, str] | None = None,
+        diagnostic_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.timeout = timeout
         self.closed = False
+        self.diagnostic_sink = diagnostic_sink
+        self.stderr_thread: threading.Thread | None = None
         self.requests: queue.Queue[str | None] = queue.Queue(maxsize=1)
         self.responses: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
         try:
@@ -22,8 +52,9 @@ class PersistentJSONLRunner:
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE if diagnostic_sink is not None else subprocess.DEVNULL,
                 text=True,
+                errors="replace",
                 bufsize=1,
                 env=env,
                 start_new_session=os.name == "posix",
@@ -32,6 +63,28 @@ class PersistentJSONLRunner:
             raise ValueError(f"Runner failed: {type(exc).__name__}") from exc
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
+        if diagnostic_sink is not None:
+            self.stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+            self.stderr_thread.start()
+
+    def _diagnostic(self, code: str) -> None:
+        if self.diagnostic_sink is not None:
+            try:
+                self.diagnostic_sink(
+                    {
+                        "kind": "error",
+                        "phase": "unknown",
+                        "code": code,
+                        "returncode": self.process.poll(),
+                    }
+                )
+            except Exception:
+                pass
+
+    def _drain_stderr(self) -> None:
+        assert self.process.stderr is not None
+        assert self.diagnostic_sink is not None
+        drain_diagnostics(self.process.stderr, self.diagnostic_sink)
 
     def _worker(self) -> None:
         assert self.process.stdin is not None and self.process.stdout is not None
@@ -58,6 +111,7 @@ class PersistentJSONLRunner:
 
     def run(self, row: dict[str, Any]) -> dict[str, Any]:
         if self.process.poll() is not None:
+            self._diagnostic("worker_exit")
             raise ValueError(f"Runner exited with status {self.process.returncode}")
         try:
             self.requests.put_nowait(json.dumps(row, allow_nan=False) + "\n")
@@ -65,15 +119,19 @@ class PersistentJSONLRunner:
         except queue.Full as exc:
             raise ValueError("Runner already has a pending request") from exc
         except queue.Empty as exc:
+            self._diagnostic("timeout")
             self.close()
             raise ValueError("Runner failed: TimeoutExpired") from exc
         if status != "ok":
+            self._diagnostic("worker_response")
             raise ValueError(str(line))
         try:
             value = json.loads(line)
         except json.JSONDecodeError as exc:
+            self._diagnostic("worker_response")
             raise ValueError("Runner returned invalid JSON") from exc
         if not isinstance(value, dict):
+            self._diagnostic("worker_response")
             raise ValueError("Runner response must be a JSON object")
         return value
 
@@ -95,6 +153,11 @@ class PersistentJSONLRunner:
         except queue.Full:
             pass
         self.thread.join(timeout=1)
+        stderr_thread = getattr(self, "stderr_thread", None)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1)
+            if not stderr_thread.is_alive() and self.process.stderr is not None:
+                self.process.stderr.close()
         if not self.thread.is_alive():
             for pipe in (self.process.stdin, self.process.stdout):
                 if pipe is not None:

@@ -1,0 +1,364 @@
+"""Optional CLI observation. No request content or exception messages cross this channel."""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+EVENT_FILE = "U1_CLI_EVENTS_FILE"
+PHASES = {
+    "environment",
+    "reference",
+    "baseline",
+    "candidate",
+    "setup",
+    "validation",
+    "load",
+    "preflight",
+    "preparation",
+    "warmup",
+    "latency",
+    "quality",
+    "profile",
+    "report",
+    "archive",
+    "inference",
+    "startup",
+    "shutdown",
+    "unknown",
+}
+ACTIONS = {
+    "invalid_configuration": "Verify the configuration and input contract.",
+    "checkout_required": "Run this command from the repository checkout.",
+    "environment_missing": "Run tools/benchmark.py setup for the configured environment.",
+    "reference_incompatible": "Use a complete baseline with matching data and execution settings.",
+    "checkpoint_access": "Check Hugging Face authorization and checkpoint access in the worker.",
+    "unsupported_backend": "Check the backend and pinned dependencies; no fallback was used.",
+    "out_of_memory": "Workload exceeds available memory; review the batch configuration.",
+    "timeout": "Inspect the partial results and the configured time limit.",
+    "interrupted": "The run was interrupted; inspect its partial results before restarting.",
+    "worker_response": "The worker did not return a valid response; inspect the diagnostic file.",
+    "worker_exit": "Worker exited before completion; inspect diagnostics and partial results.",
+    "runtime_failure": "Inspect the diagnostic file and pinned environment; no fallback was used.",
+}
+TYPE_CODES = {
+    "CheckoutRequired": "checkout_required",
+    "PinnedEnvironmentMissing": "environment_missing",
+    "ReferenceMismatch": "reference_incompatible",
+    "OutOfMemoryError": "out_of_memory",
+    "GatedRepoError": "checkpoint_access",
+    "RepositoryNotFoundError": "checkpoint_access",
+    "UnsupportedBackend": "unsupported_backend",
+    "NotImplementedError": "unsupported_backend",
+    "TimeoutError": "timeout",
+    "TimeoutExpired": "timeout",
+    "KeyboardInterrupt": "interrupted",
+    "JSONDecodeError": "invalid_configuration",
+    "ValueError": "invalid_configuration",
+    "KeyError": "invalid_configuration",
+    "TypeError": "invalid_configuration",
+    "ConfigurationError": "invalid_configuration",
+    "DataError": "invalid_configuration",
+    "InvalidArtifact": "reference_incompatible",
+}
+TYPES = set(TYPE_CODES) | {
+    "OSError",
+    "FileNotFoundError",
+    "PermissionError",
+    "RuntimeError",
+    "ImportError",
+    "ModuleNotFoundError",
+    "AssertionError",
+    "UnknownError",
+}
+_job = {}
+_phase = "startup"
+_write_failed = False
+
+
+def job_context(job):
+    global _job
+    _job = {k: job[k] for k in ("variant", "bucket", "batch_size", "block", "side") if k in job}
+    if "quality_batch_size" in job:
+        _job["batch_size"] = job["quality_batch_size"]
+    if job.get("phase") in ("aa", "ab", "baseline", "search"):
+        _job["series"] = job["phase"]
+
+
+def sanitize(record):
+    """Revalidate subprocess records; unknown fields are never forwarded."""
+    if not isinstance(record, dict):
+        return None
+    kind = record.get("kind")
+    if kind == "warning":
+        return {"kind": kind, "code": "observation_unavailable"}
+    if kind not in ("stage", "error"):
+        return None
+    result = {
+        "kind": kind,
+        "phase": record.get("phase")
+        if isinstance(record.get("phase"), str) and record["phase"] in PHASES
+        else "unknown",
+    }
+    for field in ("variant", "side"):
+        if record.get(field) in ("baseline", "candidate", "a", "b"):
+            result[field] = record[field]
+    if record.get("series") in ("aa", "ab", "baseline", "search"):
+        result["series"] = record["series"]
+    bucket = record.get("bucket")
+    if (
+        isinstance(bucket, str)
+        and bucket.startswith("B")
+        and bucket[1:].isdigit()
+        and len(bucket) <= 4
+    ):
+        result["bucket"] = bucket
+    for field in ("batch_size", "block"):
+        if type(record.get(field)) is int and 0 <= record[field] < 1000000:
+            result[field] = record[field]
+    if kind == "error":
+        code = record.get("code")
+        result.update(
+            code=code if isinstance(code, str) and code in ACTIONS else "runtime_failure",
+            error_type=record.get("error_type")
+            if isinstance(record.get("error_type"), str) and record["error_type"] in TYPES
+            else "UnknownError",
+        )
+        result["action"] = ACTIONS[result["code"]]
+        if type(record.get("returncode")) is int:
+            result["returncode"] = record["returncode"]
+        # Frame names and paths are reduced to trusted repository locations.
+        result["frames"] = []
+        frames = record.get("frames")
+        for frame in frames[:32] if isinstance(frames, list) else []:
+            if not isinstance(frame, dict):
+                continue
+            name = frame.get("file")
+            if isinstance(name, str) and name in _source_names() and type(frame.get("line")) is int:
+                result["frames"].append({"file": name, "line": frame["line"]})
+    return result
+
+
+def _source_names():
+    root = Path(__file__).resolve().parents[1]
+    return {
+        str(p.relative_to(root))
+        for folder in ("src/guardrail_tuner", "u1_benchmark", "tools")
+        for p in (root / folder).glob("*.py")
+    }
+
+
+def error_record(error=None, *, phase=None, code=None, returncode=None):
+    if isinstance(error, NativeFailure):
+        return error.record
+    kind = type(error).__name__ if error is not None else "UnknownError"
+    # Generic ValueError during runtime is not proof of a configuration error.
+    inferred = TYPE_CODES.get(kind, "runtime_failure")
+    if inferred == "invalid_configuration" and (phase or _phase) not in (
+        "startup",
+        "environment",
+        "reference",
+    ):
+        inferred = "runtime_failure"
+    frames = []
+    tb = error.__traceback__ if error is not None else None
+    root = Path(__file__).resolve().parents[1]
+    while tb is not None:
+        try:
+            name = str(Path(tb.tb_frame.f_code.co_filename).resolve().relative_to(root))
+            frames.append({"file": name, "line": tb.tb_lineno})
+        except ValueError:
+            pass
+        tb = tb.tb_next
+    return sanitize(
+        {
+            "kind": "error",
+            "phase": phase or _phase,
+            "code": code or inferred,
+            "error_type": kind,
+            "frames": frames,
+            "returncode": returncode,
+            **_job,
+        }
+    )
+
+
+class NativeFailure(ValueError):
+    def __init__(self, record):
+        self.record = sanitize(record)
+        if not self.record or self.record["kind"] != "error":
+            self.record = error_record(code="worker_response")
+        super().__init__(self.record["code"])
+
+
+def _append(record):
+    global _write_failed
+    path = os.environ.get(EVENT_FILE)
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(record, allow_nan=False) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        if not _write_failed:
+            _write_failed = True
+            print("U1_DIAGNOSTIC " + json.dumps({"kind": "warning"}), file=sys.stderr)
+
+
+def stage(phase, **context):
+    global _phase
+    _phase = phase if phase in PHASES else "unknown"
+    if os.environ.get("U1_CLI_PROGRESS") == "1":
+        _append(sanitize({"kind": "stage", "phase": _phase, **_job, **context}))
+
+
+def failure(error, *, phase=None, stderr=False):
+    record = error_record(error, phase=phase)
+    _append(record)
+    if stderr and not os.environ.get(EVENT_FILE):
+        print("U1_DIAGNOSTIC " + json.dumps(record), file=sys.stderr)
+    return record
+
+
+def persist(record):
+    """Failure to save diagnostics must not replace the original failure."""
+    try:
+        base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        parent = base / "guardrail-tuner/diagnostics"
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory = Path(tempfile.mkdtemp(prefix="invocation-", dir=parent))
+        path = directory / "error.json"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(sanitize(record), stream, indent=2, allow_nan=False)
+            stream.write("\n")
+        return str(path)
+    except (OSError, ValueError):
+        print(
+            "guardrail-tuner: diagnostic file unavailable; original error retained.",
+            file=sys.stderr,
+        )
+        return None
+
+
+class Observation:
+    """One parent observer, polling at most once per second; no model calls."""
+
+    def __init__(self, *, quiet=False):
+        self.quiet = quiet
+        self.errors = []
+        self.warning = False
+        self.offset = 0
+        self.last = None
+        self.stop = threading.Event()
+        self.thread = None
+        self.temp = None
+
+    def warn(self):
+        if not self.warning:
+            self.warning = True
+            try:
+                print(
+                    "guardrail-tuner: progress/diagnostic observation unavailable; "
+                    "measurement continues.",
+                    file=sys.stderr,
+                )
+            except OSError:
+                pass
+
+    def receive(self, value):
+        record = sanitize(value)
+        if record is None:
+            self.warn()
+        elif record["kind"] == "error":
+            if record not in self.errors:
+                self.errors.append(record)
+        elif record["kind"] == "warning":
+            self.warn()
+        elif not self.quiet and record != self.last:
+            self.last = record
+            details = " ".join(
+                f"{k}={record[k]}"
+                for k in ("variant", "bucket", "batch_size", "series", "block", "side")
+                if k in record
+            )
+            try:
+                print(
+                    f"guardrail-tuner: {record['phase']} {details}".rstrip(),
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except OSError:
+                self.warn()
+
+    def drain(self, *, final=False):
+        if self.temp is None:
+            return
+        try:
+            with self.path.open("rb") as stream:
+                stream.seek(self.offset)
+                while True:
+                    line = stream.readline(16385)
+                    if not line:
+                        break
+                    if not line.endswith(b"\n"):
+                        if final:
+                            self.warn()
+                        if len(line) > 16384:
+                            self.warn()
+                            self.offset = stream.tell()
+                        break
+                    self.offset = stream.tell()
+                    if len(line) > 16384:
+                        self.warn()
+                        continue
+                    try:
+                        self.receive(json.loads(line))
+                    except (ValueError, UnicodeError):
+                        self.warn()
+        except OSError:
+            self.warn()
+
+    def watch(self):
+        while not self.stop.wait(1):
+            self.drain()
+
+    def __enter__(self):
+        job_context({})
+        self.previous = {key: os.environ.get(key) for key in (EVENT_FILE, "U1_CLI_PROGRESS")}
+        try:
+            self.temp = tempfile.TemporaryDirectory(prefix="u1-cli-observation-")
+            self.path = Path(self.temp.name) / "events.jsonl"
+            self.path.touch(mode=0o600)
+            os.environ[EVENT_FILE] = str(self.path)
+            os.environ["U1_CLI_PROGRESS"] = "0" if self.quiet else "1"
+            if not self.quiet:
+                self.thread = threading.Thread(target=self.watch, daemon=True)
+                self.thread.start()
+        except OSError:
+            self.warn()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join()
+        self.drain(final=True)
+        for key, value in self.previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        if self.temp is not None:
+            try:
+                self.temp.cleanup()
+            except OSError:
+                self.warn()
+
+    def diagnostics(self):
+        return [{**record, "diagnostic_path": persist(record)} for record in self.errors]

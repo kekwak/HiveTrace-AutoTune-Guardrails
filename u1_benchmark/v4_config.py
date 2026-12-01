@@ -140,6 +140,10 @@ def validate_config(raw):
         raise ConfigurationError("Boolean flags required")
     if cfg["comparison"] not in {"engineering", "parameter", "quantization"}:
         raise ConfigurationError("Unknown comparison class")
+    if cfg["comparison"] != "parameter" and any(
+            "c9" in cfg[side]["execution"].get("rules", [])
+            for side in ("baseline", "candidate") if side in cfg):
+        raise ConfigurationError("C9 requires comparison=parameter")
     if cfg["mode"] == "baseline" and "candidate" in cfg:
         raise ConfigurationError("Baseline mode cannot contain a candidate")
     if cfg["mode"] in {"search", "confirm"} and "candidate" not in cfg:

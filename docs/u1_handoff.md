@@ -2,6 +2,11 @@
 
 ## Общий CLI: plan → eval → report
 
+`plan --config` выводит модель, предлагаемые оптимизации с названиями и причинами,
+а также параметры проверки. Полный исполняемый план сохраняется через `--output`;
+его и передавайте в `run/eval`. Для полного JSON в stdout используйте
+`plan --config ... --debug`. Пользовательское представление не заменяет файл плана.
+
 Точка входа команды — `guardrail-tuner` из клона. CLI-план версии 2 содержит
 полный конфиг измерителя schema 4; протокол измерения не меняется. Модели работают
 в отдельных закреплённых venv, не в среде самого CLI.
@@ -40,11 +45,81 @@ uv run --locked --no-sync guardrail-tuner run --config accuknox-plan.json --text
 только candidate. Несовместимость — ошибка, не скрытый повторный baseline.
 Объём серий и батчи берутся из конфига; отдельного демонстрационного pilot нет.
 
-Правила выбираются по capabilities: для HF classifier возможны c12/c8/u4/u1;
-для D3 — c12 и проверка c7. u1 применяется только к batch=1, native FLA D3
-отмечается `already_active`. Применение записывается в worker-evidence, ошибки
-применимого правила не включают fallback. `plan MODEL` без полного конфига
+Правила выбираются по capabilities нативного адаптера и metadata закреплённой
+модели, не по имени HF-репозитория. GLiNER/Laya читают свои SDK-assets без весов.
+Наборы и ограничения перечислены ниже. Native FLA D3 отмечается `already_active`.
+Применение записывается в worker-evidence, ошибки применимого правила не включают
+fallback. `plan MODEL` без полного конфига
 сохраняет старый metadata-only интерфейс и не заменяет измерительный план версии 2.
+
+### Нативные правила У3
+
+Тот же путь доступен для восьми исходных пресетов. Пример:
+
+```bash
+uv run --locked --no-sync guardrail-tuner plan --config configs/v4/gliner.json --output gliner-plan.json
+uv run --locked --no-sync guardrail-tuner run --config gliner-plan.json --text "The meeting starts at noon."
+uv run --locked --no-sync guardrail-tuner eval --config gliner-plan.json --baseline-ref runs/gliner-baseline --output runs/gliner-eval
+uv run --locked --no-sync guardrail-tuner report runs/gliner-eval
+```
+
+В этих командах можно заменить `gliner` на `halo`, `koala`, `llama`, `laya`,
+`hive`, `open` или `shield`; использовать соответствующий baseline, окружение
+и индекс по остальным разделам инструкции. Сначала проверить пути в конфиге.
+Исполнимый JSON сохраняется через `--output`, пользовательский stdout его не заменяет.
+
+| Пресет | Кандидат при применимой структуре | Историческое свидетельство У3 |
+| --- | --- | --- |
+| Koala | C8/U4/U1; C12 при раздельных проекциях | C12 пропущен как уже слитый |
+| Llama | C12/C8/U4/U1 | Encoder B1, batch 1/16 |
+| GLiNER | C12/C8/U4/U1, только encoder; голова неизменна | Encoder B1, batch 1/16 |
+| Laya | U4/U1; C9 только при `comparison=parameter` | Набор с C9; были flips |
+| Halo | C7/U4/U1, без C2 | Измеренная комбинация включала C2 |
+| Shield | C3/U4/U1 | Были flips |
+| Hive | C13/U4/U1, без C2 | Были flips и замедление B4 |
+| Open | C4; без U1/U4 внутри generate | Малый эффект p95, не универсальное ускорение |
+
+Источник: [правила У3](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/051e62237f0d4705b3be0e16ca5e1f14da15987a/docs/rules_final.md),
+[результаты](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/051e62237f0d4705b3be0e16ca5e1f14da15987a/results/u3_rules/RESULTS.md).
+Статусы истории не повышаются: есть screening и exploratory, и они не равны
+проверке перенесённого кода. Перенос и маршрутизация проверены CPU-тестами;
+GPU-интеграция этих восьми наборов пока не проверена. ProtectAI/AccuKnox сохраняют
+свои прежние evidence, которые не подтверждают новые пути.
+
+Проверка 2026-12-01: полный CPU-набор — 753 passed и 394 subtests; тест
+установки в pipless venv дополнительно пройден в локальной среде с pip.
+Один исторический тест Halo пропущен: он требует строго Transformers 5.20.1
+и `USE_HUB_KERNELS=NO`. Ruff и mypy проходят. Три сохранённых CLI-архива
+ProtectAI/AccuKnox пересобраны offline без изменения чисел и статусов.
+Это не проверка новой GPU-интеграции или совместимости текущего lock.
+
+U1 работает только на CUDA при batch=1 вместе с U4. У Hive U1 исключён при
+длине >2048, у Halo длинный U1 требует C7; ограничение Hive не относится к Shield.
+Decoder tensor/generation shortcuts поддержаны при batch=1, C7 Halo также
+использует существующий native batch-путь. Для encoder U4 поддерживает batching,
+но старый batch16 не доказывает совместимость batch256. Сетка не сокращается:
+неприменимые правила и native-ячейки видны в плане и evidence.
+
+C4 вызывает native generate один раз: processors выбирают первый токен,
+добавленное stopping criterion останавливается на safe; остальные ответы
+продолжаются в том же вызове. C13 сохраняет native processors для одного greedy
+токена. Parser, scoring, роли и лимиты не меняются. Неподдержанные generation
+настройки дают ошибку, а не игнорируются.
+
+`unverified` означает предложение, не approval. `no_applicable_rules` означает,
+что в указанной сетке нет изменений: run/serve используют явно обозначенный native,
+eval отказывается от фиктивного сравнения. `needs_inference_contract` означает
+неизвестную границу вычислений. Runtime `skipped` описывает структурную
+неприменимость; ошибка применимого правила останавливает worker. Нулевые flips
+для engineering/parameter остаются обязательными независимо от истории.
+
+В run/serve сохраняется максимум один CUDA graph: при смене полной формы прежний
+освобождается после завершения GPU-работы, затем создаётся новый. Capture учитывается
+в диагностике; задержка запроса может включать пересоздание. В eval все необходимые
+точные формы готовятся вне latency, без padding до границ бакетов; OOM подготовки
+не включает fallback. Capture/compile внутри latency недопустимы. Эти режимы
+имеют разный lifecycle и не дают обещания одинаковой latency динамического serve.
+Освобождение графа не означает обнуление reserved-пула PyTorch.
 
 `run/serve` выбирают candidate; `--variant baseline` выбирает исходную модель.
 `run --messages conversation.json` принимает один массив role/content сообщений.
@@ -57,6 +132,45 @@ HTTP `POST /infer`: `{"inputs":["text"]}` либо `{"messages":[...]}`.
 и пригоден для `run/serve`; он исключён из публичного архива. Известные flips или
 нестабильность инженерного варианта блокируют исполнение аннотированного плана.
 Отсутствие speedup не блокирует исполнение. Незамеренный план остаётся unverified.
+
+### Вывод, прогресс и диагностика
+
+`eval` и `report` по умолчанию печатают один пользовательский JSON
+`view_version=2`: статус, полноту, тип сравнения, p50/p95 до/после по ячейкам,
+`p95_speedup`, число уникальных ID, изменения и нестабильность вердиктов,
+причины решения и путь к полному отчёту. Время относится ко всему батчу.
+Интервалы, throughput/padding, шум, память и свидетельства применения правил
+остаются в полном отчёте (`--debug`), не теряются и не пересчитываются для вывода.
+Без разметки качество не оценивается.
+
+Это изменение stdout общего CLI, не формата измерительных артефактов.
+Для прежнего полного JSON используйте `eval --debug` или `report --debug`, либо
+читайте сохранённый `report.json`. `report.md`, архивы и Python-возвраты
+`evaluate`/`offline_report` сохраняют полный формат. `plan --config` выводит
+предложение с пояснениями, сохраняя полный исполняемый документ в `--output`;
+`run` по-прежнему печатает `outputs`, а `run --debug` добавляет metadata.
+
+```bash
+uv run --locked --no-sync guardrail-tuner report runs/protectai-eval --debug
+uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval-quiet --quiet
+```
+
+Прогресс `eval` идёт только в stderr при смене стадии: загрузка, preflight,
+подготовка backend, прогрев, серия, quality, отчёт, архив. В строках указаны
+сторона, бакет и batch, когда они известны. Нет процентов, ETA или вывода каждого
+запроса. `--quiet` выключает прогресс, но не предупреждения и ошибки. Внутри
+latency-таймера запись прогресса не выполняется; GPU-проверка новых уведомлений
+в эту редакцию не входит.
+
+Ошибка содержит безопасные `code`, `phase`, `error_type`, `action` и путь к
+диагностике, если запись удалась. Файлы создаются отдельно от результатов:
+`$XDG_STATE_HOME/guardrail-tuner/diagnostics/invocation-*/error.json`, по умолчанию
+`~/.local/state/guardrail-tuner/diagnostics/`; каталог 0700, файл 0600.
+В них нет произвольного текста исключения, stderr библиотеки, исходных сообщений,
+локальных переменных или строк исходного кода. Ошибка записи диагностики не
+подменяет ошибку запуска. `--debug` открывает полный отчёт, а не сырой stderr.
+Успешно завершённый, но отклонённый по скорости eval имеет exit code 0;
+незавершённый или аварийный eval — ненулевой. HTTP-контракт `serve` не меняется.
 
 `quality_data`, `label_mapping`, `quality_batch_sizes` — существующие поля У1.
 Quality выполняется отдельно от latency. Для явного mapping safe/unsafe модуль
