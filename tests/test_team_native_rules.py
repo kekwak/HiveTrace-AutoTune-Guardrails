@@ -97,7 +97,8 @@ def test_scope_is_shared_and_not_blanket_decoder_limit():
 
 
 @pytest.mark.parametrize("version", [1, 2])
-def test_explicit_relative_projections_restore_and_keep_native_logits(version):
+@pytest.mark.parametrize("backend_name", [None, "eager", "inductor"])
+def test_explicit_relative_projections_restore_and_keep_native_logits(version, backend_name):
     import torch
     from transformers import (
         DebertaConfig,
@@ -127,16 +128,38 @@ def test_explicit_relative_projections_restore_and_keep_native_logits(version):
         )
     ).eval()
     reference = deepcopy(model)
+    attention = model.deberta.encoder.layer[0].attention.self
+    method = "disentangled_att_bias" if version == 1 else "disentangled_attention_bias"
+    original = getattr(attention, method)
+    native_span = original.__func__.__globals__.get("compute_attention_span")
     rule = RuledModel(model, ["c8"], 0, strict=True)
+    graphs = []
+
+    def backend(graph, inputs):
+        from torch._dynamo.backends.registry import lookup_backend
+
+        graphs.append(graph)
+        return lookup_backend(backend_name)(graph, inputs)
+
+    forward = (
+        torch.compile(model, backend=backend, dynamic=True, fullgraph=True)
+        if backend_name
+        else model
+    )
     with torch.inference_mode():
-        for length in (3, 10, 3):
+        for length in (3, 10, 20, 3):
             values = {
                 "input_ids": torch.arange(length)[None],
                 "attention_mask": torch.ones(1, length),
             }
-            torch.testing.assert_close(model(**values).logits, reference(**values).logits)
+            torch.testing.assert_close(forward(**values).logits, reference(**values).logits)
+    if backend_name:
+        assert graphs
     rule.close()
+    assert getattr(attention, method) == original
+    assert original.__func__.__globals__.get("compute_attention_span") is native_span
     assert model.state_dict().keys() == reference.state_dict().keys()
+    torch._dynamo.reset()
 
 
 def tiny_decoder():
@@ -432,12 +455,11 @@ def test_shield_short_head_preserves_softcap_tie_and_batch_scope():
         fixture.doCleanups()
 
 
-def test_graph_cache_policy_without_cuda(monkeypatch):
+@pytest.fixture
+def fake_cuda_graphs(monkeypatch):
     from contextlib import nullcontext
 
     import torch
-
-    from u1_benchmark.team_tensor import TensorPath
 
     synchronizations = []
     stream = SimpleNamespace(wait_stream=lambda other: None)
@@ -448,6 +470,15 @@ def test_graph_cache_policy_without_cuda(monkeypatch):
     monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: None))
+    return synchronizations
+
+
+def test_graph_cache_policy_without_cuda(fake_cuda_graphs):
+    import torch
+
+    from u1_benchmark.team_tensor import TensorPath
+
+    synchronizations = fake_cuda_graphs
     path = TensorPath(
         lambda x: x["input_ids"] + 1, compile_enabled=False, graph_enabled=False, policy="single"
     )
@@ -471,3 +502,66 @@ def test_graph_cache_policy_without_cuda(monkeypatch):
     with pytest.raises(ValueError, match="outside preparation"):
         prepared({"input_ids": torch.ones(1, 3)})
     prepared.close()
+
+
+def test_infer_session_prepares_single_graph_immediately_before_proof(
+    tmp_path, monkeypatch, fake_cuda_graphs
+):
+    import json
+    from io import StringIO
+
+    from test_u1_classifier_family import adapter
+    from torch._dynamo.backends import registry
+
+    from u1_benchmark import cli_integration
+    from u1_benchmark.team_tensor import TensorPath
+
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(
+        registry, "lookup_backend", lambda name: lookup("eager" if name == "inductor" else name)
+    )
+    initialize = TensorPath.__init__
+
+    def cpu_graph(self, forward, *, graph_enabled, **kwargs):
+        initialize(self, forward, graph_enabled=False, **kwargs)
+        self.graph_enabled = graph_enabled
+
+    monkeypatch.setattr(TensorPath, "__init__", cpu_graph)
+    native = adapter(tmp_path)
+    short, long = "library.", "The public library."
+    expected = [native.request_batch([text])[0] for text in (short, long)]
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["u4", "u1"]
+    wrapped = RuleAdapter(native, spec, ["u4", "u1"])
+    proofs = []
+
+    def proof(batch):
+        before = wrapped.capture_count
+        native.verify_batch(batch, [native.index(row) for row in batch])
+        proofs.append((before, wrapped.capture_count))
+        assert all(len(path.graphs) == 1 for path in wrapped.paths.values())
+        return {"kernels": ["cpu-fixture-only"]}
+
+    monkeypatch.setattr(native, "prove_batch_backend", proof)
+    monkeypatch.setattr("u1_benchmark.v4_adapters.load_adapter", lambda *args: wrapped)
+    monkeypatch.setattr("u1_benchmark.v4_evidence.configure_gpu", lambda *args: None)
+    requests = [
+        {"operation": "load"},
+        {"operation": "predict", "inputs": [short, long]},
+        {"operation": "predict", "inputs": [short]},
+    ]
+    output = StringIO()
+    cli_integration.infer_session(
+        {"variant": spec, "environment": "/fixture", "batch_size": 1},
+        StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+        output,
+        tmp_path,
+    )
+    results = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [r["status"] for r in results] == ["ready", "passed", "passed"]
+    assert proofs == [(1, 1), (2, 2)]
+    assert wrapped.closed
+    for actual, reference in zip(results[1]["outputs"], expected):
+        assert actual["label"] == reference["label"]
+        assert actual["scores"] == pytest.approx(reference["scores"], abs=1e-5)
+    assert results[2]["outputs"] == [results[1]["outputs"][0]]

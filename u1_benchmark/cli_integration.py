@@ -271,10 +271,17 @@ def infer_session(config, stream, output, directory):
                     inputs[i : i + config["batch_size"]]
                     for i in range(0, len(inputs), config["batch_size"])
                 ]
-                guard.call(adapter.prepare_batch_backend, batches)
+                single_graph = getattr(
+                    adapter, "graph_policy", None
+                ) == "single" and "u1" in getattr(adapter, "requested", ())
+                if not single_graph:
+                    guard.call(adapter.prepare_batch_backend, batches)
                 answers = []
                 cli_events.stage("inference")
                 for batch in batches:
+                    # A single resident CUDA graph must be prepared just before its batch.
+                    if single_graph:
+                        guard.call(adapter.prepare_batch_backend, [batch])
                     guard.call(check_device)
                     indices = [guard.call(adapter.index, item) for item in batch]
                     shape = (len(batch), max(item["total_tokens"] for item in indices))

@@ -1,6 +1,7 @@
 import functools
 import importlib
 import math
+from types import FunctionType, MethodType
 from typing import Any
 
 RULES = ("c7", "c12", "c8", "u4", "u1")
@@ -330,6 +331,8 @@ def cache_relative_projections(model: Any, patch: Any = setattr) -> None:
                     patch(attention, name, projection)
                     projections.append(projection)
                 original = getattr(attention, method)
+                if sliced:
+                    original = shape_based_relative_bias(original)
 
                 def bias(
                     *args: Any,
@@ -349,6 +352,27 @@ def cache_relative_projections(model: Any, patch: Any = setattr) -> None:
                 found += len(projections)
     if not found:
         raise ValueError("c8 found no supported relative projections")
+
+
+def shape_based_relative_bias(method: Any) -> Any:
+    """Keep native DeBERTa v1 arithmetic, with a symbolic shape-only attention span."""
+    function = method.__func__
+    if "compute_attention_span" not in function.__code__.co_names:
+        raise ValueError("Unsupported DeBERTa relative attention span implementation")
+
+    def span(query_layer: Any, key_layer: Any, max_relative_positions: int) -> Any:
+        return min(max(query_layer.size(-2), key_layer.size(-2)), max_relative_positions)
+
+    # A private globals mapping keeps other models and the Transformers module unchanged.
+    adapted = FunctionType(
+        function.__code__,
+        {**function.__globals__, "compute_attention_span": span},
+        function.__name__,
+        function.__defaults__,
+        function.__closure__,
+    )
+    adapted.__kwdefaults__ = function.__kwdefaults__
+    return MethodType(adapted, method.__self__)
 
 
 def cache_positions() -> None:
