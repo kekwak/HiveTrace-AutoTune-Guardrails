@@ -104,6 +104,13 @@ def variant_identity(spec):
     return digest(spec)
 
 
+def validate_rule_comparison(spec, comparison):
+    if comparison not in {"engineering", "parameter", "quantization"}:
+        raise ConfigurationError("Unknown comparison class")
+    if comparison != "parameter" and "c9" in spec["execution"].get("rules", []):
+        raise ConfigurationError("C9 requires comparison=parameter")
+
+
 def validate_config(raw):
     cfg = deepcopy(read(raw) if isinstance(raw, (str, Path)) else raw)
     allowed = {"schema_version", "baseline", "candidate", "buckets", "batch_sizes_by_bucket", "quality_batch_sizes",
@@ -138,12 +145,9 @@ def validate_config(raw):
         raise ConfigurationError("Invalid seed or timeout")
     if any(type(cfg[k]) is not bool for k in ("pilot", "profile_trace")):
         raise ConfigurationError("Boolean flags required")
-    if cfg["comparison"] not in {"engineering", "parameter", "quantization"}:
-        raise ConfigurationError("Unknown comparison class")
-    if cfg["comparison"] != "parameter" and any(
-            "c9" in cfg[side]["execution"].get("rules", [])
-            for side in ("baseline", "candidate") if side in cfg):
-        raise ConfigurationError("C9 requires comparison=parameter")
+    for side in ("baseline", "candidate"):
+        if side in cfg:
+            validate_rule_comparison(cfg[side], cfg["comparison"])
     if cfg["mode"] == "baseline" and "candidate" in cfg:
         raise ConfigurationError("Baseline mode cannot contain a candidate")
     if cfg["mode"] in {"search", "confirm"} and "candidate" not in cfg:

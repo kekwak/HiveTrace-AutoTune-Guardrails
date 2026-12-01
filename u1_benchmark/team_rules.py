@@ -7,7 +7,7 @@ from functools import wraps
 from types import SimpleNamespace
 
 from .core import ROOT, digest
-from .rule_capabilities import CAPABILITIES, capability, scope
+from .rule_capabilities import CAPABILITIES, capability, contract_exclusions, scope
 
 RULES = tuple(dict.fromkeys(r for cap in CAPABILITIES.values() for r in cap.rules))
 
@@ -28,6 +28,10 @@ def split_rules(spec):
         raise ValueError("Rules require a supported native eager adapter")
     if "u1" in rules and "u4" not in rules:
         raise ValueError("U1 requires U4")
+    excluded = contract_exclusions(spec)
+    for rule in rules:
+        if rule in excluded:
+            raise ValueError(excluded[rule])
     if native.get("adapter") == "halo" and "c7" in rules:
         native["execution"]["linear_attention"] = "fla"
     return native, rules

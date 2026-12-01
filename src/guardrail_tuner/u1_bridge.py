@@ -46,8 +46,11 @@ def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
     from .rules import rule_features
 
     source = spec["sdk_assets"]["config"]
-    path = module("v4_preparation").source_path(source, [source["file"]])
-    path = path if path.is_file() else path / source["file"]
+    filename = source.get(
+        "file", "rl_agent_config.json" if spec["adapter"] == "laya" else "config.json"
+    )
+    path = module("v4_preparation").source_path(source, [filename])
+    path = path / filename if path.is_dir() else path
     config = read_document(str(path))
     if spec["adapter"] == "gliner":
         source = spec["weights"]
@@ -186,6 +189,9 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
         raise ValueError("The saved configuration failed output agreement")
     if type(result.get("batch_size")) is not int or result["batch_size"] < 1:
         raise ValueError("Execution batch_size must be positive")
+    module("v4_config").validate_rule_comparison(
+        result["variant"], result.get("comparison", "engineering")
+    )
     if result.get("variant", {}).get("adapter") == "exported_sequence_classification":
         if base is None:
             raise ValueError("Artifact document location is required")

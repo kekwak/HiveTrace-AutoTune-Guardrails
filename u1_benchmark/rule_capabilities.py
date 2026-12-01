@@ -55,6 +55,17 @@ def scope(adapter, rules, batch_size, length):
     return [r for r in rules if r not in skipped], skipped
 
 
+def contract_exclusions(spec):
+    """Rules whose native call boundary cannot preserve this declared task."""
+    if spec["adapter"] == "hive" and spec["scoring"].get("max_new_tokens", 1) != 1:
+        return {
+            "c13": "C13 requires max_new_tokens=1",
+            "u4": "Hive U4 requires one-token generation; KV-cache output unsupported",
+            "u1": "Hive U1 requires one-token generation; decode-step state unsupported",
+        }
+    return {}
+
+
 def propose(spec, features, comparison, grid, bounds):
     cap = capability(spec["adapter"])
     if cap is None:
@@ -62,6 +73,10 @@ def propose(spec, features, comparison, grid, bounds):
     rules, skipped = list(cap.rules), {}
     if spec["execution"]["runtime"] != "eager":
         return {"rules": [], "skipped": {r: "Rules require native eager runtime" for r in rules}}
+    for rule, reason in contract_exclusions(spec).items():
+        if rule in rules:
+            rules.remove(rule)
+            skipped[rule] = reason
     for rule, allowed in (
         ("c8", features.get("relative_positions", False)),
         ("c7", features.get("linear_attention", False)),

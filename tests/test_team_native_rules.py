@@ -84,6 +84,52 @@ def test_tampered_plan_and_precision_are_rejected():
         validate_plan(value)
 
 
+@pytest.mark.parametrize(
+    "comparison", ["parameter", "engineering", "quantization", None, "invalid"]
+)
+def test_standalone_execution_enforces_c9_comparison(comparison):
+    value = execution(plan("laya", comparison="parameter"), "candidate")
+    assert "c9" in value["variant"]["execution"]["rules"]
+    if comparison is None:
+        value.pop("comparison")
+    else:
+        value["comparison"] = comparison
+    if comparison == "parameter":
+        assert execution({"execution": value}, "candidate") == value
+    else:
+        with pytest.raises(ValueError, match="C9|comparison class"):
+            execution({"execution": value}, "candidate")
+
+
+def test_multitoken_hive_plan_preserves_budget_without_incompatible_rules():
+    from u1_benchmark.v4_config import validate_config
+
+    cfg = read(ROOT / "configs/v4/hive.json")
+    cfg["baseline"]["scoring"]["max_new_tokens"] = 2
+    validate_config(cfg)
+    value = make_plan(cfg, {"rule_features": {}})
+    assert value["status"] == "no_applicable_rules"
+    assert value["rules"]["rules"] == []
+    assert set(value["rules"]["skipped"]) == {"c13", "u4", "u1"}
+    candidate = execution(value, "candidate")["variant"]
+    assert candidate["scoring"] == cfg["baseline"]["scoring"]
+    assert not candidate["execution"].get("rules")
+
+
+@pytest.mark.parametrize("rules", [["c13"], ["u4"], ["u4", "u1"]])
+def test_explicit_multitoken_hive_rules_rejected_before_loading(tmp_path, monkeypatch, rules):
+    from u1_benchmark import v4_adapters
+
+    spec = read(ROOT / "configs/v4/hive.json")["baseline"]
+    spec["scoring"]["max_new_tokens"] = 2
+    spec["execution"]["rules"] = rules
+    load = Mock()
+    monkeypatch.setattr(v4_adapters, "NativeAdapter", load)
+    with pytest.raises(ValueError, match="max_new_tokens=1|one-token generation"):
+        v4_adapters.load_adapter(spec, tmp_path)
+    load.assert_not_called()
+
+
 def test_scope_is_shared_and_not_blanket_decoder_limit():
     assert "u1" not in scope("hive", ["c13", "u4", "u1"], 1, 2049)[0]
     assert "u1" in scope("shield", ["c3", "u4", "u1"], 1, 4096)[0]
@@ -230,11 +276,16 @@ def test_c4_uses_native_processed_token_and_one_generate(first):
     assert result[0, 2:].tolist() == ([3] if first == 3 else [4, 2])
 
 
-def test_sdk_metadata_reads_only_pinned_config_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("file_mode", ["explicit", "default", "custom"])
+@pytest.mark.parametrize("resolved_file", [False, True])
+def test_sdk_metadata_reads_only_pinned_config_files(
+    tmp_path, monkeypatch, file_mode, resolved_file
+):
     import json
 
     from guardrail_tuner.u1_bridge import sdk_metadata
     from u1_benchmark import v4_preparation
+    from u1_benchmark.v4_config import validate_config
 
     (tmp_path / "rl_agent_config.json").write_text("{}")
     (tmp_path / "config.json").write_text("{}")
@@ -243,21 +294,36 @@ def test_sdk_metadata_reads_only_pinned_config_files(tmp_path, monkeypatch):
         json.dumps({"model_type": "deberta-v2", "relative_attention": True})
     )
     seen = []
+    expected_patterns = []
 
     def resolve(source, patterns):
         seen.append((source, patterns))
+        if resolved_file and patterns != ["encoder_config/config.json"]:
+            return tmp_path / patterns[0]
         return tmp_path
 
     monkeypatch.setattr(v4_preparation, "source_path", resolve)
     for name in ("laya", "gliner"):
         cfg = read(ROOT / "configs/v4" / (name + ".json"))
-        value = sdk_metadata(cfg["baseline"])
+        source = cfg["baseline"]["sdk_assets"]["config"]
+        default = "rl_agent_config.json" if name == "laya" else "config.json"
+        if file_mode == "default":
+            source.pop("file")
+        elif file_mode == "custom":
+            source["file"] = name + "-custom.json"
+            (tmp_path / source["file"]).write_text("{}")
+        spec = validate_config(cfg)["baseline"]
+        value = sdk_metadata(spec)
         assert value["rule_features"]["relative_positions"] == (name == "gliner")
-    assert [p for _, p in seen] == [
-        ["rl_agent_config.json"],
-        ["config.json"],
-        ["encoder_config/config.json"],
-    ]
+        filename = source.get("file", default)
+        expected_patterns.append([filename])
+        if name == "gliner":
+            expected_patterns.append(["encoder_config/config.json"])
+        preparer = v4_preparation.Preparer.__new__(v4_preparation.Preparer)
+        preparer.spec, preparer.assets = spec, {}
+        assert preparer._asset("config", default) == tmp_path / filename
+        expected_patterns.append([filename])
+    assert [p for _, p in seen] == expected_patterns
     assert all(source["revision"] for source, _ in seen)
 
 
