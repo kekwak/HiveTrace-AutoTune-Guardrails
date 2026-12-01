@@ -353,6 +353,7 @@ def test_native_worker_reuses_model_but_not_requests(tmp_path):
     spec = variant()
     model = CPUAdapter(spec, tmp_path)
     model.prove_batch_backend = Mock(wraps=model.prove_batch_backend)
+    model.prepare_batch_backend = Mock(wraps=model.prepare_batch_backend)
     requests = [
         {"operation": "load"},
         {"operation": "predict", "inputs": ["one", "two"]},
@@ -373,6 +374,10 @@ def test_native_worker_reuses_model_but_not_requests(tmp_path):
     assert [v["status"] for v in values] == ["ready", "passed", "passed"]
     load.assert_called_once()
     model.prove_batch_backend.assert_called_once()
+    assert [call.args[0] for call in model.prepare_batch_backend.call_args_list] == [
+        [["one", "two"]],
+        [["three", "four"]],
+    ]
     assert model.requests == [["one", "two"], ["three", "four"]]
     assert model.closed
 

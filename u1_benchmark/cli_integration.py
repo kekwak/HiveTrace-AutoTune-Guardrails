@@ -5,6 +5,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
+from . import cli_events
 from .core import digest, read, write
 from .process import check_archive_target, finish_archive
 from .v4_privacy import public_config
@@ -62,6 +63,10 @@ def report(directory, *, save=True):
                         "already_active",
                         "skipped",
                         "compile_count",
+                        "capture_count",
+                        "graph_policy",
+                        "observed_scopes",
+                        "target",
                     )
                     if key in proof
                 },
@@ -151,6 +156,8 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     from .v4_evidence import immutable
     from .v4_runner import run
 
+    if document.get("status") in ("no_applicable_rules", "needs_inference_contract"):
+        raise ValueError("Evaluation requires an applicable native optimization plan")
     runner = runner or run
     root = Path(output).resolve()
     check_archive_target(root)
@@ -169,6 +176,7 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     deadline = time.monotonic() + cfg["timeout_seconds"]
 
     def stage(name, config):
+        cli_events.stage(name)
         remaining = int(deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError("Evaluation deadline exhausted")
@@ -194,6 +202,7 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             stage("quality", quality)
         state["status"] = "completed"
     except BaseException as error:
+        cli_events.failure(error)
         state.update(
             status="timeout"
             if isinstance(error, TimeoutError)
@@ -205,8 +214,10 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     finally:
         write(root / "status.json", state)
         try:
+            cli_events.stage("report")
             result = report(root)
         except Exception as error:
+            cli_events.failure(error)
             result = {**state, "report_error_type": type(error).__name__, "complete": False}
             write(root / "report.json", result)
         private = root / ".private"
@@ -221,6 +232,7 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
                 },
             },
         )
+        cli_events.stage("archive")
         finish_archive(root, state, root / "status.json")
     return result
 
@@ -239,15 +251,19 @@ def infer_session(config, stream, output, directory):
         for line in stream:
             request = json.loads(line)
             if request.get("operation") == "load":
+                cli_events.stage("load")
                 if adapter is not None:
                     raise ValueError("Runtime already loaded")
                 configure_gpu(config["environment"])
                 adapter = load_adapter(config["variant"], directory)
+                if callable(getattr(adapter, "set_graph_policy", None)):
+                    adapter.set_graph_policy("single")
                 guard = PrecisionGuard(adapter, required=config["variant"]["adapter"] == "laya")
                 check_device = getattr(adapter, "check_device", guard.check)
                 guard.call(check_device)
                 value = {"status": "ready", "metadata": safe_metadata(adapter)}
             elif request.get("operation") == "predict" and adapter is not None:
+                cli_events.stage("preparation")
                 inputs = request.get("inputs")
                 if not isinstance(inputs, list) or not inputs:
                     raise ValueError("Expected nonempty input list")
@@ -255,9 +271,17 @@ def infer_session(config, stream, output, directory):
                     inputs[i : i + config["batch_size"]]
                     for i in range(0, len(inputs), config["batch_size"])
                 ]
-                guard.call(adapter.prepare_batch_backend, batches)
+                single_graph = getattr(
+                    adapter, "graph_policy", None
+                ) == "single" and "u1" in getattr(adapter, "requested", ())
+                if not single_graph:
+                    guard.call(adapter.prepare_batch_backend, batches)
                 answers = []
+                cli_events.stage("inference")
                 for batch in batches:
+                    # A single resident CUDA graph must be prepared just before its batch.
+                    if single_graph:
+                        guard.call(adapter.prepare_batch_backend, [batch])
                     guard.call(check_device)
                     indices = [guard.call(adapter.index, item) for item in batch]
                     shape = (len(batch), max(item["total_tokens"] for item in indices))
@@ -274,7 +298,17 @@ def infer_session(config, stream, output, directory):
             output.write(json.dumps(value, allow_nan=False) + "\n")
             output.flush()
     except BaseException as error:
-        output.write(json.dumps({"status": "failed", "error_type": type(error).__name__}) + "\n")
+        diagnostic = cli_events.failure(error)
+        output.write(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "error_type": diagnostic["error_type"],
+                    "diagnostic": diagnostic,
+                }
+            )
+            + "\n"
+        )
         output.flush()
     finally:
         if adapter is not None:

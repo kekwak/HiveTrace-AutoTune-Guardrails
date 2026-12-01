@@ -100,6 +100,8 @@ def preflight(adapter, rows, job, guard, result):
 
 
 def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifecycle=None):
+    from . import cli_events
+    cli_events.stage("preparation")
     plans = job["batches"]
     groups = [[payload(r) for r in materialize(p, rows)] for p in plans]
     start = time.monotonic()
@@ -113,6 +115,7 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
         lifecycle.main_prepared = True
     guard.call(adapter.prepare_batch_backend, groups)
     result["backend_preparation_seconds"] = time.monotonic() - start
+    cli_events.stage("warmup")
     start = time.monotonic()
     if callable(getattr(sampler, "window", None)):
         sampler.window("warmup")
@@ -124,6 +127,7 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
     torch.cuda.reset_peak_memory_stats(0)
     sampler.inference()
     result["rows"] = []
+    cli_events.stage("latency")
     for plan, group in zip(plans, groups, strict=True):
         torch.cuda.synchronize()
         stamp = time.time()
@@ -146,6 +150,8 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
 
 
 def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None, sampler=None, torch=None):
+    from . import cli_events
+    cli_events.stage("preparation")
     from .quality import metrics
     from .quality_batches import prepare_plan
     plan = prepare_plan(adapter, rows, job["quality_batch_size"], job["seed"], guard)
@@ -188,6 +194,7 @@ def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None,
             result["backend_preparation_seconds"] = time.monotonic() - preparation_start
             torch.cuda.reset_peak_memory_stats(0)
             sampler.inference()
+        cli_events.stage("quality")
         for batch, group in zip(plan["batches"], groups, strict=True):
             active = batch["ids"]
             values = responses(guard.call(adapter.verify_batch, group, [plan["indices"][i] for i in active]), len(group))
@@ -225,8 +232,11 @@ def profile(adapter, rows, job, guard, result, directory, torch):
 
 def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_module=None, sampler_factory=None,
             lifecycle=None):
+    from . import cli_events
     job_path = Path(job_path)
     directory, job = job_path.parent, read(job_path)
+    cli_events.job_context(job)
+    cli_events.stage("validation")
     if job.get("stage") == "group":
         from .v4_lifecycle import execute_group
         return execute_group(job_path, adapter_factory=adapter_factory, runtime_factory=runtime_factory,
@@ -311,6 +321,8 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         sampler = sampler_factory(gpu_uuid=actual["gpu_uuid"])
         sampler.start()
         torch_module.cuda.reset_peak_memory_stats(0)
+        if lifecycle is None or lifecycle.adapter is None:
+            cli_events.stage("load")
         load_start = time.monotonic()
         adapter = adapter_factory(config[job["variant"]], directory / ".private")
         owns_load = lifecycle is None or job["stage_order"] == 0
@@ -319,6 +331,8 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
             result["torch_setup"] = torch_peaks(torch_module)
         result["size"] = adapter.size()
         guard = PrecisionGuard(adapter, required=True)
+        if job["stage"] in ("preflight", "profile"):
+            cli_events.stage(job["stage"])
         if job["stage"] == "preflight":
             torch_module.cuda.reset_peak_memory_stats(0)
             sampler.inference()
@@ -363,6 +377,7 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
             lifecycle.check()
         result["status"] = "passed"
     except BaseException as error:
+        cli_events.failure(error)
         result.update(status=error_status(error), error_type=type(error).__name__)
     finally:
         result["seconds"] = time.monotonic() - start

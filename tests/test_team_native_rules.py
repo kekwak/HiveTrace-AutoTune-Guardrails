@@ -1,0 +1,633 @@
+"""Native rule integration: CPU evidence, never a CUDA compatibility claim."""
+
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from guardrail_tuner.u1_bridge import execution, make_plan, validate_plan
+from u1_benchmark.core import read
+from u1_benchmark.rule_capabilities import scope
+from u1_benchmark.team_rules import RuleAdapter, split_rules
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def plan(name, **changes):
+    cfg = read(ROOT / "configs/v4" / (name + ".json"))
+    cfg.update(changes)
+    return make_plan(
+        cfg,
+        {
+            "rule_features": {
+                "relative_positions": name in ("gliner", "llama", "koala", "protectai"),
+                "linear_attention": name in ("halo", "accuknox"),
+            }
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "name,rules",
+    [
+        ("halo", ["c7", "u4", "u1"]),
+        ("shield", ["c3", "u4", "u1"]),
+        ("hive", ["c13", "u4", "u1"]),
+        ("open", ["c4"]),
+        ("laya", ["u4", "u1"]),
+        ("gliner", ["c12", "c8", "u4", "u1"]),
+        ("koala", ["c12", "c8", "u4", "u1"]),
+        ("llama", ["c12", "c8", "u4", "u1"]),
+        ("protectai", ["c12", "c8", "u4", "u1"]),
+        ("accuknox", ["c7", "c12"]),
+    ],
+)
+def test_all_native_plans(name, rules):
+    value = plan(name)
+    assert value["status"] == "unverified"
+    assert value["rules"]["rules"] == rules
+    cfg = validate_plan(value)
+    assert cfg["candidate"]["execution"]["rules"] == rules
+    assert cfg["baseline"]["weights"] == cfg["candidate"]["weights"]
+    assert cfg["baseline"]["scoring"] == cfg["candidate"]["scoring"]
+    assert cfg["baseline"]["preparation"] == cfg["candidate"]["preparation"]
+    assert execution(value, "candidate")["variant"] == cfg["candidate"]
+    assert not value["rules"]["source"]["integration_gpu_verified"]
+
+
+def test_noop_plan_does_not_start_eval(tmp_path):
+    from u1_benchmark.cli_integration import evaluate
+
+    value = plan("open", batch_sizes_by_bucket={b: [2] for b in ("B1", "B2", "B3", "B4")})
+    assert value["status"] == "no_applicable_rules"
+    assert "rules" not in execution(value, "candidate")["variant"]["execution"]
+    with pytest.raises(ValueError, match="No applicable"):
+        validate_plan(value)
+    runner = Mock()
+    with pytest.raises(ValueError, match="applicable"):
+        evaluate(value, tmp_path / "not-created", runner=runner)
+    runner.assert_not_called()
+    assert not (tmp_path / "not-created").exists()
+
+
+def test_tampered_plan_and_precision_are_rejected():
+    value = plan("laya", comparison="parameter")
+    assert "c9" in value["rules"]["rules"]
+    value["config"]["comparison"] = "engineering"
+    with pytest.raises(ValueError, match="C9"):
+        validate_plan(value)
+    value = plan("shield")
+    value["rules"]["applicability"]["cells"]["B1x1"]["eligible"] = []
+    with pytest.raises(ValueError, match="scope"):
+        validate_plan(value)
+
+
+@pytest.mark.parametrize(
+    "comparison", ["parameter", "engineering", "quantization", None, "invalid"]
+)
+def test_standalone_execution_enforces_c9_comparison(comparison):
+    value = execution(plan("laya", comparison="parameter"), "candidate")
+    assert "c9" in value["variant"]["execution"]["rules"]
+    if comparison is None:
+        value.pop("comparison")
+    else:
+        value["comparison"] = comparison
+    if comparison == "parameter":
+        assert execution({"execution": value}, "candidate") == value
+    else:
+        with pytest.raises(ValueError, match="C9|comparison class"):
+            execution({"execution": value}, "candidate")
+
+
+def test_multitoken_hive_plan_preserves_budget_without_incompatible_rules():
+    from u1_benchmark.v4_config import validate_config
+
+    cfg = read(ROOT / "configs/v4/hive.json")
+    cfg["baseline"]["scoring"]["max_new_tokens"] = 2
+    validate_config(cfg)
+    value = make_plan(cfg, {"rule_features": {}})
+    assert value["status"] == "no_applicable_rules"
+    assert value["rules"]["rules"] == []
+    assert set(value["rules"]["skipped"]) == {"c13", "u4", "u1"}
+    candidate = execution(value, "candidate")["variant"]
+    assert candidate["scoring"] == cfg["baseline"]["scoring"]
+    assert not candidate["execution"].get("rules")
+
+
+@pytest.mark.parametrize("rules", [["c13"], ["u4"], ["u4", "u1"]])
+def test_explicit_multitoken_hive_rules_rejected_before_loading(tmp_path, monkeypatch, rules):
+    from u1_benchmark import v4_adapters
+
+    spec = read(ROOT / "configs/v4/hive.json")["baseline"]
+    spec["scoring"]["max_new_tokens"] = 2
+    spec["execution"]["rules"] = rules
+    load = Mock()
+    monkeypatch.setattr(v4_adapters, "NativeAdapter", load)
+    with pytest.raises(ValueError, match="max_new_tokens=1|one-token generation"):
+        v4_adapters.load_adapter(spec, tmp_path)
+    load.assert_not_called()
+
+
+def test_scope_is_shared_and_not_blanket_decoder_limit():
+    assert "u1" not in scope("hive", ["c13", "u4", "u1"], 1, 2049)[0]
+    assert "u1" in scope("shield", ["c3", "u4", "u1"], 1, 4096)[0]
+    assert scope("halo", ["c7", "u4", "u1"], 8, 4096)[0] == ["c7"]
+    assert scope("gliner", ["c8", "u4", "u1"], 256, 512)[0] == ["c8", "u4"]
+    for runtime in ("compile", "ort"):
+        spec = plan("gliner")["config"]["candidate"]
+        spec["execution"]["runtime"] = runtime
+        with pytest.raises(ValueError, match="eager"):
+            split_rules(spec)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("backend_name", [None, "eager", "inductor"])
+def test_explicit_relative_projections_restore_and_keep_native_logits(version, backend_name):
+    import torch
+    from transformers import (
+        DebertaConfig,
+        DebertaForSequenceClassification,
+        DebertaV2Config,
+        DebertaV2ForSequenceClassification,
+    )
+
+    from guardrail_tuner.rules import RuledModel
+
+    config, cls = (
+        (DebertaConfig, DebertaForSequenceClassification)
+        if version == 1
+        else (DebertaV2Config, DebertaV2ForSequenceClassification)
+    )
+    model = cls(
+        config(
+            vocab_size=24,
+            hidden_size=8,
+            intermediate_size=16,
+            num_attention_heads=2,
+            num_hidden_layers=1,
+            num_labels=3,
+            relative_attention=True,
+            max_relative_positions=16,
+            pos_att_type=["p2c", "c2p"],
+        )
+    ).eval()
+    reference = deepcopy(model)
+    attention = model.deberta.encoder.layer[0].attention.self
+    method = "disentangled_att_bias" if version == 1 else "disentangled_attention_bias"
+    original = getattr(attention, method)
+    native_span = original.__func__.__globals__.get("compute_attention_span")
+    rule = RuledModel(model, ["c8"], 0, strict=True)
+    graphs = []
+
+    def backend(graph, inputs):
+        from torch._dynamo.backends.registry import lookup_backend
+
+        graphs.append(graph)
+        return lookup_backend(backend_name)(graph, inputs)
+
+    forward = (
+        torch.compile(model, backend=backend, dynamic=True, fullgraph=True)
+        if backend_name
+        else model
+    )
+    with torch.inference_mode():
+        for length in (3, 10, 20, 3):
+            values = {
+                "input_ids": torch.arange(length)[None],
+                "attention_mask": torch.ones(1, length),
+            }
+            torch.testing.assert_close(forward(**values).logits, reference(**values).logits)
+    if backend_name:
+        assert graphs
+    rule.close()
+    assert getattr(attention, method) == original
+    assert original.__func__.__globals__.get("compute_attention_span") is native_span
+    assert model.state_dict().keys() == reference.state_dict().keys()
+    torch._dynamo.reset()
+
+
+def tiny_decoder():
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=16,
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            eos_token_id=2,
+            pad_token_id=0,
+        )
+    ).eval()
+    return model
+
+
+class Tokens:
+    pad_token_id = 0
+
+    def encode(self, text, **kwargs):
+        return [3]
+
+    def decode(self, ids, **kwargs):
+        return "safe" if ids == [3] else "unsafe"
+
+
+@pytest.mark.parametrize("first", [3, 4])
+def test_c4_uses_native_processed_token_and_one_generate(first):
+    import torch
+    from transformers import LogitsProcessor, LogitsProcessorList
+
+    from u1_benchmark.team_generation import safe_first_generate
+
+    model = tiny_decoder()
+    from transformers.modeling_outputs import CausalLMOutputWithPast
+
+    def raw_safe(input_ids, attention_mask=None, **kwargs):
+        logits = torch.zeros((*input_ids.shape, 16))
+        logits[..., 3] = 100
+        return CausalLMOutputWithPast(logits=logits)
+
+    model.forward = raw_safe
+
+    class Force(LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            scores.fill_(-float("inf"))
+            scores[:, first if input_ids.shape[1] == 2 else 2] = 0
+            return scores
+
+    with torch.inference_mode():
+        original = Mock(wraps=model.generate)
+        result = safe_first_generate(
+            original,
+            model,
+            Tokens(),
+            input_ids=torch.tensor([[1, 5]]),
+            attention_mask=torch.ones(1, 2, dtype=torch.long),
+            do_sample=False,
+            max_new_tokens=10,
+            logits_processor=LogitsProcessorList([Force()]),
+            pad_token_id=0,
+        )
+    original.assert_called_once()
+    assert result[0, 2:].tolist() == ([3] if first == 3 else [4, 2])
+
+
+@pytest.mark.parametrize("file_mode", ["explicit", "default", "custom"])
+@pytest.mark.parametrize("resolved_file", [False, True])
+def test_sdk_metadata_reads_only_pinned_config_files(
+    tmp_path, monkeypatch, file_mode, resolved_file
+):
+    import json
+
+    from guardrail_tuner.u1_bridge import sdk_metadata
+    from u1_benchmark import v4_preparation
+    from u1_benchmark.v4_config import validate_config
+
+    (tmp_path / "rl_agent_config.json").write_text("{}")
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "encoder_config").mkdir()
+    (tmp_path / "encoder_config/config.json").write_text(
+        json.dumps({"model_type": "deberta-v2", "relative_attention": True})
+    )
+    seen = []
+    expected_patterns = []
+
+    def resolve(source, patterns):
+        seen.append((source, patterns))
+        if resolved_file and patterns != ["encoder_config/config.json"]:
+            return tmp_path / patterns[0]
+        return tmp_path
+
+    monkeypatch.setattr(v4_preparation, "source_path", resolve)
+    for name in ("laya", "gliner"):
+        cfg = read(ROOT / "configs/v4" / (name + ".json"))
+        source = cfg["baseline"]["sdk_assets"]["config"]
+        default = "rl_agent_config.json" if name == "laya" else "config.json"
+        if file_mode == "default":
+            source.pop("file")
+        elif file_mode == "custom":
+            source["file"] = name + "-custom.json"
+            (tmp_path / source["file"]).write_text("{}")
+        spec = validate_config(cfg)["baseline"]
+        value = sdk_metadata(spec)
+        assert value["rule_features"]["relative_positions"] == (name == "gliner")
+        filename = source.get("file", default)
+        expected_patterns.append([filename])
+        if name == "gliner":
+            expected_patterns.append(["encoder_config/config.json"])
+        preparer = v4_preparation.Preparer.__new__(v4_preparation.Preparer)
+        preparer.spec, preparer.assets = spec, {}
+        assert preparer._asset("config", default) == tmp_path / filename
+        expected_patterns.append([filename])
+    assert [p for _, p in seen] == expected_patterns
+    assert all(source["revision"] for source, _ in seen)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_c9_preserves_parameters_and_restores_sdk_patch(dtype_name):
+    import torch
+    from test_u1_v4_adapters import NativeCPU
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter("laya")
+    native.agent.amp_enabled = True
+    native.agent.dtype = getattr(torch, dtype_name)
+    model = native.model
+    before = {k: v.detach().clone() for k, v in model.named_parameters()}
+    linears = [m for m in model.modules() if type(m) is torch.nn.Linear]
+    forwards = [m.forward for m in linears]
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["c9"]
+    wrapped = RuleAdapter(native, spec, ["c9"])
+    try:
+        wrapped._install()
+        assert wrapped.metadata["team_rules"]["precast"]["bytes"] > 0
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter, before[name])
+            assert parameter.dtype == torch.float32
+        assert all(m._u1_weight.dtype == native.agent.dtype for m in linears)
+    finally:
+        wrapped.close()
+        assert all(m.forward == f for m, f in zip(linears, forwards))
+        assert all(not hasattr(m, "_u1_weight") for m in linears)
+        fixture.doCleanups()
+
+
+def test_install_error_restores_prior_structural_patches(tmp_path):
+    from test_u1_classifier_family import adapter
+
+    native = adapter(tmp_path, family="deberta")
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["c12", "c7"]
+    model, forward = native.model, native.model.forward
+    state_keys = list(model.state_dict())
+    wrapped = RuleAdapter(native, spec, ["c12", "c7"])
+    with pytest.raises(ValueError, match="dispatch"):
+        wrapped.prepare_batch_backend([["library"]])
+    assert wrapped.closed
+    assert model.forward == forward
+    assert list(model.state_dict()) == state_keys
+    wrapped.close()
+
+
+@pytest.mark.parametrize("forced", [None, 4])
+def test_c13_matches_native_processors_and_generation(forced):
+    import torch
+
+    from u1_benchmark.team_generation import single_token_generate
+
+    model = tiny_decoder()
+    model.generation_config.forced_eos_token_id = forced
+    model.generation_config.suppress_tokens = [3]
+    inputs = dict(
+        input_ids=torch.tensor([[1, 5, 7]]),
+        attention_mask=torch.ones(1, 3, dtype=torch.long),
+        max_new_tokens=1,
+        do_sample=False,
+        pad_token_id=0,
+    )
+    with torch.inference_mode():
+        expected = model.generate(**inputs)
+        actual = single_token_generate(model, **inputs)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_generation_rules_reject_beams():
+    import torch
+
+    from u1_benchmark.team_generation import safe_first_generate, single_token_generate
+
+    model = tiny_decoder()
+    model.generation_config.num_beams = 2
+    for call in (
+        lambda **kw: safe_first_generate(model.generate, model, Tokens(), **kw),
+        lambda **kw: single_token_generate(model, **kw),
+    ):
+        with pytest.raises(ValueError, match="greedy"):
+            call(
+                input_ids=torch.ones(1, 2, dtype=torch.long),
+                attention_mask=torch.ones(1, 2, dtype=torch.long),
+                max_new_tokens=1,
+                do_sample=False,
+            )
+
+
+@pytest.mark.parametrize("family", ["gliner", "laya", "halo", "koala", "llama"])
+def test_native_sdk_and_classifier_boundaries(family, monkeypatch):
+    from test_u1_v4_adapters import NativeCPU
+    from torch._dynamo.backends import registry
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter(family)
+    if family in ("halo", "koala", "llama"):
+        from transformers import BertConfig, BertForSequenceClassification
+
+        native.model = (
+            tiny_decoder()
+            if family == "halo"
+            else BertForSequenceClassification(
+                BertConfig(
+                    vocab_size=16,
+                    hidden_size=8,
+                    intermediate_size=16,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_labels=len(native.labels),
+                )
+            ).eval()
+        )
+        native.target = native.model
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(
+        registry, "lookup_backend", lambda name: lookup("eager" if name == "inductor" else name)
+    )
+    values = ["library.", "The public library."]
+    # Decoder U4 is scoped to batch=1; encoders retain their full batch SDK path.
+    if family == "halo":
+        values = values[:1]
+    reference = native.request_batch(values)
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["u4"]
+    model, original = native.model, native.model.forward
+    wrapped = RuleAdapter(native, spec, ["u4"])
+    try:
+        wrapped.prepare_batch_backend([values])
+        actual = wrapped.request_batch(values)
+        assert wrapped.compile_count > 0
+        for a, b in zip(actual, reference):
+            assert a["label"] == b["label"]
+            assert a["scores"] == pytest.approx(b["scores"], abs=1e-5)
+        indices = [wrapped.index(v) for v in values]
+        assert wrapped.verify_batch(values, indices) == actual
+
+        def proof(batch):
+            native.verify_batch(batch, [native.index(v) for v in batch])
+            return {"kernels": ["cpu-fixture-only"], "dispatch": {"fixture": True}}
+
+        monkeypatch.setattr(native, "prove_batch_backend", proof)
+        monkeypatch.setattr("u1_benchmark.v4_models.profile_backend", lambda a, b: proof(b))
+        assert wrapped.prove_batch_backend(values)["team_rules"]["applied"] == ["u4"]
+    finally:
+        wrapped.close()
+        assert model.forward == original
+        fixture.doCleanups()
+
+
+def test_shield_short_head_preserves_softcap_tie_and_batch_scope():
+    import torch
+    from test_u1_v4_adapters import NativeCPU
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter("shield")
+    native.model = Gemma2ForCausalLM(
+        Gemma2Config(
+            vocab_size=16,
+            hidden_size=16,
+            intermediate_size=32,
+            head_dim=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            max_position_embeddings=512,
+            final_logit_softcapping=30.0,
+            attn_implementation="eager",
+        )
+    ).eval()
+    native.target = native.model
+    with torch.no_grad():
+        native.model.lm_head.weight.zero_()
+    values = ["library."]
+    reference = native.request_batch(values)
+    assert reference[0]["label"] == "No"
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["c3"]
+    wrapped = RuleAdapter(native, spec, ["c3"])
+    try:
+        wrapped.prepare_batch_backend([values, values * 2])
+        assert wrapped.verify_batch(values, [wrapped.index(values[0])]) == reference
+        assert wrapped.metadata["team_rules"]["applied"] == ["c3"]
+        assert wrapped.request_batch(values * 2) == reference * 2
+        assert wrapped.metadata["team_rules"]["applied"] == []
+    finally:
+        wrapped.close()
+        fixture.doCleanups()
+
+
+@pytest.fixture
+def fake_cuda_graphs(monkeypatch):
+    from contextlib import nullcontext
+
+    import torch
+
+    synchronizations = []
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: synchronizations.append(True))
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: None))
+    return synchronizations
+
+
+def test_graph_cache_policy_without_cuda(fake_cuda_graphs):
+    import torch
+
+    from u1_benchmark.team_tensor import TensorPath
+
+    synchronizations = fake_cuda_graphs
+    path = TensorPath(
+        lambda x: x["input_ids"] + 1, compile_enabled=False, graph_enabled=False, policy="single"
+    )
+    path.graph_enabled = True
+    first = None
+    for length in (2, 3, 4, 2):
+        result = path({"input_ids": torch.ones(1, length)})
+        if first is None:
+            first = result
+        assert len(path.graphs) == 1
+    assert len(synchronizations) == 3
+    assert first.tolist() == [[2, 2]]
+    path.close()
+    assert not path.graphs
+    prepared = TensorPath(
+        lambda x: x["input_ids"], compile_enabled=False, graph_enabled=False, policy="prepared"
+    )
+    prepared.graph_enabled = True
+    prepared({"input_ids": torch.ones(1, 2)})
+    prepared.preparing = False
+    with pytest.raises(ValueError, match="outside preparation"):
+        prepared({"input_ids": torch.ones(1, 3)})
+    prepared.close()
+
+
+def test_infer_session_prepares_single_graph_immediately_before_proof(
+    tmp_path, monkeypatch, fake_cuda_graphs
+):
+    import json
+    from io import StringIO
+
+    from test_u1_classifier_family import adapter
+    from torch._dynamo.backends import registry
+
+    from u1_benchmark import cli_integration
+    from u1_benchmark.team_tensor import TensorPath
+
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(
+        registry, "lookup_backend", lambda name: lookup("eager" if name == "inductor" else name)
+    )
+    initialize = TensorPath.__init__
+
+    def cpu_graph(self, forward, *, graph_enabled, **kwargs):
+        initialize(self, forward, graph_enabled=False, **kwargs)
+        self.graph_enabled = graph_enabled
+
+    monkeypatch.setattr(TensorPath, "__init__", cpu_graph)
+    native = adapter(tmp_path)
+    short, long = "library.", "The public library."
+    expected = [native.request_batch([text])[0] for text in (short, long)]
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["u4", "u1"]
+    wrapped = RuleAdapter(native, spec, ["u4", "u1"])
+    proofs = []
+
+    def proof(batch):
+        before = wrapped.capture_count
+        native.verify_batch(batch, [native.index(row) for row in batch])
+        proofs.append((before, wrapped.capture_count))
+        assert all(len(path.graphs) == 1 for path in wrapped.paths.values())
+        return {"kernels": ["cpu-fixture-only"]}
+
+    monkeypatch.setattr(native, "prove_batch_backend", proof)
+    monkeypatch.setattr("u1_benchmark.v4_adapters.load_adapter", lambda *args: wrapped)
+    monkeypatch.setattr("u1_benchmark.v4_evidence.configure_gpu", lambda *args: None)
+    requests = [
+        {"operation": "load"},
+        {"operation": "predict", "inputs": [short, long]},
+        {"operation": "predict", "inputs": [short]},
+    ]
+    output = StringIO()
+    cli_integration.infer_session(
+        {"variant": spec, "environment": "/fixture", "batch_size": 1},
+        StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+        output,
+        tmp_path,
+    )
+    results = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [r["status"] for r in results] == ["ready", "passed", "passed"]
+    assert proofs == [(1, 1), (2, 2)]
+    assert wrapped.closed
+    for actual, reference in zip(results[1]["outputs"], expected):
+        assert actual["label"] == reference["label"]
+        assert actual["scores"] == pytest.approx(reference["scores"], abs=1e-5)
+    assert results[2]["outputs"] == [results[1]["outputs"][0]]

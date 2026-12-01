@@ -1,0 +1,115 @@
+"""Declared native computation boundaries for team optimization rules.
+
+These declarations describe supported integration points, not runtime proof.
+Structural applicability must still be checked against the loaded model.
+"""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RuleCapability:
+    target: str
+    rules: tuple[str, ...]
+
+
+CAPABILITIES = {
+    "hf_sequence_classification": RuleCapability("classifier", ("c12", "c8", "u4", "u1")),
+    "d3_decision": RuleCapability("system_one", ("c7", "c12")),
+    "koala": RuleCapability("classifier", ("c12", "c8", "u4", "u1")),
+    "llama": RuleCapability("classifier", ("c12", "c8", "u4", "u1")),
+    "gliner": RuleCapability("encoder", ("c12", "c8", "u4", "u1")),
+    "laya": RuleCapability("sdk_forward", ("c9", "u4", "u1")),
+    "halo": RuleCapability("causal_scoring", ("c7", "u4", "u1")),
+    "shield": RuleCapability("causal_scoring", ("c3", "u4", "u1")),
+    "hive": RuleCapability("single_token_generation", ("c13", "u4", "u1")),
+    "open": RuleCapability("generation", ("c4",)),
+}
+
+
+def capability(adapter: object) -> RuleCapability | None:
+    """Return a declared boundary without guessing from a checkpoint name."""
+    return CAPABILITIES.get(adapter) if isinstance(adapter, str) else None
+
+
+SOURCE = {
+    "repository": "kekwak/HiveTrace-AutoTune-Guardrails",
+    "revision": "051e62237f0d4705b3be0e16ca5e1f14da15987a",
+    "path": "docs/rules_final.md",
+    "integration_gpu_verified": False,
+}
+
+
+def scope(adapter, rules, batch_size, length):
+    """Shared request-level applicability; no input contents or GPU heuristics."""
+    skipped = {}
+    for rule in rules:
+        if rule == "u1" and batch_size != 1:
+            skipped[rule] = "CUDA graphs require batch_size=1"
+        if adapter in ("halo", "shield", "hive", "open") and batch_size != 1 and rule != "c7":
+            skipped[rule] = "Decoder tensor/generation rule supports batch_size=1 only"
+        if rule == "u1" and adapter == "hive" and length > 2048:
+            skipped[rule] = "Hive CUDA graph scope ends at 2048 input tokens"
+        if rule == "u1" and adapter == "halo" and length > 2048 and "c7" not in rules:
+            skipped[rule] = "Long Halo CUDA graphs require a proven C7 path"
+    return [r for r in rules if r not in skipped], skipped
+
+
+def contract_exclusions(spec):
+    """Rules whose native call boundary cannot preserve this declared task."""
+    if spec["adapter"] == "hive" and spec["scoring"].get("max_new_tokens", 1) != 1:
+        return {
+            "c13": "C13 requires max_new_tokens=1",
+            "u4": "Hive U4 requires one-token generation; KV-cache output unsupported",
+            "u1": "Hive U1 requires one-token generation; decode-step state unsupported",
+        }
+    return {}
+
+
+def propose(spec, features, comparison, grid, bounds):
+    cap = capability(spec["adapter"])
+    if cap is None:
+        return None
+    rules, skipped = list(cap.rules), {}
+    if spec["execution"]["runtime"] != "eager":
+        return {"rules": [], "skipped": {r: "Rules require native eager runtime" for r in rules}}
+    for rule, reason in contract_exclusions(spec).items():
+        if rule in rules:
+            rules.remove(rule)
+            skipped[rule] = reason
+    for rule, allowed in (
+        ("c8", features.get("relative_positions", False)),
+        ("c7", features.get("linear_attention", False)),
+        ("c9", comparison == "parameter"),
+    ):
+        if rule in rules and not allowed:
+            rules.remove(rule)
+            skipped[rule] = (
+                "C9 requires comparison=parameter"
+                if rule == "c9"
+                else "Required structure is not declared by metadata"
+            )
+    cells = {}
+    used = set()
+    for bucket, sizes in grid.items():
+        for size in sizes:
+            active, excluded = scope(spec["adapter"], rules, size, bounds[bucket]["max"])
+            used.update(active)
+            cells[f"{bucket}x{size}"] = {"eligible": active, "skipped": excluded}
+    for rule in list(rules):
+        if rule not in used:
+            rules.remove(rule)
+            skipped[rule] = "No scheduled cell is within the rule scope"
+    return {
+        "rules": rules,
+        "skipped": skipped,
+        "source": dict(SOURCE),
+        "applicability": {"adapter": spec["adapter"], "target": cap.target, "cells": cells},
+        "warnings": (
+            ["Historical runs contained verdict changes; current zero-flip criteria still apply"]
+            if spec["adapter"] in ("laya", "shield", "hive")
+            else ["Historical Halo combination also included C2; this plan excludes it"]
+            if spec["adapter"] == "halo"
+            else []
+        ),
+    }

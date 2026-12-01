@@ -162,12 +162,20 @@ def main() -> int:
             subparser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
             subparser.add_argument("--config", help="Complete U1 baseline configuration")
             subparser.add_argument("--output", help="Write an executable version 2 plan")
+            subparser.add_argument(
+                "--debug", action="store_true", help="Print the full executable plan JSON"
+            )
     evaluation = commands.add_parser("eval", help="Measure a plan with the U1 protocol")
     evaluation.add_argument("--config", required=True)
     evaluation.add_argument("--output", required=True)
     evaluation.add_argument("--baseline-ref")
+    evaluation.add_argument("--debug", action="store_true", help="Print the full saved report JSON")
+    evaluation.add_argument(
+        "--quiet", action="store_true", help="Hide progress, not warnings or errors"
+    )
     offline = commands.add_parser("report", help="Rebuild a saved U1 report without model loading")
     offline.add_argument("input")
+    offline.add_argument("--debug", action="store_true", help="Print the full saved report JSON")
     run = commands.add_parser("run", help="Run inference with the plan configuration")
     run.add_argument("--config", required=True)
     run.add_argument("--debug", action="store_true", help="Include inference metadata in JSON")
@@ -271,36 +279,53 @@ def main() -> int:
     args = parser.parse_args()
 
     recorder = None
+    observation = None
     output_dir_was_usable = False
     native_command = args.command in ("eval", "report") or (
         args.command == "plan" and bool(args.config)
     )
     try:
         if args.command == "plan" and args.config:
-            from .u1_bridge import checkout, make_plan, read_document, write_document
+            from .report_view import plan_view
+            from .u1_bridge import checkout, make_plan, read_document, sdk_metadata, write_document
 
             checkout()
             if args.model or args.revision:
                 raise ValueError("Use either model/revision or --config")
             raw = read_document(args.config)
             source = raw["baseline"]["weights"]
-            metadata = inspect_model(source.get("repo", source.get("path")), source.get("revision"))
+            metadata = (
+                sdk_metadata(raw["baseline"])
+                if raw["baseline"].get("adapter") in ("gliner", "laya")
+                else inspect_model(source.get("repo", source.get("path")), source.get("revision"))
+            )
             result = make_plan(raw, metadata)
             if args.output:
                 write_document(args.output, result)
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            shown = result if args.debug else plan_view(result, args.output)
+            print(json.dumps(shown, indent=2, ensure_ascii=False))
             return 0
         if args.command == "eval":
-            from .u1_bridge import evaluate
+            from .u1_bridge import display_report, evaluate, module
 
-            result = evaluate(args.config, args.output, args.baseline_ref)
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            with module("cli_events").Observation(quiet=args.quiet) as observation:
+                result = evaluate(args.config, args.output, args.baseline_ref)
+            for diagnostic in observation.diagnostics():
+                print(json.dumps(diagnostic), file=sys.stderr)
+            shown = result if args.debug else display_report(result, args.output)
+            print(json.dumps(shown, indent=2, ensure_ascii=False))
             return 0 if result.get("complete") else 1
         if args.command == "report":
-            from .u1_bridge import offline_report
+            from .u1_bridge import display_report, offline_report
 
             result = offline_report(args.input)
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            print(
+                json.dumps(
+                    result if args.debug else display_report(result, args.input),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
             return 0
         if args.command in ("run", "serve"):
             from .u1_bridge import execution, read_document, run_native, serve_native
@@ -514,28 +539,35 @@ def main() -> int:
                 result["manifest_path"] = str(manifest_path)
             else:
                 result["run_manifest"] = manifest
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, KeyboardInterrupt) as exc:
         if native_command:
-            actions = {
-                "CheckoutRequired": (
-                    "Run this U1 command from a repository checkout, not a standalone wheel."
-                ),
-                "PinnedEnvironmentMissing": (
-                    "Run tools/benchmark.py setup for the configured environment profile."
-                ),
-            }
-            action = actions.get(
-                type(exc).__name__,
-                "Verify the config, pinned environment and saved result status; "
-                "no fallback was used.",
-            )
+            from .u1_bridge import module
+
+            try:
+                events = module("cli_events")
+                diagnostic = (
+                    observation.errors[0]
+                    if observation and observation.errors
+                    else events.error_record(exc, phase="startup")
+                )
+                path = events.persist(diagnostic)
+            except (OSError, ValueError, ImportError):
+                diagnostic = {
+                    "error_type": "CheckoutRequired",
+                    "code": "checkout_required",
+                    "phase": "startup",
+                    "action": "Run from the repository checkout.",
+                }
+                path = None
+            action = diagnostic["action"]
             print(
                 json.dumps(
                     {
                         "status": "failed",
-                        "error_type": type(exc).__name__,
+                        **{k: diagnostic[k] for k in ("error_type", "code", "phase")},
                         "command": args.command,
                         "action": action,
+                        "diagnostic_path": path,
                     }
                 ),
                 file=sys.stdout,
@@ -544,6 +576,8 @@ def main() -> int:
                 1,
                 "guardrail-tuner: " + action + "\n",
             )
+        if isinstance(exc, (RuntimeError, KeyboardInterrupt)):
+            raise
         if recorder is not None and recorder.token is not None:
             try:
                 failed_path = (

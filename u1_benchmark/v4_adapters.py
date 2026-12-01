@@ -170,7 +170,9 @@ class NativeAdapter:
                      'score_type': 'probabilities'} for v in values]
         if self.name in ('koala', 'llama', 'shield'):
             if self.name == 'shield':
-                logits = self.model(**inputs, use_cache=False, logits_to_keep=1).logits[:, -1, self.label_ids].float()
+                output = self.model(**inputs, use_cache=False, logits_to_keep=1)
+                pair = getattr(output, "label_logits", None)
+                logits = (pair if pair is not None else output.logits[:, -1, self.label_ids]).float()
                 labels = ['Yes', 'No']
             else:
                 logits = self.model(**inputs).logits.float()

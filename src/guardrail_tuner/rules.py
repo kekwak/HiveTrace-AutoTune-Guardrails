@@ -1,6 +1,7 @@
 import functools
 import importlib
 import math
+from types import FunctionType, MethodType
 from typing import Any
 
 RULES = ("c7", "c12", "c8", "u4", "u1")
@@ -79,14 +80,32 @@ class RuledModel:
         self.graphs: dict[int, Any] | None = None
         self.applied: list[str] = []
         self.skipped: dict[str, str] = {}
-        for name in sorted(rules, key=RULES.index):
-            try:
-                getattr(self, name)()
-                self.applied.append(name)
-            except Skip as reason:
-                if strict:
-                    raise ValueError(f"Requested rule {name} is unsupported") from reason
-                self.skipped[name] = str(reason)
+        self.restores: list[Any] = []
+        try:
+            for name in sorted(rules, key=RULES.index):
+                try:
+                    getattr(self, name)()
+                    self.applied.append(name)
+                except Skip as reason:
+                    if strict:
+                        raise ValueError(f"Requested rule {name} is unsupported") from reason
+                    self.skipped[name] = str(reason)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        for restore in reversed(self.restores):
+            restore()
+        self.restores.clear()
+
+    def patch(self, target: Any, name: str, value: Any) -> None:
+        present = hasattr(target, name)
+        original = getattr(target, name, None)
+        self.restores.append(
+            lambda: setattr(target, name, original) if present else delattr(target, name)
+        )
+        setattr(target, name, value)
 
     def __call__(self, **inputs: Any) -> Any:
         from transformers.modeling_outputs import SequenceClassifierOutput
@@ -122,9 +141,9 @@ class RuledModel:
                 if len({lin.bias is None for lin in linears}) != 1:
                     continue
                 fused = fused_cls(linears)
-                setattr(module, "fused_" + names[0], fused)
+                self.patch(module, "fused_" + names[0], fused)
                 for i, name in enumerate(names):
-                    setattr(module, name, part_cls(fused, i))
+                    self.patch(module, name, part_cls(fused, i))
                 groups += 1
         if not groups:
             raise Skip("projections are already fused")
@@ -133,7 +152,7 @@ class RuledModel:
         import torch
 
         if self.strict:
-            cache_relative_projections(self.model)
+            cache_relative_projections(self.model, self.patch)
             return
         memo_cls, _, _ = modules()
         encoders = [m for m in self.model.modules() if hasattr(m, "get_rel_embedding")]
@@ -250,19 +269,26 @@ def compare_outputs(
     return {"passed": changes == 0, "label_changes": changes, "max_abs_logit_error": error}
 
 
-def cache_relative_projections(model: Any) -> None:
+def cache_relative_projections(model: Any, patch: Any = setattr) -> None:
     """Cache only the explicit relative-attention call, not input-dependent projections."""
     import torch
 
     class RelativeProjection(torch.nn.Module):
-        def __init__(self, linear: Any, relative: Any) -> None:
+        def __init__(self, linear: Any, relative: Any, sliced: bool) -> None:
             super().__init__()
             self.linear = linear
             self.relative_call = False
+            self.sliced = sliced
             self.register_buffer("projected", linear(relative).detach().clone(), persistent=False)
 
         def forward(self, inputs: Any) -> Any:
             if self.relative_call:
+                if self.sliced:
+                    span = inputs.shape[-2]
+                    full = self.projected.shape[-2]
+                    if span > full or span % 2:
+                        raise ValueError("Relative projection span changed")
+                    return self.projected[:, (full - span) // 2 : (full + span) // 2].clone()
                 if inputs.shape != self.projected_input_shape:
                     raise ValueError("Relative projection input shape changed")
                 return self.projected.clone()
@@ -275,13 +301,22 @@ def cache_relative_projections(model: Any) -> None:
             if rel is None:
                 continue
             for attention in list(encoder.modules()):
-                if not hasattr(attention, "disentangled_attention_bias"):
+                method = (
+                    "disentangled_attention_bias"
+                    if hasattr(attention, "disentangled_attention_bias")
+                    else "disentangled_att_bias"
+                )
+                if not hasattr(attention, method):
                     continue
-                if not hasattr(attention, "pos_ebd_size") or attention.training:
-                    raise ValueError("c8 requires the eval DeBERTa-v2 relative-attention contract")
-                relative = rel[: attention.pos_ebd_size * 2].unsqueeze(0)
+                if attention.training:
+                    raise ValueError("c8 requires eval relative attention")
+                sliced = method == "disentangled_att_bias"
+                extent = attention.max_relative_positions if sliced else attention.pos_ebd_size
+                relative = rel[: extent * 2].unsqueeze(0)
                 names = (
-                    ("query_proj", "key_proj")
+                    tuple(n for n in ("pos_proj", "pos_q_proj") if hasattr(attention, n))
+                    if sliced
+                    else ("query_proj", "key_proj")
                     if attention.share_att_key
                     else tuple(
                         name
@@ -291,11 +326,13 @@ def cache_relative_projections(model: Any) -> None:
                 )
                 projections = []
                 for name in names:
-                    projection = RelativeProjection(getattr(attention, name), relative)
+                    projection = RelativeProjection(getattr(attention, name), relative, sliced)
                     projection.projected_input_shape = relative.shape
-                    setattr(attention, name, projection)
+                    patch(attention, name, projection)
                     projections.append(projection)
-                original = attention.disentangled_attention_bias
+                original = getattr(attention, method)
+                if sliced:
+                    original = shape_based_relative_bias(original)
 
                 def bias(
                     *args: Any,
@@ -311,10 +348,31 @@ def cache_relative_projections(model: Any) -> None:
                         for projection in projections:
                             projection.relative_call = False
 
-                attention.disentangled_attention_bias = bias
+                patch(attention, method, bias)
                 found += len(projections)
     if not found:
         raise ValueError("c8 found no supported relative projections")
+
+
+def shape_based_relative_bias(method: Any) -> Any:
+    """Keep native DeBERTa v1 arithmetic, with a symbolic shape-only attention span."""
+    function = method.__func__
+    if "compute_attention_span" not in function.__code__.co_names:
+        raise ValueError("Unsupported DeBERTa relative attention span implementation")
+
+    def span(query_layer: Any, key_layer: Any, max_relative_positions: int) -> Any:
+        return min(max(query_layer.size(-2), key_layer.size(-2)), max_relative_positions)
+
+    # A private globals mapping keeps other models and the Transformers module unchanged.
+    adapted = FunctionType(
+        function.__code__,
+        {**function.__globals__, "compute_attention_span": span},
+        function.__name__,
+        function.__defaults__,
+        function.__closure__,
+    )
+    adapted.__kwdefaults__ = function.__kwdefaults__
+    return MethodType(adapted, method.__self__)
 
 
 def cache_positions() -> None:
