@@ -29,6 +29,8 @@ def split_rules(spec):
         raise ValueError("Rules require a supported native eager adapter")
     if "u1" in rules and "u4" not in rules:
         raise ValueError("U1 requires U4")
+    if "u6" in rules and "c21" not in rules:
+        raise ValueError("U6 packs the C21 classifier call; it requires C21")
     excluded = contract_exclusions(spec)
     for rule in rules:
         if rule in excluded:
@@ -60,7 +62,7 @@ class RuleAdapter:
         self.graph_policy = "prepared"
         self.structural_skipped, self.already_active = {}, []
         self.observed, self.last_active = {}, []
-        self.units, self.prefix, self.cpu_ids = None, None, None
+        self.units, self.prefix, self.cpu_ids, self.pack = None, None, None, None
         self.metadata = native.metadata
         self.metadata["variant_sha256"] = digest(spec)
         self.metadata["team_rules"] = {
@@ -128,6 +130,10 @@ class RuleAdapter:
             self._precast()
         if "c3" in self.requested:
             self._short_head()
+        if "c14" in self.requested:
+            self._mask_free_causal(module)
+        if "c6" in self.requested:
+            self._flex_softcap()
         if {"u5", "c15"}.intersection(self.requested):
             self._patch(self.native, "_hf_inputs", self._hf_inputs)
         if "u5" in self.requested:
@@ -136,6 +142,8 @@ class RuleAdapter:
             self._prefix_constants(module)
         if "c21" in self.requested:
             self._classifier()
+        if "u6" in self.requested:
+            self._packed_encoder(module)
         family = self.spec["adapter"]
         if family not in ("d3_decision", "open"):
             target = model.encoder if family == "gliner" else model
@@ -349,6 +357,46 @@ class RuleAdapter:
         limit = self.native.limit
         self.prefix["positions"] = size + torch.arange(limit, device=device)[None]
 
+    def _mask_free_causal(self, module):
+        """C14: causal SDPA without a dense mask for one unpadded sequence."""
+        from transformers import AttentionInterface
+        from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+
+        config = self.native.model.config.get_text_config()
+        if not module.rule_features(config.to_dict())["causal_attention"]:
+            self.structural_skipped["c14"] = "Mask-free attention needs a full causal decoder"
+            return
+        AttentionInterface.register("team_causal", module.causal_attention)
+        AttentionMaskInterface.register("team_causal", sdpa_mask)
+        self._attention_implementation("team_causal")
+
+    def _flex_softcap(self):
+        """C6: soft-capped attention through flex_attention instead of eager T x T scores."""
+        config = self.native.model.config.get_text_config()
+        if not getattr(config, "attn_logit_softcapping", None):
+            self.structural_skipped["c6"] = "Attention logits are not soft-capped"
+            return
+        self._attention_implementation("flex_attention")
+
+    def _packed_encoder(self, module):
+        """U6: DeBERTa-v2 layers on real tokens; padding is restored only around attention."""
+        target = self.native.target
+        encoders = [m for m in target.modules() if type(m).__name__ == "DebertaV2Encoder"]
+        steps = [getattr(m, "z_steps", 0) for m in target.modules()]
+        if (
+            len(encoders) != 1
+            or encoders[0].conv is not None
+            or any(step > 1 for step in steps)
+            or "c21" in self.structural_skipped
+        ):
+            self.structural_skipped["u6"] = "Needs one DeBERTa-v2 encoder behind the C21 call"
+            return
+        pack_cls, layer_cls = module.packed_modules()
+        self.pack, self._pack_indices = pack_cls(), module.pack_indices
+        layers = encoders[0].layer
+        for i, layer in enumerate(list(layers)):
+            self._patch(layers, str(i), layer_cls(layer, self.pack, i == 0, i == len(layers) - 1))
+
     def _attention_implementation(self, name):
         model, native = self.native.model, self.native
         original = model.config._attn_implementation
@@ -444,10 +492,23 @@ class RuleAdapter:
             task = batch.task_types[i].index("classifications")
             positions.append([int(p) for p in batch.schema_special_indices[i][task][1:]])
         device = native.device
-        # Calling the module keeps native input hooks and the encoder's own optimized path.
-        hidden = native.target(
-            input_ids=batch.input_ids.to(device), attention_mask=batch.attention_mask.to(device)
-        ).last_hidden_state
+        rows, length = batch.input_ids.shape
+        packed = (
+            self.pack is not None
+            and "u6" in scope(self.spec["adapter"], self.requested, rows, length)[0]
+        )
+        if packed:
+            indices = self._pack_indices(batch.attention_mask).to(device)
+            self.pack.take, self.pack.put, self.pack.shape = indices[0], indices[1], (rows, length)
+        try:
+            # Calling the module keeps native input hooks and the encoder's own optimized path.
+            hidden = native.target(
+                input_ids=batch.input_ids.to(device),
+                attention_mask=batch.attention_mask.to(device),
+            ).last_hidden_state
+        finally:
+            if packed:
+                self.pack.take = self.pack.put = None
         index = torch.tensor(positions, device=device)
         rows = hidden.gather(1, index[..., None].expand(-1, -1, hidden.shape[-1]))
         logits = native.model.classifier(rows).squeeze(-1)

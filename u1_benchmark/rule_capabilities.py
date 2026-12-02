@@ -18,11 +18,11 @@ CAPABILITIES = {
     "d3_decision": RuleCapability("system_one", ("c7", "c12")),
     "koala": RuleCapability("classifier", ("c12", "c8", "u4", "u1")),
     "llama": RuleCapability("classifier", ("c12", "c8", "u4", "u1")),
-    "gliner": RuleCapability("encoder", ("c12", "c8", "c21", "u4", "u1")),
+    "gliner": RuleCapability("encoder", ("c12", "c8", "c21", "u6", "u4", "u1")),
     "laya": RuleCapability("sdk_forward", ("c9", "u4", "u1")),
     "halo": RuleCapability("causal_scoring", ("c7", "u4", "u1")),
-    "shield": RuleCapability("causal_scoring", ("c3", "u4", "u1")),
-    "hive": RuleCapability("single_token_generation", ("c13", "u5", "c15", "u4", "u1")),
+    "shield": RuleCapability("causal_scoring", ("c3", "c6", "u4", "u1")),
+    "hive": RuleCapability("single_token_generation", ("c13", "c14", "u5", "c15", "u4", "u1")),
     "open": RuleCapability("generation", ("c4",)),
 }
 
@@ -46,6 +46,8 @@ def scope(adapter, rules, batch_size, length):
     for rule in rules:
         if rule == "u1" and batch_size != 1:
             skipped[rule] = "CUDA graphs require batch_size=1"
+        if rule == "u6" and batch_size == 1:
+            skipped[rule] = "Packing needs padded batches (batch_size > 1)"
         if (
             adapter in ("halo", "shield", "hive", "open")
             and batch_size != 1
@@ -86,7 +88,10 @@ def propose(spec, features, comparison, grid, bounds):
         ("c8", features.get("relative_positions", False)),
         ("c7", features.get("linear_attention", False)),
         ("c9", comparison == "parameter"),
+        ("c14", features.get("causal_attention", False)),
         ("c15", features.get("causal_attention", False)),
+        ("c6", features.get("softcap_attention", False)),
+        ("u6", features.get("packed_encoder", False)),
     ):
         if rule in rules and not allowed:
             rules.remove(rule)
