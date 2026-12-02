@@ -1,0 +1,111 @@
+{
+  "schema_version": 4,
+  "baseline": {
+    "adapter": "hive",
+    "weights": {
+      "repo": "hivetrace/HiveTraceGuard-Pro",
+      "revision": "ed008276c96253e14885e6ade3b7b6d58daa2480"
+    },
+    "tokenizer": {
+      "repo": "hivetrace/HiveTraceGuard-Pro",
+      "revision": "ed008276c96253e14885e6ade3b7b6d58daa2480"
+    },
+    "template": null,
+    "preparation": {
+      "limit": 4096
+    },
+    "scoring": {
+      "max_new_tokens": 1
+    },
+    "execution": {
+      "runtime": "eager",
+      "dtype": "bfloat16",
+      "attention": "native",
+      "sdpa_backend": null,
+      "linear_attention": "reference"
+    }
+  },
+  "buckets": {
+    "B1": {
+      "min": 1,
+      "max": 512
+    },
+    "B2": {
+      "min": 513,
+      "max": 1024
+    },
+    "B3": {
+      "min": 1025,
+      "max": 2048
+    },
+    "B4": {
+      "min": 2049,
+      "max": 4096
+    }
+  },
+  "batch_sizes_by_bucket": {
+    "B1": [
+      1
+    ],
+    "B2": [
+      1
+    ],
+    "B3": [
+      1
+    ],
+    "B4": [
+      1
+    ]
+  },
+  "mode": "search",
+  "comparison": "engineering",
+  "seed": 17,
+  "timeout_seconds": 36000,
+  "environment": "/workspace/u1-env",
+  "data": {
+    "path": "/workspace/guardrails/data/speed/rules-v4",
+    "manifest_sha256": "7b91ff25ee78b0eb589fb55339c32abc9fef29877135d8df1d1c64b01a90d7e4"
+  },
+  "quality_batch_sizes": [
+    1
+  ],
+  "candidate": {
+    "adapter": {
+      "module": "rules/adapter.py",
+      "source_sha256": "bc5204330a9fe0fc34c5a1992aea81bfee6f52f98a584da99a2f55e459ecf01d",
+      "dependencies": {}
+    },
+    "weights": {
+      "repo": "hivetrace/HiveTraceGuard-Pro",
+      "revision": "ed008276c96253e14885e6ade3b7b6d58daa2480"
+    },
+    "tokenizer": {
+      "repo": "hivetrace/HiveTraceGuard-Pro",
+      "revision": "ed008276c96253e14885e6ade3b7b6d58daa2480"
+    },
+    "template": null,
+    "preparation": {
+      "limit": 4096
+    },
+    "scoring": {
+      "max_new_tokens": 1
+    },
+    "execution": {
+      "runtime": "eager",
+      "dtype": "bfloat16",
+      "attention": "native",
+      "sdpa_backend": null,
+      "linear_attention": "reference",
+      "model": "hive",
+      "rules": [
+        "c13",
+        "c14",
+        "c15",
+        "u5",
+        "u4",
+        "u1"
+      ],
+      "batch": 1
+    }
+  }
+}

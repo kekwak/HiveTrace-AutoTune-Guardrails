@@ -1,0 +1,98 @@
+{
+  "schema_version": 4,
+  "baseline": {
+    "adapter": "gliner",
+    "weights": {
+      "repo": "hivetrace/gliner-guard-omni",
+      "revision": "763f8aa9a7714dd2c3264f3751acdd5d854c5ac4"
+    },
+    "tokenizer": {
+      "repo": "hivetrace/gliner-guard-omni",
+      "revision": "763f8aa9a7714dd2c3264f3751acdd5d854c5ac4"
+    },
+    "template": null,
+    "preparation": {
+      "limit": 512
+    },
+    "scoring": {},
+    "execution": {
+      "runtime": "eager",
+      "dtype": "float32",
+      "attention": "eager",
+      "sdpa_backend": null,
+      "linear_attention": "reference"
+    },
+    "sdk_assets": {
+      "config": {
+        "repo": "hivetrace/gliner-guard-omni",
+        "revision": "763f8aa9a7714dd2c3264f3751acdd5d854c5ac4",
+        "file": "config.json"
+      }
+    }
+  },
+  "buckets": {
+    "B1": {
+      "min": 1,
+      "max": 512
+    }
+  },
+  "batch_sizes_by_bucket": {
+    "B1": [
+      16
+    ]
+  },
+  "mode": "search",
+  "comparison": "engineering",
+  "seed": 17,
+  "timeout_seconds": 36000,
+  "environment": "/workspace/u1-env",
+  "data": {
+    "path": "/workspace/guardrails/data/speed/rules-v4",
+    "manifest_sha256": "709d1ed0d615ce1cd6de7a92dccb273c61c9a2ce8078abc3ace333a704bbfe09"
+  },
+  "quality_batch_sizes": [
+    1
+  ],
+  "candidate": {
+    "adapter": {
+      "module": "rules/adapter.py",
+      "source_sha256": "836cdf1a5036c90ee23c282b84b4aec52eede3800163f0ba1da7bac8bd97a851",
+      "dependencies": {}
+    },
+    "weights": {
+      "repo": "hivetrace/gliner-guard-omni",
+      "revision": "763f8aa9a7714dd2c3264f3751acdd5d854c5ac4"
+    },
+    "tokenizer": {
+      "repo": "hivetrace/gliner-guard-omni",
+      "revision": "763f8aa9a7714dd2c3264f3751acdd5d854c5ac4"
+    },
+    "template": null,
+    "preparation": {
+      "limit": 512
+    },
+    "scoring": {},
+    "execution": {
+      "runtime": "eager",
+      "dtype": "float32",
+      "attention": "eager",
+      "sdpa_backend": null,
+      "linear_attention": "reference",
+      "model": "gliner",
+      "rules": [
+        "c12",
+        "c8",
+        "u4",
+        "u1"
+      ],
+      "batch": 16
+    },
+    "sdk_assets": {
+      "config": {
+        "repo": "hivetrace/gliner-guard-omni",
+        "revision": "763f8aa9a7714dd2c3264f3751acdd5d854c5ac4",
+        "file": "config.json"
+      }
+    }
+  }
+}

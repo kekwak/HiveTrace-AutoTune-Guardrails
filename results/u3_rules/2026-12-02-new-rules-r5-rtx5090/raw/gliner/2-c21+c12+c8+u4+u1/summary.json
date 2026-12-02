@@ -1,0 +1,3105 @@
+{
+  "schema_version": 4,
+  "result_version": 4,
+  "protocol_version": "u1-static-batch-v4",
+  "resolved_sha256": "1396511fd6e7656efdab3854d8d01639897612531b6885cbe849959f59ecf2e7",
+  "mode": "search",
+  "comparison": "engineering",
+  "status": "exploratory",
+  "complete": true,
+  "speed_status": "exploratory",
+  "verdict_status": "unchanged",
+  "cells": {
+    "B1/1": {
+      "bucket": "B1",
+      "batch_size": 1,
+      "complete": true,
+      "faster": false,
+      "timing_unit": "batch",
+      "throughput": {
+        "candidate": {
+          "batches": 1200,
+          "texts": 1200,
+          "latency_ms": 6029.059610999996,
+          "useful_tokens": 257496,
+          "padded_tokens": 257496,
+          "requests_per_second": 199.03601513751906,
+          "padding_fraction": 0.0
+        },
+        "baseline": {
+          "batches": 1200,
+          "texts": 1200,
+          "latency_ms": 39995.39505099996,
+          "useful_tokens": 257496,
+          "padded_tokens": 257496,
+          "requests_per_second": 30.003454109399968,
+          "padding_fraction": 0.0
+        }
+      },
+      "errors": [],
+      "p50": {
+        "baseline_ms": 32.202053,
+        "candidate_ms": 4.848098,
+        "ratio": 0.1505524508018169,
+        "ratio_interval_95": null
+      },
+      "p95": {
+        "baseline_ms": 43.4862356,
+        "candidate_ms": 7.77283305,
+        "ratio": 0.17874237543798802,
+        "ratio_interval_95": null
+      },
+      "status": "exploratory",
+      "speed_status": "exploratory",
+      "paired": false,
+      "p95_reduction": 0.821257624562012,
+      "reference_diagnostics": {
+        "bucket": "B1",
+        "batch_size": 1,
+        "complete": true,
+        "faster": false,
+        "timing_unit": "batch",
+        "throughput": {
+          "baseline": {
+            "batches": 1200,
+            "texts": 1200,
+            "latency_ms": 39995.39505099996,
+            "useful_tokens": 257496,
+            "padded_tokens": 257496,
+            "requests_per_second": 30.003454109399968,
+            "padding_fraction": 0.0
+          }
+        },
+        "errors": [],
+        "baseline_series_p95_ms": [
+          38.208898049999995,
+          40.96805229999998,
+          47.36096155
+        ],
+        "baseline_drift_p95": 0.23952702032975814,
+        "aa": {
+          "baseline_ms": 33.12566054999999,
+          "candidate_ms": 34.1647677,
+          "ratio": 1.031368646926499,
+          "ratio_interval_95": [
+            0.9921180936529609,
+            1.031368646926499
+          ],
+          "block_ratios": [
+            1.00905803594707,
+            0.9948528265315937
+          ]
+        },
+        "aa_envelope_p95": 0.009058035947069998,
+        "stability_assessed": false,
+        "noise_flags": null,
+        "uncertainty_note": "Descriptive block bootstrap over 3 series; no baseline stability threshold or independent confirmation",
+        "p50": {
+          "baseline_ms": 32.202053,
+          "baseline_interval_95_ms": [
+            31.717607,
+            32.4173605
+          ]
+        },
+        "p95": {
+          "baseline_ms": 43.4862356,
+          "baseline_interval_95_ms": [
+            38.208898049999995,
+            47.36096155
+          ]
+        },
+        "status": "baseline_complete",
+        "speed_status": "measured_baseline",
+        "verdicts": {
+          "n": 400,
+          "changed_count": 0,
+          "changed_fraction": 0.0,
+          "changed_ids": [],
+          "unstable_ids": [],
+          "max_abs_score_delta": {
+            "safe": 0,
+            "unsafe": 0
+          },
+          "directions": [],
+          "status": "ok"
+        },
+        "verdict_status": "unchanged",
+        "series_evidence": [
+          {
+            "source": "run",
+            "stage": "latency",
+            "variant": "baseline",
+            "bucket": "B1",
+            "batch_size": 1,
+            "phase": "aa",
+            "block": 0,
+            "side": "a",
+            "preparation": {
+              "status": "measured",
+              "setup_seconds": {
+                "status": "measured",
+                "value": 10.318875553000908
+              },
+              "warmup_seconds": {
+                "status": "measured",
+                "value": 1.2323941779995948
+              },
+              "backend_preparation_seconds": {
+                "status": "measured",
+                "value": 3.4410000807838514e-05
+              }
+            },
+            "memory": {
+              "status": "measured",
+              "sampler": {
+                "setup": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 2008.0,
+                  "valid_gpu_samples": 17,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "inference": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 2008.0,
+                  "valid_gpu_samples": 13,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "status": "measured",
+                "sampling_may_miss_short_peaks": true
+              },
+              "torch_setup": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1228923904
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1291845632
+                }
+              },
+              "torch_inference": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1372596224
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1428160512
+                }
+              }
+            },
+            "size": {
+              "unique_parameter_buffer_storage_bytes": {
+                "status": "measured",
+                "value": 1228398676
+              },
+              "checkpoint_files_bytes": {
+                "status": "measured",
+                "files": {
+                  "model.safetensors": 1228421964
+                },
+                "total_bytes": 1228421964
+              },
+              "export_files_bytes": {
+                "status": "measured",
+                "files": {},
+                "total_bytes": 0
+              },
+              "status": "measured",
+              "dtypes": [
+                "torch.float32",
+                "torch.int64"
+              ],
+              "original_encoder_retained": false
+            }
+          },
+          {
+            "source": "run",
+            "stage": "latency",
+            "variant": "baseline",
+            "bucket": "B1",
+            "batch_size": 1,
+            "phase": "aa",
+            "block": 0,
+            "side": "b",
+            "preparation": {
+              "status": "measured",
+              "setup_seconds": {
+                "status": "measured",
+                "value": 10.600107280000884
+              },
+              "warmup_seconds": {
+                "status": "measured",
+                "value": 1.189377571001387
+              },
+              "backend_preparation_seconds": {
+                "status": "measured",
+                "value": 3.096000000368804e-05
+              }
+            },
+            "memory": {
+              "status": "measured",
+              "sampler": {
+                "setup": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 2008.0,
+                  "valid_gpu_samples": 16,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "inference": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 2008.0,
+                  "valid_gpu_samples": 14,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "status": "measured",
+                "sampling_may_miss_short_peaks": true
+              },
+              "torch_setup": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1228923904
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1291845632
+                }
+              },
+              "torch_inference": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1372596224
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1428160512
+                }
+              }
+            },
+            "size": {
+              "unique_parameter_buffer_storage_bytes": {
+                "status": "measured",
+                "value": 1228398676
+              },
+              "checkpoint_files_bytes": {
+                "status": "measured",
+                "files": {
+                  "model.safetensors": 1228421964
+                },
+                "total_bytes": 1228421964
+              },
+              "export_files_bytes": {
+                "status": "measured",
+                "files": {},
+                "total_bytes": 0
+              },
+              "status": "measured",
+              "dtypes": [
+                "torch.float32",
+                "torch.int64"
+              ],
+              "original_encoder_retained": false
+            }
+          },
+          {
+            "source": "run",
+            "stage": "latency",
+            "variant": "baseline",
+            "bucket": "B1",
+            "batch_size": 1,
+            "phase": "aa",
+            "block": 1,
+            "side": "b",
+            "preparation": {
+              "status": "measured",
+              "setup_seconds": {
+                "status": "measured",
+                "value": 10.547937031999027
+              },
+              "warmup_seconds": {
+                "status": "measured",
+                "value": 1.2525579609991837
+              },
+              "backend_preparation_seconds": {
+                "status": "measured",
+                "value": 3.0270000934251584e-05
+              }
+            },
+            "memory": {
+              "status": "measured",
+              "sampler": {
+                "setup": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1994.0,
+                  "valid_gpu_samples": 17,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "inference": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1994.0,
+                  "valid_gpu_samples": 14,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "status": "measured",
+                "sampling_may_miss_short_peaks": true
+              },
+              "torch_setup": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1228923904
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1291845632
+                }
+              },
+              "torch_inference": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1363568128
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1413480448
+                }
+              }
+            },
+            "size": {
+              "unique_parameter_buffer_storage_bytes": {
+                "status": "measured",
+                "value": 1228398676
+              },
+              "checkpoint_files_bytes": {
+                "status": "measured",
+                "files": {
+                  "model.safetensors": 1228421964
+                },
+                "total_bytes": 1228421964
+              },
+              "export_files_bytes": {
+                "status": "measured",
+                "files": {},
+                "total_bytes": 0
+              },
+              "status": "measured",
+              "dtypes": [
+                "torch.float32",
+                "torch.int64"
+              ],
+              "original_encoder_retained": false
+            }
+          },
+          {
+            "source": "run",
+            "stage": "latency",
+            "variant": "baseline",
+            "bucket": "B1",
+            "batch_size": 1,
+            "phase": "aa",
+            "block": 1,
+            "side": "a",
+            "preparation": {
+              "status": "measured",
+              "setup_seconds": {
+                "status": "measured",
+                "value": 10.17154790099994
+              },
+              "warmup_seconds": {
+                "status": "measured",
+                "value": 1.1822674150007515
+              },
+              "backend_preparation_seconds": {
+                "status": "measured",
+                "value": 4.163999983575195e-05
+              }
+            },
+            "memory": {
+              "status": "measured",
+              "sampler": {
+                "setup": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1994.0,
+                  "valid_gpu_samples": 16,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "inference": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1994.0,
+                  "valid_gpu_samples": 14,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "status": "measured",
+                "sampling_may_miss_short_peaks": true
+              },
+              "torch_setup": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1228923904
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1291845632
+                }
+              },
+              "torch_inference": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1363568128
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1413480448
+                }
+              }
+            },
+            "size": {
+              "unique_parameter_buffer_storage_bytes": {
+                "status": "measured",
+                "value": 1228398676
+              },
+              "checkpoint_files_bytes": {
+                "status": "measured",
+                "files": {
+                  "model.safetensors": 1228421964
+                },
+                "total_bytes": 1228421964
+              },
+              "export_files_bytes": {
+                "status": "measured",
+                "files": {},
+                "total_bytes": 0
+              },
+              "status": "measured",
+              "dtypes": [
+                "torch.float32",
+                "torch.int64"
+              ],
+              "original_encoder_retained": false
+            }
+          },
+          {
+            "source": "run",
+            "stage": "latency",
+            "variant": "baseline",
+            "bucket": "B1",
+            "batch_size": 1,
+            "phase": "baseline",
+            "block": 0,
+            "side": "a",
+            "preparation": {
+              "status": "measured",
+              "setup_seconds": {
+                "status": "measured",
+                "value": 10.701903214001504
+              },
+              "warmup_seconds": {
+                "status": "measured",
+                "value": 1.2843487329992058
+              },
+              "backend_preparation_seconds": {
+                "status": "measured",
+                "value": 0.000153603001308511
+              }
+            },
+            "memory": {
+              "status": "measured",
+              "sampler": {
+                "setup": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1982.0,
+                  "valid_gpu_samples": 21,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "inference": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1990.0,
+                  "valid_gpu_samples": 244,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "status": "measured",
+                "sampling_may_miss_short_peaks": true
+              },
+              "torch_setup": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1228923904
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1291845632
+                }
+              },
+              "torch_inference": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1372596224
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1409286144
+                }
+              }
+            },
+            "size": {
+              "unique_parameter_buffer_storage_bytes": {
+                "status": "measured",
+                "value": 1228398676
+              },
+              "checkpoint_files_bytes": {
+                "status": "measured",
+                "files": {
+                  "model.safetensors": 1228421964
+                },
+                "total_bytes": 1228421964
+              },
+              "export_files_bytes": {
+                "status": "measured",
+                "files": {},
+                "total_bytes": 0
+              },
+              "status": "measured",
+              "dtypes": [
+                "torch.float32",
+                "torch.int64"
+              ],
+              "original_encoder_retained": false
+            }
+          },
+          {
+            "source": "run",
+            "stage": "latency",
+            "variant": "baseline",
+            "bucket": "B1",
+            "batch_size": 1,
+            "phase": "baseline",
+            "block": 1,
+            "side": "a",
+            "preparation": {
+              "status": "measured",
+              "setup_seconds": {
+                "status": "measured",
+                "value": 10.638746434000495
+              },
+              "warmup_seconds": {
+                "status": "measured",
+                "value": 1.3464010909992794
+              },
+              "backend_preparation_seconds": {
+                "status": "measured",
+                "value": 0.00023863299975346308
+              }
+            },
+            "memory": {
+              "status": "measured",
+              "sampler": {
+                "setup": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 2006.0,
+                  "valid_gpu_samples": 23,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "inference": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 2008.0,
+                  "valid_gpu_samples": 250,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "status": "measured",
+                "sampling_may_miss_short_peaks": true
+              },
+              "torch_setup": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1228923904
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1291845632
+                }
+              },
+              "torch_inference": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1372596224
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1428160512
+                }
+              }
+            },
+            "size": {
+              "unique_parameter_buffer_storage_bytes": {
+                "status": "measured",
+                "value": 1228398676
+              },
+              "checkpoint_files_bytes": {
+                "status": "measured",
+                "files": {
+                  "model.safetensors": 1228421964
+                },
+                "total_bytes": 1228421964
+              },
+              "export_files_bytes": {
+                "status": "measured",
+                "files": {},
+                "total_bytes": 0
+              },
+              "status": "measured",
+              "dtypes": [
+                "torch.float32",
+                "torch.int64"
+              ],
+              "original_encoder_retained": false
+            }
+          },
+          {
+            "source": "run",
+            "stage": "latency",
+            "variant": "baseline",
+            "bucket": "B1",
+            "batch_size": 1,
+            "phase": "baseline",
+            "block": 2,
+            "side": "a",
+            "preparation": {
+              "status": "measured",
+              "setup_seconds": {
+                "status": "measured",
+                "value": 10.514382806000867
+              },
+              "warmup_seconds": {
+                "status": "measured",
+                "value": 1.218244928999411
+              },
+              "backend_preparation_seconds": {
+                "status": "measured",
+                "value": 0.00010513100096432026
+              }
+            },
+            "memory": {
+              "status": "measured",
+              "sampler": {
+                "setup": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1986.0,
+                  "valid_gpu_samples": 21,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "inference": {
+                  "status": "measured",
+                  "sampled_gpu_peak_mib": 1998.0,
+                  "valid_gpu_samples": 250,
+                  "host_rss_peak_bytes": {
+                    "status": "unavailable",
+                    "value": null
+                  }
+                },
+                "status": "measured",
+                "sampling_may_miss_short_peaks": true
+              },
+              "torch_setup": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1228923904
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1291845632
+                }
+              },
+              "torch_inference": {
+                "status": "measured",
+                "allocated_bytes": {
+                  "status": "measured",
+                  "value": 1372596224
+                },
+                "reserved_bytes": {
+                  "status": "measured",
+                  "value": 1417674752
+                }
+              }
+            },
+            "size": {
+              "unique_parameter_buffer_storage_bytes": {
+                "status": "measured",
+                "value": 1228398676
+              },
+              "checkpoint_files_bytes": {
+                "status": "measured",
+                "files": {
+                  "model.safetensors": 1228421964
+                },
+                "total_bytes": 1228421964
+              },
+              "export_files_bytes": {
+                "status": "measured",
+                "files": {},
+                "total_bytes": 0
+              },
+              "status": "measured",
+              "dtypes": [
+                "torch.float32",
+                "torch.int64"
+              ],
+              "original_encoder_retained": false
+            }
+          }
+        ],
+        "preparation_status": "measured",
+        "memory_status": "measured",
+        "size_status": "measured",
+        "profiles": {
+          "status": "not_requested",
+          "variants": {}
+        },
+        "profile_status": "not_requested"
+      },
+      "uncertainty_note": "Separate runs are not paired; no paired confidence interval or final acceptance.",
+      "verdicts": {
+        "n": 400,
+        "changed_count": 0,
+        "changed_fraction": 0.0,
+        "changed_ids": [],
+        "unstable_ids": [],
+        "max_abs_score_delta": {
+          "safe": 2.175569534301758e-06,
+          "unsafe": 2.1457672119140625e-06
+        },
+        "directions": [],
+        "status": "ok"
+      },
+      "verdict_status": "unchanged",
+      "series_evidence": [
+        {
+          "source": "reference",
+          "stage": "latency",
+          "variant": "baseline",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "aa",
+          "block": 0,
+          "side": "a",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.318875553000908
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 1.2323941779995948
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 3.4410000807838514e-05
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2008.0,
+                "valid_gpu_samples": 17,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2008.0,
+                "valid_gpu_samples": 13,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1228923904
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1291845632
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1372596224
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1428160512
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "reference",
+          "stage": "latency",
+          "variant": "baseline",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "aa",
+          "block": 0,
+          "side": "b",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.600107280000884
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 1.189377571001387
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 3.096000000368804e-05
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2008.0,
+                "valid_gpu_samples": 16,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2008.0,
+                "valid_gpu_samples": 14,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1228923904
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1291845632
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1372596224
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1428160512
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "reference",
+          "stage": "latency",
+          "variant": "baseline",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "aa",
+          "block": 1,
+          "side": "b",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.547937031999027
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 1.2525579609991837
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 3.0270000934251584e-05
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1994.0,
+                "valid_gpu_samples": 17,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1994.0,
+                "valid_gpu_samples": 14,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1228923904
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1291845632
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1363568128
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1413480448
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "reference",
+          "stage": "latency",
+          "variant": "baseline",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "aa",
+          "block": 1,
+          "side": "a",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.17154790099994
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 1.1822674150007515
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 4.163999983575195e-05
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1994.0,
+                "valid_gpu_samples": 16,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1994.0,
+                "valid_gpu_samples": 14,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1228923904
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1291845632
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1363568128
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1413480448
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "reference",
+          "stage": "latency",
+          "variant": "baseline",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "baseline",
+          "block": 0,
+          "side": "a",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.701903214001504
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 1.2843487329992058
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 0.000153603001308511
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1982.0,
+                "valid_gpu_samples": 21,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1990.0,
+                "valid_gpu_samples": 244,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1228923904
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1291845632
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1372596224
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1409286144
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "reference",
+          "stage": "latency",
+          "variant": "baseline",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "baseline",
+          "block": 1,
+          "side": "a",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.638746434000495
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 1.3464010909992794
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 0.00023863299975346308
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2006.0,
+                "valid_gpu_samples": 23,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2008.0,
+                "valid_gpu_samples": 250,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1228923904
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1291845632
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1372596224
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1428160512
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "reference",
+          "stage": "latency",
+          "variant": "baseline",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "baseline",
+          "block": 2,
+          "side": "a",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.514382806000867
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 1.218244928999411
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 0.00010513100096432026
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1986.0,
+                "valid_gpu_samples": 21,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 1998.0,
+                "valid_gpu_samples": 250,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1228923904
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1291845632
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1372596224
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1417674752
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "run",
+          "stage": "latency",
+          "variant": "candidate",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "search",
+          "block": 0,
+          "side": "b",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 10.892484350000814
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 0.09589321500061487
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 14.103575502998865
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2492.0,
+                "valid_gpu_samples": 156,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2466.0,
+                "valid_gpu_samples": 203,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1334637568
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1457520640
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1470307328
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1835008000
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "run",
+          "stage": "latency",
+          "variant": "candidate",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "search",
+          "block": 1,
+          "side": "b",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 11.325856848001422
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 0.09241300199937541
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 10.563365326999701
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2468.0,
+                "valid_gpu_samples": 120,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2442.0,
+                "valid_gpu_samples": 201,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1334637568
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1457520640
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1469783040
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1809842176
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        },
+        {
+          "source": "run",
+          "stage": "latency",
+          "variant": "candidate",
+          "bucket": "B1",
+          "batch_size": 1,
+          "phase": "search",
+          "block": 2,
+          "side": "b",
+          "preparation": {
+            "status": "measured",
+            "setup_seconds": {
+              "status": "measured",
+              "value": 11.811817309000617
+            },
+            "warmup_seconds": {
+              "status": "measured",
+              "value": 0.09628327000064019
+            },
+            "backend_preparation_seconds": {
+              "status": "measured",
+              "value": 12.032709267999962
+            }
+          },
+          "memory": {
+            "status": "measured",
+            "sampler": {
+              "setup": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2466.0,
+                "valid_gpu_samples": 136,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "inference": {
+                "status": "measured",
+                "sampled_gpu_peak_mib": 2430.0,
+                "valid_gpu_samples": 205,
+                "host_rss_peak_bytes": {
+                  "status": "unavailable",
+                  "value": null
+                }
+              },
+              "status": "measured",
+              "sampling_may_miss_short_peaks": true
+            },
+            "torch_setup": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1334637568
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1457520640
+              }
+            },
+            "torch_inference": {
+              "status": "measured",
+              "allocated_bytes": {
+                "status": "measured",
+                "value": 1470176256
+              },
+              "reserved_bytes": {
+                "status": "measured",
+                "value": 1797259264
+              }
+            }
+          },
+          "size": {
+            "unique_parameter_buffer_storage_bytes": {
+              "status": "measured",
+              "value": 1228398676
+            },
+            "checkpoint_files_bytes": {
+              "status": "measured",
+              "files": {
+                "model.safetensors": 1228421964
+              },
+              "total_bytes": 1228421964
+            },
+            "export_files_bytes": {
+              "status": "measured",
+              "files": {},
+              "total_bytes": 0
+            },
+            "status": "measured",
+            "dtypes": [
+              "torch.float32",
+              "torch.int64"
+            ],
+            "original_encoder_retained": false
+          }
+        }
+      ],
+      "preparation_status": "measured",
+      "memory_status": "measured",
+      "size_status": "measured",
+      "profiles": {
+        "status": "not_requested",
+        "variants": {}
+      },
+      "profile_status": "not_requested"
+    }
+  },
+  "all_cells_faster": false,
+  "all_cells_meet_threshold": false,
+  "independently_confirmed": false,
+  "environment": {
+    "cpu_threads": 2,
+    "cuda": "13.0",
+    "cudnn": 91900,
+    "cudnn_tf32": false,
+    "deterministic": true,
+    "deterministic_warn_only": true,
+    "driver": "595.112.07",
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "interop_threads": 1,
+    "monitor_method": "nvidia-smi-stream-100ms-v2",
+    "packages": {
+      "accelerate": "1.15.0",
+      "annotated-doc": "0.0.5",
+      "annotated-types": "0.8.0",
+      "anyio": "4.15.1",
+      "certifi": "2026.10.23",
+      "charset-normalizer": "3.5.2",
+      "click": "8.5.0",
+      "cloudpickle": "3.1.2",
+      "coloredlogs": "15.0.1",
+      "cuda-bindings": "13.4.4",
+      "cuda-pathfinder": "1.8.4",
+      "cuda-toolkit": "13.0.2",
+      "einops": "0.8.2",
+      "filelock": "4.2.4",
+      "fla-core": "0.4.2",
+      "flash-linear-attention": "0.4.2",
+      "flatbuffers": "25.12.19",
+      "fsspec": "2026.9.0",
+      "gliner2": "2.1.0",
+      "h11": "0.16.0",
+      "hf-xet": "1.7.1",
+      "httpcore": "1.0.9",
+      "httpx": "0.28.1",
+      "huggingface-hub": "1.33.0",
+      "humanfriendly": "10.0",
+      "idna": "3.20",
+      "jinja2": "3.1.6",
+      "joblib": "1.6.0",
+      "laya": "0.3.20",
+      "markdown-it-py": "4.2.0",
+      "markupsafe": "3.0.4",
+      "mdurl": "0.1.2",
+      "ml-dtypes": "0.6.0",
+      "mpmath": "1.3.0",
+      "narwhals": "2.28.0",
+      "networkx": "3.7",
+      "numpy": "2.1.3",
+      "nvidia-cublas": "13.1.0.3",
+      "nvidia-cublas-cu12": "12.8.4.1",
+      "nvidia-cuda-cupti": "13.0.85",
+      "nvidia-cuda-nvrtc": "13.0.88",
+      "nvidia-cuda-runtime": "13.0.96",
+      "nvidia-cuda-runtime-cu12": "12.8.90",
+      "nvidia-cudnn-cu12": "9.19.0.56",
+      "nvidia-cudnn-cu13": "9.19.0.56",
+      "nvidia-cufft": "12.0.0.61",
+      "nvidia-cufft-cu12": "11.3.3.83",
+      "nvidia-cufile": "1.15.1.6",
+      "nvidia-curand": "10.4.0.35",
+      "nvidia-curand-cu12": "10.3.9.90",
+      "nvidia-cusolver": "12.0.4.66",
+      "nvidia-cusparse": "12.6.3.3",
+      "nvidia-cusparselt-cu13": "0.8.0",
+      "nvidia-nccl-cu13": "2.28.9",
+      "nvidia-nvjitlink": "13.0.88",
+      "nvidia-nvjitlink-cu12": "12.9.86",
+      "nvidia-nvshmem-cu13": "3.4.5",
+      "nvidia-nvtx": "13.0.85",
+      "onnx": "1.20.1",
+      "onnxruntime-gpu": "1.23.2",
+      "packaging": "26.3",
+      "pandas": "2.2.3",
+      "peft": "0.21.2",
+      "pillow": "13.0.0",
+      "protobuf": "7.36.2",
+      "psutil": "7.2.2",
+      "pydantic": "2.14.1",
+      "pydantic-core": "2.50.1",
+      "pygments": "2.21.0",
+      "python-dateutil": "3.0.0",
+      "pytz": "2026.5",
+      "pyyaml": "6.0.3",
+      "regex": "2026.9.29",
+      "requests": "2.34.2",
+      "rich": "15.0.0",
+      "safetensors": "0.8.0",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.18.1",
+      "sentence-transformers": "5.7.0",
+      "sentencepiece": "0.2.2",
+      "setuptools": "81.0.0",
+      "shellingham": "1.5.4",
+      "six": "1.17.0",
+      "sympy": "1.14.0",
+      "threadpoolctl": "3.7.0",
+      "tokenizers": "0.23.3",
+      "torch": "2.11.0+cu130",
+      "torchaudio": "2.11.0+cu130",
+      "torchvision": "0.26.0+cu130",
+      "tqdm": "4.70.1",
+      "transformers": "5.20.1",
+      "triton": "3.6.0",
+      "typer": "0.27.3",
+      "typing-extensions": "4.16.0",
+      "typing-inspection": "0.4.4",
+      "tzdata": "2026.6",
+      "urllib3": "2.8.0"
+    },
+    "python": "3.13.14",
+    "tf32": false,
+    "visible_device": 0,
+    "vram_bytes": 33670758400
+  },
+  "data_manifest_sha256": "d803eb86a607e36d23a7ae196c29b5689241af1de3e161afd0678423cbc69609",
+  "monitoring_status": "unavailable",
+  "precision": {
+    "precision_status": "recorded_consistent",
+    "precision": {
+      "baseline": {
+        "policy": "explicit",
+        "parameter_dtypes": [
+          "float32"
+        ],
+        "autocast_enabled": false,
+        "autocast_dtype": null
+      },
+      "candidate": {
+        "policy": "explicit",
+        "parameter_dtypes": [
+          "float32"
+        ],
+        "autocast_enabled": false,
+        "autocast_dtype": null
+      }
+    },
+    "precision_changed": false
+  },
+  "memory_status": "measured",
+  "preparation_status": "measured",
+  "size_status": "measured",
+  "profile_status": "not_requested",
+  "worker_evidence": [
+    {
+      "source": "run",
+      "stage": "preflight",
+      "variant": "candidate",
+      "bucket": "B1",
+      "batch_size": 1,
+      "preparation": {
+        "status": "partial",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.964118081999914
+        },
+        "warmup_seconds": {
+          "status": "unavailable",
+          "value": null
+        },
+        "backend_preparation_seconds": {
+          "status": "unavailable",
+          "value": null
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2034.0,
+            "valid_gpu_samples": 9,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2458.0,
+            "valid_gpu_samples": 81,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1334637568
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1457520640
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1554052096
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1837105152
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "run",
+      "stage": "latency",
+      "variant": "candidate",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "search",
+      "block": 0,
+      "side": "b",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.892484350000814
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 0.09589321500061487
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 14.103575502998865
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2492.0,
+            "valid_gpu_samples": 156,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2466.0,
+            "valid_gpu_samples": 203,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1334637568
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1457520640
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1470307328
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1835008000
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "run",
+      "stage": "latency",
+      "variant": "candidate",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "search",
+      "block": 1,
+      "side": "b",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 11.325856848001422
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 0.09241300199937541
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 10.563365326999701
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2468.0,
+            "valid_gpu_samples": 120,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2442.0,
+            "valid_gpu_samples": 201,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1334637568
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1457520640
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1469783040
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1809842176
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "run",
+      "stage": "latency",
+      "variant": "candidate",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "search",
+      "block": 2,
+      "side": "b",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 11.811817309000617
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 0.09628327000064019
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 12.032709267999962
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2466.0,
+            "valid_gpu_samples": 136,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2430.0,
+            "valid_gpu_samples": 205,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1334637568
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1457520640
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1470176256
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1797259264
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "preflight",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "preparation": {
+        "status": "partial",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.670402485000523
+        },
+        "warmup_seconds": {
+          "status": "unavailable",
+          "value": null
+        },
+        "backend_preparation_seconds": {
+          "status": "unavailable",
+          "value": null
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1842.0,
+            "valid_gpu_samples": 4,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1994.0,
+            "valid_gpu_samples": 25,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1372597248
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1400897536
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "latency",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "aa",
+      "block": 0,
+      "side": "a",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.318875553000908
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 1.2323941779995948
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 3.4410000807838514e-05
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2008.0,
+            "valid_gpu_samples": 17,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2008.0,
+            "valid_gpu_samples": 13,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1372596224
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1428160512
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "latency",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "aa",
+      "block": 0,
+      "side": "b",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.600107280000884
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 1.189377571001387
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 3.096000000368804e-05
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2008.0,
+            "valid_gpu_samples": 16,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2008.0,
+            "valid_gpu_samples": 14,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1372596224
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1428160512
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "latency",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "aa",
+      "block": 1,
+      "side": "b",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.547937031999027
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 1.2525579609991837
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 3.0270000934251584e-05
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1994.0,
+            "valid_gpu_samples": 17,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1994.0,
+            "valid_gpu_samples": 14,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1363568128
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1413480448
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "latency",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "aa",
+      "block": 1,
+      "side": "a",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.17154790099994
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 1.1822674150007515
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 4.163999983575195e-05
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1994.0,
+            "valid_gpu_samples": 16,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1994.0,
+            "valid_gpu_samples": 14,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1363568128
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1413480448
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "latency",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "baseline",
+      "block": 0,
+      "side": "a",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.701903214001504
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 1.2843487329992058
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 0.000153603001308511
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1982.0,
+            "valid_gpu_samples": 21,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1990.0,
+            "valid_gpu_samples": 244,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1372596224
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1409286144
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "latency",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "baseline",
+      "block": 1,
+      "side": "a",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.638746434000495
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 1.3464010909992794
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 0.00023863299975346308
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2006.0,
+            "valid_gpu_samples": 23,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 2008.0,
+            "valid_gpu_samples": 250,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1372596224
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1428160512
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    },
+    {
+      "source": "reference",
+      "stage": "latency",
+      "variant": "baseline",
+      "bucket": "B1",
+      "batch_size": 1,
+      "phase": "baseline",
+      "block": 2,
+      "side": "a",
+      "preparation": {
+        "status": "measured",
+        "setup_seconds": {
+          "status": "measured",
+          "value": 10.514382806000867
+        },
+        "warmup_seconds": {
+          "status": "measured",
+          "value": 1.218244928999411
+        },
+        "backend_preparation_seconds": {
+          "status": "measured",
+          "value": 0.00010513100096432026
+        }
+      },
+      "memory": {
+        "status": "measured",
+        "sampler": {
+          "setup": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1986.0,
+            "valid_gpu_samples": 21,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "inference": {
+            "status": "measured",
+            "sampled_gpu_peak_mib": 1998.0,
+            "valid_gpu_samples": 250,
+            "host_rss_peak_bytes": {
+              "status": "unavailable",
+              "value": null
+            }
+          },
+          "status": "measured",
+          "sampling_may_miss_short_peaks": true
+        },
+        "torch_setup": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1228923904
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1291845632
+          }
+        },
+        "torch_inference": {
+          "status": "measured",
+          "allocated_bytes": {
+            "status": "measured",
+            "value": 1372596224
+          },
+          "reserved_bytes": {
+            "status": "measured",
+            "value": 1417674752
+          }
+        }
+      },
+      "size": {
+        "unique_parameter_buffer_storage_bytes": {
+          "status": "measured",
+          "value": 1228398676
+        },
+        "checkpoint_files_bytes": {
+          "status": "measured",
+          "files": {
+            "model.safetensors": 1228421964
+          },
+          "total_bytes": 1228421964
+        },
+        "export_files_bytes": {
+          "status": "measured",
+          "files": {},
+          "total_bytes": 0
+        },
+        "status": "measured",
+        "dtypes": [
+          "torch.float32",
+          "torch.int64"
+        ],
+        "original_encoder_retained": false
+      }
+    }
+  ],
+  "single_to_batch": {},
+  "quantization": {
+    "status": "not_applicable",
+    "quality_preserved": null,
+    "by_batch_size": {}
+  },
+  "macro_verdict_change_fraction_by_batch_size": {},
+  "quality": {
+    "quality_status": "not_evaluated",
+    "quality_evaluated": false,
+    "quality_preserved": null
+  },
+  "errors": [],
+  "source_inventory_sha256": "db577e697a986e70467b3b178f8494b6bf059e3f290e4f984e1a939c417586e3"
+}
