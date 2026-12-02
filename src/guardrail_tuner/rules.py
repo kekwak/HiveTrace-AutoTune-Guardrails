@@ -335,13 +335,11 @@ def causal_attention(
         return sdpa_attention_forward(
             module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, **kwargs
         )
+    # branches, not expressions: under dynamic shapes a comparison is a SymBool, which SDPA rejects
+    causal = True if q > 1 else False
+    gqa = True if key.shape[1] != query.shape[1] else False
     out = F.scaled_dot_product_attention(
-        query,
-        key,
-        value,
-        is_causal=q > 1,
-        scale=scaling,
-        enable_gqa=key.shape[1] != query.shape[1],
+        query, key, value, is_causal=causal, scale=scaling, enable_gqa=gqa
     )
     return out.transpose(1, 2).contiguous(), None
 
