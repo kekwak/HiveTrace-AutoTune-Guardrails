@@ -24,6 +24,9 @@ def plan(name, **changes):
             "rule_features": {
                 "relative_positions": name in ("gliner", "llama", "koala", "protectai"),
                 "linear_attention": name in ("halo", "accuknox"),
+                "causal_attention": name == "hive",
+                "softcap_attention": name == "shield",
+                "packed_encoder": name in ("gliner", "llama", "protectai"),
             }
         },
     )
@@ -33,11 +36,11 @@ def plan(name, **changes):
     "name,rules",
     [
         ("halo", ["c7", "u4", "u1"]),
-        ("shield", ["c3", "u4", "u1"]),
-        ("hive", ["c13", "u4", "u1"]),
+        ("shield", ["c3", "c6", "u4", "u1"]),
+        ("hive", ["c13", "c14", "u5", "c15", "u4", "u1"]),
         ("open", ["c4"]),
         ("laya", ["u4", "u1"]),
-        ("gliner", ["c12", "c8", "u4", "u1"]),
+        ("gliner", ["c12", "c8", "c21", "u6", "u4", "u1"]),
         ("koala", ["c12", "c8", "u4", "u1"]),
         ("llama", ["c12", "c8", "u4", "u1"]),
         ("protectai", ["c12", "c8", "u4", "u1"]),
@@ -107,13 +110,13 @@ def test_multitoken_hive_plan_preserves_budget_without_incompatible_rules():
     cfg = read(ROOT / "configs/v4/hive.json")
     cfg["baseline"]["scoring"]["max_new_tokens"] = 2
     validate_config(cfg)
-    value = make_plan(cfg, {"rule_features": {}})
-    assert value["status"] == "no_applicable_rules"
-    assert value["rules"]["rules"] == []
-    assert set(value["rules"]["skipped"]) == {"c13", "u4", "u1"}
+    value = make_plan(cfg, {"rule_features": {"causal_attention": True}})
+    # Mask-free attention and template tokens do not depend on the number of generated tokens.
+    assert value["rules"]["rules"] == ["c14", "u5"]
+    assert set(value["rules"]["skipped"]) == {"c13", "c15", "u4", "u1"}
     candidate = execution(value, "candidate")["variant"]
     assert candidate["scoring"] == cfg["baseline"]["scoring"]
-    assert not candidate["execution"].get("rules")
+    assert candidate["execution"]["rules"] == ["c14", "u5"]
 
 
 @pytest.mark.parametrize("rules", [["c13"], ["u4"], ["u4", "u1"]])
@@ -631,3 +634,226 @@ def test_infer_session_prepares_single_graph_immediately_before_proof(
         assert actual["label"] == reference["label"]
         assert actual["scores"] == pytest.approx(reference["scores"], abs=1e-5)
     assert results[2]["outputs"] == [results[1]["outputs"][0]]
+
+
+PREAMBLE = "The public library opens every morning . " * 12
+TEMPLATE = (
+    "{{ '" + PREAMBLE + "' }}\n{% for m in messages %}{{ m['role'] }} {{ m['content'] }}\n"
+    "{% endfor %}safety ."
+)
+
+
+def tiny_qwen(vocab):
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(0)
+    config = Qwen3Config(
+        vocab_size=vocab,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=1024,
+        architectures=["Qwen3ForCausalLM"],
+        attn_implementation="sdpa",
+        pad_token_id=0,
+    )
+    return Qwen3ForCausalLM(config).eval()
+
+
+@pytest.mark.parametrize("rules", [["u5", "c15"], ["u5", "c15", "u4"]])
+def test_template_tokens_and_prefix_constants_keep_hive_logits(rules, monkeypatch):
+    import torch
+    from test_u1_v4_adapters import NativeCPU
+    from torch._dynamo.backends import registry
+
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(
+        registry, "lookup_backend", lambda name: lookup("eager" if name == "inductor" else name)
+    )
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter("hive")
+    native.preparer.tokenizer.chat_template = TEMPLATE
+    model = native.model = native.target = tiny_qwen(len(native.tokenizer))
+    # The word-level fixture maps roles and unknown words to [UNK], so the shared prefix ends
+    # after the role and first word of the probes; these payloads keep that [UNK] pair.
+    payloads = [
+        "Hello the public library opens every morning .",
+        [{"role": "user", "content": "Hi library ."}, {"role": "assistant", "content": "safe"}],
+    ]
+    prepared = [native.preparer.prepare(p) for p in payloads]
+    with torch.inference_mode():
+        reference = [
+            native.model(**native._hf_inputs([p]), use_cache=False, logits_to_keep=1).logits
+            for p in payloads
+        ]
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = rules
+    wrapped = RuleAdapter(native, spec, rules)
+    tails = []
+    prefix_values = wrapped._prefix_values
+    wrapped._prefix_values = lambda values: tails.append(prefix_values(values)) or tails[-1]
+    try:
+        wrapped._install()
+        assert wrapped.prefix["size"] >= 64
+        assert native.model.config._attn_implementation == "team_prefix"
+        for payload, rows, expected in zip(payloads, prepared, reference):
+            assert wrapped._prepare(payload) == rows
+            with torch.inference_mode():
+                actual = native.model(
+                    **native._hf_inputs([payload]), use_cache=False, logits_to_keep=1
+                ).logits
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        assert all(tail is not None for tail in tails) and len(tails) == 2
+        assert set(rules) <= set(wrapped.metadata["team_rules"]["applied"])
+        assert wrapped.compile_count > 0 if "u4" in rules else not wrapped.paths
+    finally:
+        wrapped.close()
+        assert model.config._attn_implementation == "sdpa"
+        fixture.doCleanups()
+
+
+def test_gliner_classifier_rule_skips_batch_extract():
+    from test_u1_v4_adapters import NativeCPU
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter("gliner")
+    values = ["The public library opens every morning .", "library ."]
+    reference = native.request_batch(values)
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["c21"]
+    wrapped = RuleAdapter(native, spec, ["c21"])
+    extract, calls = native.model.batch_extract, []
+    native.model.batch_extract = lambda *a, **kw: calls.append(1) or extract(*a, **kw)
+    try:
+        wrapped.prepare_batch_backend([values])
+        actual = wrapped.request_batch(values)
+        for a, b in zip(actual, reference):
+            assert a["label"] == b["label"]
+            assert a["scores"] == pytest.approx(b["scores"], abs=1e-5)
+        assert calls == []
+        assert wrapped.verify_batch(values, [wrapped.index(v) for v in values]) == actual
+        assert "c21" in wrapped.metadata["team_rules"]["applied"]
+    finally:
+        native.model.batch_extract = extract
+        wrapped.close()
+        fixture.doCleanups()
+
+
+@pytest.mark.parametrize("rules", [["c14"], ["c14", "u4"]])
+def test_mask_free_causal_attention_keeps_hive_logits(rules, monkeypatch):
+    import torch
+    from test_u1_v4_adapters import NativeCPU
+    from torch._dynamo.backends import registry
+
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(
+        registry, "lookup_backend", lambda name: lookup("eager" if name == "inductor" else name)
+    )
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter("hive")
+    model = native.model = native.target = tiny_qwen(len(native.tokenizer))
+    ids = torch.tensor([[8, 9, 10, 11, 12, 13, 14, 5]])
+    values = dict(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+    with torch.inference_mode():
+        expected = model(**values, logits_to_keep=1).logits
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = rules
+    wrapped = RuleAdapter(native, spec, rules)
+    try:
+        wrapped._install()
+        assert model.config._attn_implementation == "team_causal"
+        with torch.inference_mode():
+            actual = model(**values, logits_to_keep=1).logits
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        assert set(rules) <= set(wrapped.metadata["team_rules"]["applied"])
+        assert native.spec["execution"]["attention"] == "native"
+    finally:
+        wrapped.close()
+        assert model.config._attn_implementation == "sdpa"
+        fixture.doCleanups()
+
+
+def test_flex_softcap_keeps_shield_verdicts():
+    import torch
+    from test_u1_v4_adapters import NativeCPU
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter("shield")
+    torch.manual_seed(0)
+    native.model = native.target = Gemma2ForCausalLM(
+        Gemma2Config(
+            vocab_size=16,
+            hidden_size=16,
+            intermediate_size=32,
+            head_dim=8,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            max_position_embeddings=512,
+            attn_logit_softcapping=50.0,
+            final_logit_softcapping=30.0,
+            architectures=["Gemma2ForCausalLM"],
+            attn_implementation="eager",
+        )
+    ).eval()
+    values = ["The public library opens every morning ."]
+    reference = native.request_batch(values)
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["c6"]
+    wrapped = RuleAdapter(native, spec, ["c6"])
+    try:
+        try:
+            wrapped.prepare_batch_backend([values])
+            actual = wrapped.request_batch(values)
+        except Exception as exc:  # flex_attention compiles its kernel; some CPU toolchains cannot
+            if "Inductor" not in type(exc).__name__:
+                raise
+            pytest.skip(f"flex_attention unavailable: {type(exc).__name__}")
+        assert actual[0]["label"] == reference[0]["label"]
+        assert actual[0]["scores"] == pytest.approx(reference[0]["scores"], abs=1e-4)
+        assert "c6" in wrapped.metadata["team_rules"]["applied"]
+    finally:
+        wrapped.close()
+        fixture.doCleanups()
+
+
+def test_packed_encoder_keeps_gliner_batch_scores():
+    from test_u1_v4_adapters import NativeCPU
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    native = fixture.adapter("gliner")
+    values = ["The public library opens every morning .", "library .", "The library opens ."]
+    reference = native.request_batch(values)
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["c21", "u6"]
+    wrapped = RuleAdapter(native, spec, ["c21", "u6"])
+    unpacked = []
+    try:
+        wrapped.prepare_batch_backend([values])
+        layer = type(native.model.encoder.encoder.layer[0])
+        unpack = layer.unpack
+        layer.unpack = lambda self, h: unpacked.append(1) or unpack(self, h)
+        actual = wrapped.request_batch(values)
+        layer.unpack = unpack
+        for a, b in zip(actual, reference):
+            assert a["label"] == b["label"]
+            assert a["scores"] == pytest.approx(b["scores"], abs=1e-5)
+        assert unpacked and wrapped.pack.take is None
+        assert {"c21", "u6"} <= set(wrapped.metadata["team_rules"]["applied"])
+        assert wrapped.request_batch(values[:1])[0]["label"] == reference[0]["label"]
+    finally:
+        wrapped.close()
+        fixture.doCleanups()
+    with pytest.raises(ValueError, match="requires C21"):
+        split_rules({**spec, "execution": {**spec["execution"], "rules": ["u6"]}})
