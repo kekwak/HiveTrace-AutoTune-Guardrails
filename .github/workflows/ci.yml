@@ -26,8 +26,8 @@ jobs:
         run: uv sync --locked --extra hub --extra datasets --extra inference --extra inference-cpu
       - name: Lint and format
         run: |
-          uv run --locked --no-sync ruff check src tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/cli_events.py u1_benchmark/team_rules.py
-          uv run --locked --no-sync ruff format --check src tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/cli_events.py u1_benchmark/team_rules.py
+          uv run --locked --no-sync ruff check src tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_u1_chat_api.py tests/test_u1_chat_sdk.py tests/test_team_chat_native.py tests/fixtures/chat_external_adapter.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/cli_events.py u1_benchmark/team_rules.py
+          uv run --locked --no-sync ruff format --check src tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_u1_chat_api.py tests/test_u1_chat_sdk.py tests/test_team_chat_native.py tests/fixtures/chat_external_adapter.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/cli_events.py u1_benchmark/team_rules.py
       - name: Type check
         run: uv run --locked --no-sync mypy
       - name: Test
@@ -38,7 +38,15 @@ jobs:
           tests/test_application_workload.py tests/test_benchmark.py tests/test_cli.py
           tests/test_datasets.py tests/test_generation.py tests/test_manifest.py
           tests/test_new_modes.py tests/test_optimize.py tests/test_quality.py
-          tests/test_rules.py tests/test_workload.py tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_export_execution.py
+          tests/test_rules.py tests/test_workload.py tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_u1_chat_api.py tests/test_export_execution.py
+      - name: OpenAI SDK integration (isolated development environment)
+        env:
+          PYTHONPATH: src:.:tests
+        run: |
+          uv venv /tmp/guardrail-chat-sdk --python "${{ matrix.python }}"
+          uv pip install --python /tmp/guardrail-chat-sdk/bin/python openai==2.8.1 pytest==9.0.2
+          /tmp/guardrail-chat-sdk/bin/python -c 'import openai; assert openai.__version__ == "2.8.1"'
+          /tmp/guardrail-chat-sdk/bin/python -m pytest tests/test_u1_chat_sdk.py -q
       - name: Build distributions
         run: uv build --out-dir /tmp/guardrail-dist
       - name: Test wheel installation

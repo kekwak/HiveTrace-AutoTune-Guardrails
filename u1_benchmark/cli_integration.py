@@ -237,6 +237,36 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     return result
 
 
+def inference_indices(adapter, guard, inputs, limit):
+    """Only explicit input rejection is recoverable; adapter/runtime defects stay fatal."""
+    from .messages import UnsupportedInput, messages
+
+    if not isinstance(inputs, list) or not inputs:
+        return None
+    try:
+        for item in inputs:
+            messages(item)
+    except (ValueError, TypeError):
+        return None
+    indices = []
+    for item in inputs:
+        try:
+            index = guard.call(adapter.index, item)
+        except UnsupportedInput:
+            return None
+        if not isinstance(index, dict):
+            raise ValueError("Invalid native index")
+        if index.get("supported") is False:
+            return None
+        length = index.get("total_tokens")
+        if type(length) is not int:
+            raise ValueError("Invalid native input length")
+        if not 0 < length <= limit:
+            return None
+        indices.append(index)
+    return indices
+
+
 def infer_session(config, stream, output, directory):
     import json
 
@@ -265,8 +295,14 @@ def infer_session(config, stream, output, directory):
             elif request.get("operation") == "predict" and adapter is not None:
                 cli_events.stage("preparation")
                 inputs = request.get("inputs")
-                if not isinstance(inputs, list) or not inputs:
-                    raise ValueError("Expected nonempty input list")
+                guard.call(check_device)
+                all_indices = inference_indices(
+                    adapter, guard, inputs, config["variant"]["preparation"]["limit"]
+                )
+                if all_indices is None:
+                    output.write(json.dumps({"status": "invalid_input"}) + "\n")
+                    output.flush()
+                    continue
                 batches = [
                     inputs[i : i + config["batch_size"]]
                     for i in range(0, len(inputs), config["batch_size"])
@@ -278,12 +314,12 @@ def infer_session(config, stream, output, directory):
                     guard.call(adapter.prepare_batch_backend, batches)
                 answers = []
                 cli_events.stage("inference")
-                for batch in batches:
+                for offset, batch in zip(range(0, len(inputs), config["batch_size"]), batches):
                     # A single resident CUDA graph must be prepared just before its batch.
                     if single_graph:
                         guard.call(adapter.prepare_batch_backend, [batch])
                     guard.call(check_device)
-                    indices = [guard.call(adapter.index, item) for item in batch]
+                    indices = all_indices[offset : offset + len(batch)]
                     shape = (len(batch), max(item["total_tokens"] for item in indices))
                     if shape not in proven_shapes:
                         guard.call(adapter.prove_batch_backend, batch)
