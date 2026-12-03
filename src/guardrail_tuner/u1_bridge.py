@@ -404,10 +404,12 @@ class NativeInference:
         )
         return events.NativeFailure(primary)
 
-    def predict(self, inputs: list[Any]) -> list[dict[str, Any]]:
+    def predict(self, inputs: list[Any], *, quality: bool = False) -> list[dict[str, Any]]:
         assert self.runner is not None
         try:
-            result = self.runner.run({"operation": "predict", "inputs": inputs})
+            result = self.runner.run(
+                {"operation": "predict", "inputs": inputs, **({"quality": True} if quality else {})}
+            )
         except ValueError as error:
             try:
                 self.close()

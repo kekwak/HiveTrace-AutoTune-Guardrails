@@ -267,6 +267,17 @@ def infer_session(config, stream, output, directory):
                 inputs = request.get("inputs")
                 if not isinstance(inputs, list) or not inputs:
                     raise ValueError("Expected nonempty input list")
+                if request.get("quality") is True:
+                    if len(inputs) != 1:
+                        raise ValueError("Quality requests require batch size 1")
+                    index = guard.call(adapter.index, inputs[0])
+                    if index["total_tokens"] > adapter.limit:
+                        output.write(
+                            json.dumps({"status": "passed", "outputs": [{"status": "over_limit"}]})
+                            + "\n"
+                        )
+                        output.flush()
+                        continue
                 batches = [
                     inputs[i : i + config["batch_size"]]
                     for i in range(0, len(inputs), config["batch_size"])
