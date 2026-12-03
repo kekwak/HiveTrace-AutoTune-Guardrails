@@ -10,10 +10,11 @@ import tempfile
 import threading
 import zipfile
 from copy import deepcopy
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import HTTPServer
 from pathlib import Path
 from typing import Any
 
+from .chat_api import ChatAPI, InputRejected, handler_for
 from .jsonl_process import PersistentJSONLRunner, drain_diagnostics
 
 
@@ -416,6 +417,8 @@ class NativeInference:
             if self.diagnostics:
                 raise self.worker_failure() from error
             raise
+        if result.get("status") == "invalid_input":
+            raise InputRejected()
         if result.get("status") != "passed":
             raise module("cli_events").NativeFailure(result.get("diagnostic", {}))
         values = result.get("outputs")
@@ -453,45 +456,47 @@ def run_native(config: dict[str, Any], inputs: list[Any]) -> dict[str, Any]:
 
 def serve_native(config: dict[str, Any], port: int) -> None:
     runtime = load_native(config)
+    closed = False
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if self.path != "/infer" or not 0 < length <= 1_000_000:
-                    raise ValueError
-                body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict) or set(body) not in ({"inputs"}, {"messages"}):
-                    raise ValueError
-                inputs = body.get("inputs", [body.get("messages")])
-                if not isinstance(inputs, list) or not inputs:
-                    raise ValueError
-                answer = {"outputs": runtime.predict(inputs)}
-                status = 200
-            except (ValueError, OSError, TypeError) as error:
-                events = module("cli_events")
-                diagnostic = events.error_record(error, phase="inference")
-                diagnostic["diagnostic_path"] = events.persist(diagnostic)
-                print(json.dumps(diagnostic), file=sys.stderr)
-                status, answer = 400, {"error": "Invalid input or native inference failed"}
-            payload = json.dumps(answer, allow_nan=False).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+    def close() -> None:
+        nonlocal closed
+        if not closed:
+            closed = True
+            runtime.close()
 
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
+    def failure(error: Exception) -> None:
+        try:
+            events = module("cli_events")
+            diagnostic = events.error_record(error, phase="inference")
+            diagnostic["diagnostic_path"] = events.persist(diagnostic)
+            print(json.dumps(diagnostic), file=sys.stderr)
+        finally:
+            close()
 
     try:
-        with HTTPServer(("127.0.0.1", port), Handler) as server:
+        spec = config.get("variant", {})
+        enabled = bool(spec) and spec.get("adapter") != "exported_sequence_classification"
+        api = ChatAPI(
+            predict=runtime.predict,
+            model_id=spec.get("weights", {}).get("repo", "guardrail"),
+            enabled=enabled,
+            messages=module("messages").messages,
+            response=module("contracts").validate_response,
+            failure=failure,
+        )
+        with HTTPServer(("127.0.0.1", port), handler_for(api)) as server:
             print(f"Listening on http://127.0.0.1:{server.server_port}/infer", flush=True)
+            if enabled:
+                print(
+                    f"Chat Completions: http://127.0.0.1:{server.server_port}/v1 "
+                    f"(model={api.model_id})",
+                    flush=True,
+                )
             server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        runtime.close()
+        close()
 
 
 def load_native(config: dict[str, Any]) -> Any:

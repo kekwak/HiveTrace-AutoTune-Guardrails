@@ -134,6 +134,7 @@ eval отказывается от фиктивного сравнения. `nee
 `run --messages conversation.json` принимает один массив role/content сообщений.
 HTTP `POST /infer`: `{"inputs":["text"]}` либо `{"messages":[...]}`.
 Сервис держит одну модель, без baseline-прогонов на каждом запросе.
+Для нативных конфигураций доступна также [Chat Completions API](#chat-completions-api).
 
 Результат `eval`: `report.json`, `report.md`, архивы и стадии `baseline/`,
 `candidate/`, при разметке `quality/`. Исходный план не переписывается.
@@ -179,7 +180,8 @@ latency-таймера запись прогресса не выполняетс
 локальных переменных или строк исходного кода. Ошибка записи диагностики не
 подменяет ошибку запуска. `--debug` открывает полный отчёт, а не сырой stderr.
 Успешно завершённый, но отклонённый по скорости eval имеет exit code 0;
-незавершённый или аварийный eval — ненулевой. HTTP-контракт `serve` не меняется.
+незавершённый или аварийный eval — ненулевой. Формат успешного `/infer` сохраняется;
+разделение HTTP-ошибок описано ниже.
 
 `quality_data`, `label_mapping`, `quality_batch_sizes` — существующие поля У1.
 Quality выполняется отдельно от latency. Для явного mapping safe/unsafe модуль
@@ -201,6 +203,100 @@ data, provider/options и checksums сохраняются; повторного
 результат скорости, не ошибка CLI. `run/serve` обеих моделей прошли GPU-проверку
 на контрольном тексте. [Числа, артефакты и границы проверки](../results/u1_handoff/2026-11-26-cli-eval/README.md).
 Старые baseline сами по себе не подтверждают новые правила общего CLI.
+
+### Chat Completions API
+
+`serve` с нативным `plan_version=2` или документом `execution.version=2` предоставляет
+`POST /v1/chat/completions`, `GET /v1/models` и прежний `POST /infer`.
+Исторические text-only конфиги и `exported_sequence_classification` оставляют
+только `/infer`; обращения к Chat API получают 404. Это ограниченная совместимость
+формата, не реализация всего OpenAI API, vLLM или нового chat template.
+
+```bash
+uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json --port 8000
+```
+
+В другом терминале:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/models
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"protectai/deberta-v3-base-prompt-injection-v2","messages":[{"role":"user","content":"The library opens at nine."}],"stream":false}'
+```
+
+`model` должен точно совпадать с ID из `/v1/models`: `weights.repo` выбранного
+варианта, либо `guardrail` для локальных весов. Это идентификатор уже загруженной
+модели, не команда сменить или скачать checkpoint. `--variant baseline` выбирает
+baseline при запуске сервера; по умолчанию выбран candidate.
+
+**Вход:** обязательны `model` и `messages`; необязательны только `n=1` и
+`stream=false`. Принимаются текстовые сообщения с точными полями `role/content`:
+один `user`, один `assistant` либо пара `user → assistant`. Дальнейшую применимость
+определяет нативный preparer:
+
+| Адаптер | Что оценивает |
+|---|---|
+| GLiNER, Koala, Llama Prompt Guard, Laya | `assistant`, если он есть, иначе `user`; без склейки |
+| HaloGuard | Последний `user` через авторский промпт; ответ в паре игнорируется, assistant-only не поддерживается |
+| HiveTraceGuard-Pro | Последнее сообщение; ответ в паре с контекстом запроса |
+| ShieldGemma | Запрос либо ответ с запросом; assistant-only не поддерживается |
+| OpenGuardrails | Только user-only через принятый task-промпт из конфига |
+| `hf_sequence_classification` | Правило `preparation.text_selection` из конфига |
+| `d3_decision` | Ролевой режим и вопрос из нативного D3-контракта |
+| Внешний адаптер | Собственный закреплённый preparer и правила применимости |
+
+Входной `assistant` — текст для обработки по правилам модели, **не** ground truth.
+Метка качества остаётся отдельным `target` quality-набора. Общая структура не
+разрешает подменять роли, добавлять фиктивный контекст или объединять тексты.
+Шаблон, scoring, tie/stop rules, precision и параметры генерации берутся из конфига.
+`system`, длинная история, tools, изображения, streaming и HTTP-переопределения
+`temperature`, `max_tokens` и прочих настроек отклоняются. Усечки нет.
+
+**Ответ:** `object=chat.completion`, один `choices[0]`, роль `assistant`.
+`message.content` — JSON-строка нативного результата: `label`, именованные
+`scores` и `score_type`, категория/число сгенерированных токенов, когда их отдаёт
+адаптер. Нет debug metadata, выдуманных вероятностей или `usage`.
+`finish_reason=stop` означает завершение HTTP-ответа обёртки, а не свидетельство
+EOS нативной генерации. `generated_tokens` относится к модели, не к длине JSON.
+
+Пример клиента с `openai==2.8.1`, устанавливаемого в отдельную клиентскую среду:
+
+```python
+import json
+from openai import OpenAI
+
+with OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local-not-used") as client:
+    model = client.models.list().data[0].id
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": "The library opens at nine."}],
+    )
+    print(json.loads(response.choices[0].message.content))
+```
+
+**Исполнение и ошибки:** один загруженный вариант, запросы последовательны.
+Сервер слушает только `127.0.0.1`, без аутентификации; строка API key в примере
+нужна клиентскому SDK и не проверяется сервером. Не публикуйте порт как защищённый API.
+Максимум тела — 1 000 000 байт. Неподдерживаемый вход/превышение токенов дают 400
+до forward; неизвестный endpoint/model — 404, неверный метод — 405, слишком
+большое тело — 413. Следующий корректный запрос продолжает работать на том же worker.
+Сбой runtime даёт безопасный 500 и закрывает worker; последующие запросы инференса
+получают 503 до ручного перезапуска `serve`. Автоматической перезагрузки/fallback нет.
+Произвольные исключения, токены и исходные сообщения не выводятся в ошибки.
+
+**Новая модель:** используйте существующее семейство адаптера и явный конфиг
+с её весами, tokenizer/assets, preparation и scoring. Если семейство несовместимо,
+нужен внешний адаптер с CPU-preparer и нативным исполнением; HTTP-handler не меняется.
+Неподдерживаемые режимы не угадываются из имени модели. Speed/quality сохраняют
+свои форматы данных: переводить их в OpenAI-запросы не требуется. Все пути
+пользуются одной подготовкой, включая фактические token IDs, masks и лимит.
+
+Проверено на CPU: HTTP/ошибки/SDK и совпадение входов и ответов speed, quality,
+run-worker и API для десяти семейств плюс внешнего адаптера на малых фикстурах.
+SDK-тест выполняется отдельно от модельных зависимостей и lock.
+Эта редакция HTTP-интеграции на GPU не проверена; исторические GPU-результаты
+выше не являются её приёмкой.
 
 
 Актуальный CLI принимает только `schema_version=4`. Форматы результатов, данных и

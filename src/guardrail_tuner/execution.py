@@ -179,7 +179,16 @@ def serve(config: dict[str, Any], port: int) -> None:
         inference.enable_rules()
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            from .chat_api import APIError
+
+            error = APIError(404, "not_found", "This historical runtime exposes /infer only.")
+            self.respond(error.status, error.body)
+
         def do_POST(self) -> None:
+            if self.path.startswith("/v1/"):
+                self.do_GET()
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if self.path != "/infer" or not 0 < length <= 1_000_000:

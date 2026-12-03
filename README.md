@@ -30,6 +30,8 @@ uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
 ```
 
 `run/serve` исполняют выбранный вариант через тот же нативный адаптер.
+Нативный `serve` предоставляет `/infer` и ограниченную Chat Completions API;
+[curl/SDK, поддерживаемые роли и ошибки](docs/u1_handoff.md#chat-completions-api).
 `--variant baseline` выбирает исходную модель. Разметка качества подключается
 отдельно; отсутствие flips не означает сохранённое safety-качество.
 
