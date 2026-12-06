@@ -20,7 +20,7 @@
 | `report RUN` | Пересобирает пользовательский JSON из каталога или ZIP: статус, p95/p50, эффект, память, согласованность ответов | Нет, offline |
 | `report RUN --debug` | Выводит полный отчёт со свидетельствами workers | Нет, offline |
 | `run --config PLAN.json --text "..."` | Выполняет один запрос выбранным вариантом; можно повторять `--text` | Да |
-| `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; HTTP `POST /infer` на localhost | Да |
+| `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; `/infer` и ограниченная Chat Completions API на localhost | Да |
 
 Для планов У1 `run/serve` по умолчанию выбирают candidate, а
 `--variant baseline` выбирает baseline. План v1 содержит одну конфигурацию
@@ -31,6 +31,11 @@
 Никакого reference-прогона на каждом запросе. `--messages FILE.json`
 у `run` принимает одну переписку. HTTP принимает `{"inputs":["..."]}` или
 `{"messages":[{"role":"user","content":"..."}]}`.
+Для нативного v2 также доступны `GET /v1/models` и `POST /v1/chat/completions`:
+`model`, текстовые `messages`, только `n=1` и `stream=false`. Нативный результат
+возвращается JSON-строкой в `choices[0].message.content`, без debug metadata.
+[Примеры curl/SDK, роли и ошибки](u1_handoff.md#chat-completions-api).
+Исторические text-only и экспортированные classifier-конфиги остаются на `/infer`.
 
 `plan MODEL` без `--config` — прежний metadata-only путь, не полный план У1.
 Непроверенный план не обещает ускорения. `run` не заменяет `eval`.
