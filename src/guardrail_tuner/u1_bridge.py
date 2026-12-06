@@ -189,10 +189,15 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
         raise ValueError("The saved configuration failed output agreement")
     if type(result.get("batch_size")) is not int or result["batch_size"] < 1:
         raise ValueError("Execution batch_size must be positive")
-    module("v4_config").validate_rule_comparison(
-        result["variant"], result.get("comparison", "engineering")
-    )
     if result.get("variant", {}).get("adapter") == "exported_sequence_classification":
+        if result.get("comparison", "engineering") not in {
+            "engineering",
+            "parameter",
+            "quantization",
+        }:
+            raise ValueError("Unknown comparison class")
+        if result["variant"]["execution"].get("rules"):
+            raise ValueError("Exported classifiers execute the saved artifact without native rules")
         if base is None:
             raise ValueError("Artifact document location is required")
         for field in ("weights", "tokenizer"):
@@ -202,6 +207,9 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
                 raise ValueError("Export artifact must stay inside its output directory")
             source["path"] = str(path)
         return result
+    module("v4_config").validate_rule_comparison(
+        result["variant"], result.get("comparison", "engineering")
+    )
     module("v4_config").variant(result["variant"])
     return result
 
@@ -465,6 +473,7 @@ def serve_native(
     config: dict[str, Any],
     port: int,
     *,
+    host: str = "127.0.0.1",
     queue_size: int = 8,
     timeout: float = 30,
     warmup_text: str | None = None,
@@ -473,6 +482,7 @@ def serve_native(
         lambda: load_native(config),
         port,
         allow_messages=config["variant"]["adapter"] != "exported_sequence_classification",
+        host=host,
         queue_size=queue_size,
         timeout=timeout,
         warmup_text=warmup_text,

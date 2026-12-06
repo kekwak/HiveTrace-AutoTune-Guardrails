@@ -182,9 +182,10 @@ def main() -> int:
     run.add_argument("--text", action="append", help="Input text; repeat for multiple inputs")
     run.add_argument("--messages", help="JSON file containing one ordered conversation")
     run.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
-    api = commands.add_parser("serve", help="Serve optimized inference on localhost")
+    api = commands.add_parser("serve", help="Serve optimized inference over HTTP")
     api.add_argument("--config", required=True)
     api.add_argument("--port", type=int, default=8000)
+    api.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     api.add_argument("--queue-size", type=int, default=8, help="Maximum waiting inference requests")
     api.add_argument("--timeout", type=float, default=30, help="HTTP request deadline in seconds")
     api.add_argument("--warmup-text", help="Run one text input before accepting requests")
@@ -348,6 +349,7 @@ def main() -> int:
                         selected,
                         args.port,
                         queue_size=args.queue_size,
+                        host=args.host,
                         timeout=args.timeout,
                         warmup_text=args.warmup_text,
                     )
@@ -376,6 +378,7 @@ def main() -> int:
                 read_execution(args.config),
                 args.port,
                 queue_size=args.queue_size,
+                host=args.host,
                 timeout=args.timeout,
                 warmup_text=args.warmup_text,
             )

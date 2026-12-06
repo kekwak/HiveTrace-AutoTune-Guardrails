@@ -1,0 +1,96 @@
+{{- if eq (empty .Values.plan.configMap) (empty .Values.plan.existingClaim) -}}
+{{- fail "Specify exactly one of plan.configMap or plan.existingClaim" -}}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      app.kubernetes.io/name: hivetrace
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        app.kubernetes.io/name: hivetrace
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hivetrace
+          image: {{ if .Values.image.digest }}{{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}{{ else }}{{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}{{ end }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - {{ printf "/plans/%s" .Values.plan.filename | quote }}
+            - --port
+            - {{ .Values.port | quote }}
+            - --queue-size
+            - {{ .Values.queueSize | quote }}
+            - --timeout
+            - {{ .Values.requestTimeout | quote }}
+            {{- with .Values.warmupText }}
+            - --warmup-text
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: HF_HUB_OFFLINE
+              value: {{ ternary "1" "0" .Values.offline | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 10
+          volumeMounts:
+            - name: plan
+              mountPath: /plans
+              readOnly: true
+            - name: cache
+              mountPath: /cache/huggingface
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: plan
+          {{- if .Values.plan.configMap }}
+          configMap:
+            name: {{ .Values.plan.configMap | quote }}
+          {{- else }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.plan.existingClaim | quote }}
+            readOnly: true
+          {{- end }}
+        - name: cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

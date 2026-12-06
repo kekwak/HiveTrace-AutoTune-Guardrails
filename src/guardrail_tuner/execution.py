@@ -186,6 +186,7 @@ def serve(
     config: dict[str, Any],
     port: int,
     *,
+    host: str = "127.0.0.1",
     queue_size: int = 8,
     timeout: float = 30,
     warmup_text: str | None = None,
@@ -194,6 +195,7 @@ def serve(
     serve_http(
         lambda: load_inference(config),
         port,
+        host=host,
         queue_size=queue_size,
         timeout=timeout,
         warmup_text=warmup_text,

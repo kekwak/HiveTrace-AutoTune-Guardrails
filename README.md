@@ -9,6 +9,8 @@
 [остальные команды CLI](docs/cli-guide.md) · [разработка](CONTRIBUTING.md)
 ![Демонстрация plan и run на трёх моделях](docs/assets/cli-demo.gif)
 
+[CPU-сервинг через Docker Compose и Helm](deploy/README.md)
+
 ## Основной сценарий
 
 Из клона репозитория, после подготовки отдельных сред и данных по инструкции:

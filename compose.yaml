@@ -1,0 +1,25 @@
+services:
+  hivetrace:
+    build: .
+    image: hivetrace-serve:cpu
+    ports:
+      - "127.0.0.1:${HIVETRACE_PORT:-8000}:8000"
+    environment:
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-0}"
+    volumes:
+      - "${HIVETRACE_PLAN_DIR:-./plans}:/plans:ro"
+      - "${HIVETRACE_HUB_CACHE:-model-cache}:/cache/huggingface/hub"
+    command:
+      - --config
+      - /plans/plan.json
+      - --warmup-text
+      - The service is ready.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 2m
+    stop_grace_period: 45s
+volumes:
+  model-cache:

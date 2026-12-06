@@ -239,6 +239,7 @@ def serve_http(
     port: int,
     *,
     allow_messages: bool = False,
+    host: str = "127.0.0.1",
     queue_size: int = 8,
     timeout: float = 30,
     warmup_text: str | None = None,
@@ -255,4 +256,4 @@ def serve_http(
         timeout=timeout,
         warmup_text=warmup_text,
     )
-    uvicorn.run(app, host="127.0.0.1", port=port, access_log=False)
+    uvicorn.run(app, host=host, port=port, access_log=False)
