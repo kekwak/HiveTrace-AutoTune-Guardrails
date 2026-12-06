@@ -28,7 +28,7 @@ uv run --locked --no-sync guardrail-tuner plan --config configs/v4/protectai.jso
 uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval
 uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
-uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
+uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 ```
 
 AccuKnox:

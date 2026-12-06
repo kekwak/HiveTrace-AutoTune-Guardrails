@@ -26,7 +26,7 @@ uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 
 ```bash
 uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
-uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
+uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 ```
 
 `run/serve` исполняют выбранный вариант через тот же нативный адаптер.

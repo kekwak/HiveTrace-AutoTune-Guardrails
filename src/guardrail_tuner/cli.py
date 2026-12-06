@@ -185,6 +185,9 @@ def main() -> int:
     api = commands.add_parser("serve", help="Serve optimized inference on localhost")
     api.add_argument("--config", required=True)
     api.add_argument("--port", type=int, default=8000)
+    api.add_argument("--queue-size", type=int, default=8, help="Maximum waiting inference requests")
+    api.add_argument("--timeout", type=float, default=30, help="HTTP request deadline in seconds")
+    api.add_argument("--warmup-text", help="Run one text input before accepting requests")
     api.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
     datasets_parser = commands.add_parser(
         "datasets", help="Load and inspect quality and performance datasets"
@@ -341,7 +344,13 @@ def main() -> int:
                 if args.command == "serve":
                     if not 0 <= args.port <= 65535:
                         raise ValueError("Invalid port")
-                    serve_native(selected, args.port)
+                    serve_native(
+                        selected,
+                        args.port,
+                        queue_size=args.queue_size,
+                        timeout=args.timeout,
+                        warmup_text=args.warmup_text,
+                    )
                 else:
                     if args.messages and args.text:
                         raise ValueError("Use --messages or --text, not both")
@@ -363,7 +372,13 @@ def main() -> int:
         if args.command == "serve":
             if not 0 <= args.port <= 65535:
                 raise ValueError("Invalid port")
-            serve(read_execution(args.config), args.port)
+            serve(
+                read_execution(args.config),
+                args.port,
+                queue_size=args.queue_size,
+                timeout=args.timeout,
+                warmup_text=args.warmup_text,
+            )
             return 0
         if args.command == "run":
             config = read_execution(args.config)

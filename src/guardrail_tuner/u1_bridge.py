@@ -10,11 +10,11 @@ import tempfile
 import threading
 import zipfile
 from copy import deepcopy
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
 from .jsonl_process import PersistentJSONLRunner, drain_diagnostics
+from .serving import serve_http
 
 
 class CheckoutRequired(ValueError):
@@ -426,6 +426,16 @@ class NativeInference:
         self.metadata = result.get("metadata", self.metadata)
         return values
 
+    def rule_report(self) -> dict[str, Any] | None:
+        evidence = self.metadata.get("team_rules")
+        if not isinstance(evidence, dict):
+            return None
+        return {
+            key: deepcopy(evidence[key])
+            for key in ("applied", "skipped", "already_active")
+            if key in evidence
+        }
+
     def close(self) -> None:
         if self.runner is not None:
             self.runner.close()
@@ -451,47 +461,22 @@ def run_native(config: dict[str, Any], inputs: list[Any]) -> dict[str, Any]:
         return result
 
 
-def serve_native(config: dict[str, Any], port: int) -> None:
-    runtime = load_native(config)
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if self.path != "/infer" or not 0 < length <= 1_000_000:
-                    raise ValueError
-                body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict) or set(body) not in ({"inputs"}, {"messages"}):
-                    raise ValueError
-                inputs = body.get("inputs", [body.get("messages")])
-                if not isinstance(inputs, list) or not inputs:
-                    raise ValueError
-                answer = {"outputs": runtime.predict(inputs)}
-                status = 200
-            except (ValueError, OSError, TypeError) as error:
-                events = module("cli_events")
-                diagnostic = events.error_record(error, phase="inference")
-                diagnostic["diagnostic_path"] = events.persist(diagnostic)
-                print(json.dumps(diagnostic), file=sys.stderr)
-                status, answer = 400, {"error": "Invalid input or native inference failed"}
-            payload = json.dumps(answer, allow_nan=False).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-    try:
-        with HTTPServer(("127.0.0.1", port), Handler) as server:
-            print(f"Listening on http://127.0.0.1:{server.server_port}/infer", flush=True)
-            server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        runtime.close()
+def serve_native(
+    config: dict[str, Any],
+    port: int,
+    *,
+    queue_size: int = 8,
+    timeout: float = 30,
+    warmup_text: str | None = None,
+) -> None:
+    serve_http(
+        lambda: load_native(config),
+        port,
+        allow_messages=config["variant"]["adapter"] != "exported_sequence_classification",
+        queue_size=queue_size,
+        timeout=timeout,
+        warmup_text=warmup_text,
+    )
 
 
 def load_native(config: dict[str, Any]) -> Any:
