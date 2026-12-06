@@ -22,8 +22,9 @@
 | `run --config PLAN.json --text "..."` | Выполняет один запрос выбранным вариантом; можно повторять `--text` | Да |
 | `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; HTTP `POST /infer` на localhost | Да |
 
-`run/serve` по умолчанию выбирают candidate; `--variant baseline` явно выбирает
-baseline. `run` выводит `outputs`, а `--debug` добавляет метаданные.
+Для планов У1 `run/serve` по умолчанию выбирают candidate, а
+`--variant baseline` выбирает baseline. План v1 содержит одну конфигурацию
+исполнения и отклоняет `--variant baseline`. `run` выводит `outputs`, а `--debug` добавляет метаданные.
 `eval/report` выводят краткий пользовательский JSON `view_version=2`; их `--debug`
 возвращает полный JSON прежнего формата. Полный `report.json` на диске не сокращён.
 Прогресс `eval` идёт в stderr, `eval --quiet` скрывает только прогресс.
