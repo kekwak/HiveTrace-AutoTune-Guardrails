@@ -331,9 +331,9 @@ def main() -> int:
             from .u1_bridge import execution, read_document, run_native, serve_native
 
             document = read_document(args.config)
-            native = (
-                document.get("plan_version") == 2
-                or document.get("execution", {}).get("version") == 2
+            execution_config = document.get("execution")
+            native = document.get("plan_version") == 2 or (
+                isinstance(execution_config, dict) and execution_config.get("version") == 2
             )
             if native:
                 native_command = True
@@ -354,6 +354,10 @@ def main() -> int:
                     )
                     _print_run_result(run_native(selected, inputs), args.debug)
                 return 0
+            if not isinstance(execution_config, dict):
+                raise ValueError("No executable plan: expected an execution object")
+            if execution_config.get("version") == 1 and args.variant == "baseline":
+                raise ValueError("--variant baseline requires a version 2 plan")
             if args.command == "run" and args.messages:
                 raise ValueError("Role messages require a native version 2 plan")
         if args.command == "serve":
