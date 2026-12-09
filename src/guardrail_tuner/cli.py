@@ -169,6 +169,9 @@ def main() -> int:
     evaluation.add_argument("--config", required=True)
     evaluation.add_argument("--output", required=True)
     evaluation.add_argument("--baseline-ref")
+    quality_mode = evaluation.add_mutually_exclusive_group()
+    quality_mode.add_argument("--quality", action="store_true", help="Also evaluate tails_v2")
+    quality_mode.add_argument("--quality-only", action="store_true", help="Evaluate only tails_v2")
     evaluation.add_argument("--debug", action="store_true", help="Print the full saved report JSON")
     evaluation.add_argument(
         "--quiet", action="store_true", help="Hide progress, not warnings or errors"
@@ -278,6 +281,7 @@ def main() -> int:
         add_dataset_options(datasets_parser, role)
     args = parser.parse_args()
 
+    diagnostic_phase = "startup"
     recorder = None
     observation = None
     output_dir_was_usable = False
@@ -308,11 +312,32 @@ def main() -> int:
         if args.command == "eval":
             from .u1_bridge import display_report, evaluate, module
 
+            quality_configs = None
+            if args.quality or args.quality_only:
+                from .eval_quality import quality_plan, run_quality
+
+                if args.quality_only and args.baseline_ref:
+                    raise ValueError("--baseline-ref applies only to speed evaluation")
+                quality_configs = quality_plan(args.config)
+            if args.quality_only and quality_configs is not None:
+                destination = Path(args.output).expanduser().resolve()
+                destination.mkdir(parents=True, exist_ok=False)
+                diagnostic_phase = "quality"
+                run_quality(quality_configs, destination / "quality")
+                print(
+                    json.dumps({"quality_report": str(destination / "quality/quality_report.json")})
+                )
+                return 0
             with module("cli_events").Observation(quiet=args.quiet) as observation:
                 result = evaluate(args.config, args.output, args.baseline_ref)
             for diagnostic in observation.diagnostics():
                 print(json.dumps(diagnostic), file=sys.stderr)
             shown = result if args.debug else display_report(result, args.output)
+            if quality_configs is not None and result.get("complete"):
+                quality_dir = Path(args.output).expanduser().resolve() / "quality"
+                diagnostic_phase = "quality"
+                run_quality(quality_configs, quality_dir)
+                shown = {**shown, "quality_report": str(quality_dir / "quality_report.json")}
             print(json.dumps(shown, indent=2, ensure_ascii=False))
             return 0 if result.get("complete") else 1
         if args.command == "report":
@@ -552,7 +577,7 @@ def main() -> int:
                 diagnostic = (
                     observation.errors[0]
                     if observation and observation.errors
-                    else events.error_record(exc, phase="startup")
+                    else events.error_record(exc, phase=diagnostic_phase)
                 )
                 path = events.persist(diagnostic)
             except (OSError, ValueError, ImportError):
