@@ -474,45 +474,45 @@ def test_historical_saved_parity_failure_blocks_before_model_load(tmp_path, monk
 
 
 def test_serve_loads_once_and_releases_runtime(monkeypatch):
-    import queue
-    import threading
-    import urllib.request
+    import asyncio
     from unittest.mock import Mock
 
-    from guardrail_tuner import u1_bridge
+    pytest.importorskip("fastapi")
+    from httpx import ASGITransport, AsyncClient
 
-    runtime = Mock()
+    from guardrail_tuner import u1_bridge
+    from guardrail_tuner.serving import create_app
+
+    runtime = Mock(spec=["predict", "close"])
     runtime.predict.side_effect = lambda rows: [{"label": "safe"} for _ in rows]
     load = Mock(return_value=runtime)
     monkeypatch.setattr(u1_bridge, "load_native", load)
-    monkeypatch.setattr("socket.getfqdn", lambda address: "localhost")
-    servers = queue.Queue()
-    http_server = u1_bridge.HTTPServer
 
-    def create(address, handler):
-        server = http_server(address, handler)
-        servers.put(server)
-        return server
+    def serve(load_runtime, port, **kwargs):
+        assert port == 0
+        app = create_app(load_runtime, **kwargs)
 
-    monkeypatch.setattr(u1_bridge, "HTTPServer", create)
-    thread = threading.Thread(
-        target=u1_bridge.serve_native, args=({"fixture": True}, 0), daemon=True
-    )
-    thread.start()
-    server = servers.get(timeout=5)
-    try:
-        for body in ({"inputs": ["first"]}, {"messages": [{"role": "user", "content": "second"}]}):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{server.server_port}/infer",
-                data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(request, timeout=5) as response:
-                assert json.load(response)["outputs"] == [{"label": "safe"}]
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
-    load.assert_called_once()
+        async def exercise():
+            async with (
+                app.router.lifespan_context(app),
+                AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+            ):
+                for body in (
+                    {"inputs": ["first"]},
+                    {"messages": [{"role": "user", "content": "second"}]},
+                ):
+                    response = await client.post("/infer", json=body)
+                    assert response.status_code == 200
+                    assert response.json()["outputs"] == [{"label": "safe"}]
+                response = await client.post("/infer", json={"messages": [{"role": "system"}]})
+                assert response.status_code == 400
+                assert (await client.get("/readyz")).status_code == 200
+
+        asyncio.run(exercise())
+
+    monkeypatch.setattr(u1_bridge, "serve_http", serve)
+    config = {"variant": {"adapter": "fixture"}}
+    u1_bridge.serve_native(config, 0)
+    load.assert_called_once_with(config)
     assert runtime.predict.call_count == 2
     runtime.close.assert_called_once()

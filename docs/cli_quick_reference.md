@@ -20,7 +20,7 @@
 | `report RUN` | Пересобирает пользовательский JSON из каталога или ZIP: статус, p95/p50, эффект, память, согласованность ответов | Нет, offline |
 | `report RUN --debug` | Выводит полный отчёт со свидетельствами workers | Нет, offline |
 | `run --config PLAN.json --text "..."` | Выполняет один запрос выбранным вариантом; можно повторять `--text` | Да |
-| `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; HTTP `POST /infer` на localhost | Да |
+| `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; HTTP `POST /infer` на localhost (extra `serve`) | Да |
 
 Для планов У1 `run/serve` по умолчанию выбирают candidate, а
 `--variant baseline` выбирает baseline. План v1 содержит одну конфигурацию
