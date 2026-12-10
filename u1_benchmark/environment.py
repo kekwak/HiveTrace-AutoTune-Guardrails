@@ -9,6 +9,8 @@ import traceback
 
 from .core import ROOT, read, sha, write
 
+RTX_PROFILES = ("team-rtx", "team-d3", "team-gliclass", "team-nandi")
+
 
 def rtx_name(name):
     import re
@@ -18,20 +20,24 @@ def rtx_name(name):
 def profile(environment):
     path = Path(environment) / "setup/profile.json"
     value = read(path)["profile"] if path.exists() else "team-t4"
-    if value not in ("team-t4", "team-rtx", "team-t4-laya", "team-d3"):
+    if value not in ("team-t4", "team-t4-laya") + RTX_PROFILES:
         raise ValueError("Unknown saved environment profile")
     return value
 
 
 def expected_lock(environment):
     selected = profile(environment)
-    name = {"team-t4": "team_environment.lock.json", "team-d3": "team_d3.lock.json"}.get(
+    name = {"team-t4": "team_environment.lock.json", "team-d3": "team_d3.lock.json",
+            "team-gliclass": "team_gliclass.lock.json", "team-nandi": "team_nandi.lock.json"}.get(
         selected, "team_rtx.lock.json")
     return read(ROOT / "env" / name)
 
 
 def rtx_requirements(lock):
     from followup.team_lock import requirements
+    if lock.get("profile") in ("team-gliclass", "team-nandi"):
+        return requirements(lock).replace("# Original smoke passed; redeployment from this lock has NOT been verified.",
+            "# Prepared profile; installation and GPU compatibility NOT verified.")
     if lock.get("profile") == "team-d3":
         return requirements(lock).replace("# Original smoke passed; redeployment from this lock has NOT been verified.",
             "# Prepared d3 lock; installation and GPU compatibility have NOT been verified.")
@@ -42,7 +48,7 @@ def rtx_requirements(lock):
 def extended_gpu(name, selected):
     if selected == "team-t4-laya":
         return name.strip() in ("Tesla T4", "NVIDIA T4")
-    if selected in ("team-rtx", "team-d3"):
+    if selected in RTX_PROFILES:
         return rtx_name(name)
     raise ValueError("Unknown extended environment profile")
 
@@ -114,7 +120,7 @@ def probe(environment, directory):
 def setup_rtx(directory, selected="team-rtx"):
     from followup.team_lock import requirements
     from .process import check_archive_target, finish_archive, invoke
-    if selected not in ("team-rtx", "team-t4-laya", "team-d3"):
+    if selected not in RTX_PROFILES + ("team-t4-laya",):
         raise ValueError("Unknown extended environment profile")
     directory = Path(directory).resolve()
     check_archive_target(directory)
@@ -127,7 +133,7 @@ def setup_rtx(directory, selected="team-rtx"):
         lock = expected_lock(directory)
         write(folder / "lock.json", lock)
         text = rtx_requirements(lock)
-        lock_text = "team_d3.lock.txt" if selected == "team-d3" else "team_rtx.lock.txt"
+        lock_text = selected.replace("-", "_") + ".lock.txt" if selected in RTX_PROFILES else "team_rtx.lock.txt"
         if text != (ROOT / "env" / lock_text).read_text():
             raise ValueError("Environment lock text differs from manifest")
         (folder / "requirements.txt").write_text(text)

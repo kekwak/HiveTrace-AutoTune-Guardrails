@@ -1,0 +1,24 @@
+{
+  "schema_version": 4,
+  "baseline": {
+    "adapter": "gliner2_schema",
+    "weights": {"repo": "fastino/gliguard-LLMGuardrails-300M", "revision": "accc08be4fef23d509137019ca247c3cf145f4a1"},
+    "tokenizer": {"repo": "fastino/gliguard-LLMGuardrails-300M", "revision": "accc08be4fef23d509137019ca247c3cf145f4a1"},
+    "template": null,
+    "sdk_assets": {
+      "config": {"repo": "fastino/gliguard-LLMGuardrails-300M", "revision": "accc08be4fef23d509137019ca247c3cf145f4a1", "file": "config.json"}
+    },
+    "preparation": {"limit": 512, "token_pooling": "first"},
+    "scoring": {},
+    "execution": {"runtime": "eager", "dtype": "float32", "attention": "eager", "sdpa_backend": null, "linear_attention": "reference"}
+  },
+  "buckets": {"B1": {"min": 1, "max": 512}},
+  "batch_sizes_by_bucket": {"B1": [1, 256]},
+  "mode": "baseline",
+  "comparison": "engineering",
+  "seed": 17,
+  "timeout_seconds": 36000,
+  "environment": "/workspace/u1-six-rtx-env",
+  "data": {"path": "data/speed/six-models-v4", "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+  "quality_batch_sizes": [1]
+}

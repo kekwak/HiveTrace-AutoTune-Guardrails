@@ -1,0 +1,32 @@
+{
+  "diagnostic_only": true,
+  "quality_evaluated": false,
+  "input": "public_control_text",
+  "requested_rules": [
+    "c12",
+    "c8",
+    "u4",
+    "u1"
+  ],
+  "status": "blocked",
+  "error_type": "Unsupported",
+  "diagnostic_excerpt": [
+    "Data-dependent branching",
+    "  Explanation: Detected data-dependent branching (e.g. `if my_tensor.sum() > 0:`). Dynamo does not support tracing dynamic control flow.",
+    "  Hint: This graph break is fundamental - it is unlikely that Dynamo will ever be able to trace through your code. Consider finding a workaround.",
+    "  Hint: Use `torch.cond` to express dynamic control flow."
+  ],
+  "source_excerpt": [
+    "from user code:",
+    "   File \"/opt/u1-six-repo/u1_benchmark/team_rules.py\", line 568, in core",
+    "    output = original(**values)",
+    "  File \"/opt/u1-six-gliclass-env/venv/lib/python3.13/site-packages/gliclass/model.py\", line 1723, in forward",
+    "    return self.model(*args, **kwargs)",
+    "  File \"/opt/u1-six-gliclass-env/venv/lib/python3.13/site-packages/gliclass/model.py\", line 531, in forward",
+    "    segment_ids = self._create_segment_ids(input_ids)",
+    "  File \"/opt/u1-six-gliclass-env/venv/lib/python3.13/site-packages/gliclass/model.py\", line 467, in _create_segment_ids",
+    "    if has_example[batch_idx]:",
+    "",
+    "Set TORCHDYNAMO_VERBOSE=1 for the internal stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\""
+  ]
+}

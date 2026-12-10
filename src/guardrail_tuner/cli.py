@@ -300,7 +300,8 @@ def main() -> int:
             source = raw["baseline"]["weights"]
             metadata = (
                 sdk_metadata(raw["baseline"])
-                if raw["baseline"].get("adapter") in ("gliner", "laya")
+                if raw["baseline"].get("adapter")
+                in ("gliner", "laya", "gliclass", "gliner2_schema", "dual_head", "nandi_generation")
                 else inspect_model(source.get("repo", source.get("path")), source.get("revision"))
             )
             result = make_plan(raw, metadata)

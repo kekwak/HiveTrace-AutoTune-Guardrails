@@ -188,6 +188,22 @@ def response(value):
     return value
 
 
+def rule_effect_status(records):
+    """Only new explicit evidence can establish a no-op; historical reports stay unchanged."""
+    proofs = []
+    for job, value in records:
+        if job.get("variant") != "candidate":
+            continue
+        proof = value.get("backend_proof", {}).get("team_rules", {})
+        if proof.get("evidence_version") != 2:
+            return None
+        proofs.append(proof)
+    if not proofs:
+        return None
+    return "applied" if any(p.get("applied") or any(s.get("applied")
+        for s in p.get("observed_scopes", [])) for p in proofs) else "no_changes"
+
+
 def agreement(left, right):
     require(bool(left) and set(left) == set(right), "response_id_mismatch")
     changed, unstable, directions, deltas = [], [], Counter(), {}
@@ -1099,6 +1115,15 @@ def _build(root):
             result["errors"].append("run_not_completed")
         if not result["complete"] and any(v["complete"] for v in result["cells"].values()):
             result["status"] = "partial"
+        effect = rule_effect_status(evidence.records)
+        if effect is not None:
+            result["optimization_status"] = effect
+        if effect == "no_changes" and cfg["mode"] in ("search", "confirm"):
+            result.update(speed_status="not_applicable",
+                          all_cells_faster=False, all_cells_meet_threshold=False)
+            if (result["complete"] and result["verdict_status"] == "unchanged"
+                    and result["status"] != "rejected"):
+                result["status"] = "no_changes"
         result["precision"] = evidence.precision.summary()
         resources = [_worker_evidence(job, value) for job, value in evidence.records]
         if reference:

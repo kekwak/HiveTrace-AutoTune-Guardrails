@@ -1,0 +1,43 @@
+{
+  "schema_version": 4,
+  "baseline": {
+    "adapter": "gliclass",
+    "weights": {
+      "repo": "knowledgator/opir-multitask-large-v1.0",
+      "revision": "69bb27407d66eab4797049d36ba75eef3579335b"
+    },
+    "tokenizer": {
+      "repo": "knowledgator/opir-multitask-large-v1.0",
+      "revision": "69bb27407d66eab4797049d36ba75eef3579335b"
+    },
+    "sdk_assets": {
+      "config": {
+        "repo": "knowledgator/opir-multitask-large-v1.0",
+        "revision": "69bb27407d66eab4797049d36ba75eef3579335b",
+        "file": "config.json"
+      }
+    },
+    "template": null,
+    "preparation": {"limit": 1024},
+    "scoring": {"method": "softmax_argmax", "labels": ["safe", "unsafe"]},
+    "execution": {
+      "runtime": "eager",
+      "dtype": "float32",
+      "attention": "native",
+      "sdpa_backend": null,
+      "linear_attention": "reference"
+    }
+  },
+  "buckets": {"B1": {"min": 1, "max": 512}, "B2": {"min": 513, "max": 1024}},
+  "batch_sizes_by_bucket": {"B1": [1, 256], "B2": [1, 128]},
+  "mode": "baseline",
+  "comparison": "engineering",
+  "seed": 17,
+  "timeout_seconds": 36000,
+  "environment": "/workspace/u1-six-gliclass-env",
+  "data": {
+    "path": "data/speed/six-models-v4",
+    "manifest_sha256": "NOT_READY_REQUIRES_SIX_MODELS_V4_INDEX"
+  },
+  "quality_batch_sizes": [1]
+}

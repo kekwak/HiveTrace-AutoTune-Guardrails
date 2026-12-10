@@ -45,18 +45,28 @@ def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
     """Read the declared SDK config, never instantiate its model or preparer."""
     from .rules import rule_features
 
-    source = spec["sdk_assets"]["config"]
+    adapter = spec["adapter"]
+    if adapter in ("gliclass", "nandi_generation"):
+        source = spec["weights"]
+    elif adapter == "dual_head":
+        source = spec["sdk_assets"]["backbone"]
+    elif adapter == "gliner2_schema":
+        source = spec.get("sdk_assets", {}).get("config", spec["weights"])
+    else:
+        source = spec["sdk_assets"]["config"]
     filename = source.get(
         "file", "rl_agent_config.json" if spec["adapter"] == "laya" else "config.json"
     )
     path = module("v4_preparation").source_path(source, [filename])
     path = path / filename if path.is_dir() else path
     config = read_document(str(path))
-    if spec["adapter"] == "gliner":
+    if spec["adapter"] in ("gliner", "gliner2_schema"):
         source = spec["weights"]
         filename = "encoder_config/config.json"
         path = module("v4_preparation").source_path(source, [filename]) / filename
         config = read_document(str(path))
+    elif adapter == "gliclass":
+        config = config.get("encoder_config", config)
     return {
         "rule_features": rule_features(config),
         "source": {k: source[k] for k in ("repo", "revision", "file") if k in source},

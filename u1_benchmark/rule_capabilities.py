@@ -14,6 +14,10 @@ class RuleCapability:
 
 
 CAPABILITIES = {
+    "gliclass": RuleCapability("schema_classifier", ("c12", "c8", "u4", "u1")),
+    "gliner2_schema": RuleCapability("schema_encoder", ("c12", "c8", "u4", "u1")),
+    "dual_head": RuleCapability("multi_head_classifier", ("c12", "u4", "u1")),
+    "nandi_generation": RuleCapability("cached_generation", ("c12",)),
     "hf_sequence_classification": RuleCapability("classifier", ("c12", "c8", "u4", "u1")),
     "d3_decision": RuleCapability("system_one", ("c7", "c12")),
     "koala": RuleCapability("classifier", ("c12", "c8", "u4", "u1")),

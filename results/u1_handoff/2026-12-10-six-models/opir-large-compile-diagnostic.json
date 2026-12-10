@@ -1,0 +1,20 @@
+{
+  "diagnostic_only": true,
+  "quality_evaluated": false,
+  "status": "blocked",
+  "error_type": "Unsupported",
+  "diagnostic_excerpt": [
+    "Data-dependent branching",
+    "  Explanation: Detected data-dependent branching (e.g. `if my_tensor.sum() > 0:`). Dynamo does not support tracing dynamic control flow.",
+    "  Hint: This graph break is fundamental - it is unlikely that Dynamo will ever be able to trace through your code. Consider finding a workaround.",
+    "  Hint: Use `torch.cond` to express dynamic control flow.",
+    "",
+    "  Developer debug context: attempted to jump with TensorVariable()",
+    "",
+    " For more details about this graph break, please visit: https://meta-pytorch.github.io/compile-graph-break-site/gb/gb0170.html",
+    "",
+    "from user code:",
+    "   File \"/opt/u1-six-repo/u1_benchmark/team_rules.py\", line 568, in core",
+    "    output = original(**values)"
+  ]
+}

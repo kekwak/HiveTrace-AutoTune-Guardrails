@@ -7,7 +7,14 @@ def describe(spec):
         return {'status': 'runtime_check_required', 'implementation': 'external',
                 'requested': {k: execution[k] for k in ('runtime', 'dtype')},
                 'reason': 'External code is not executed by plan'}
-    if adapter == 'hf_sequence_classification':
+    if adapter in ('gliclass', 'gliner2_schema', 'dual_head', 'nandi_generation'):
+        paths = {'eager': {'gliclass': 'native GLiClass batch -> logits',
+                          'gliner2_schema': 'native per-row GLiNER2 schemas -> scores',
+                          'dual_head': 'native forward -> injection and safety logits',
+                          'nandi_generation': 'native cached generation -> strict JSON'}[adapter]}
+        constraints = ['Pinned native preparation and output contract; CUDA proof required',
+                       'Rule applicability is checked separately; no runtime fallback']
+    elif adapter == 'hf_sequence_classification':
         paths = {'eager': 'AutoModelForSequenceClassification.forward -> logits',
                  'compile': 'classifier tensor-forward -> logits',
                  'ort': 'classifier tensor-forward -> logits; CUDA IOBinding; metadata-cpu-v1'}

@@ -218,11 +218,12 @@ class BatchAdapter:
         observed = []
 
         def hook(module, args, kwargs):
-            if observed and self.name in ("hive", "open"):
+            generation = self.name in ("hive", "open") or getattr(self, "is_generation", False)
+            if observed and generation:
                 return  # Subsequent autoregressive decode steps are not input prefill.
             ids = kwargs.get("input_ids", args[0] if args else None)
             mask = kwargs.get("attention_mask", args[1] if len(args) > 1 else None)
-            if mask is None and self.name in ("hive", "open"):
+            if mask is None and generation:
                 import torch
                 if ids is not None and all(e["total_tokens"] == ids.shape[-1] for e in expected_indices):
                     mask = torch.ones_like(ids)

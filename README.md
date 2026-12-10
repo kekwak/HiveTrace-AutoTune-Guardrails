@@ -6,6 +6,8 @@
 [команды за минуту](docs/cli_quick_reference.md) ·
 [протокол измерений](docs/measurement_protocol_v1.md) ·
 [полные конфиги моделей](configs/v4) ·
+[подключение шести новых моделей](docs/u1_handoff.md#шесть-новых-моделей) ·
+[их результаты на RTX 5090](results/u1_handoff/2026-12-10-six-models/README.md) ·
 [остальные команды CLI](docs/cli-guide.md) · [разработка](CONTRIBUTING.md)
 ![Демонстрация plan и run на трёх моделях](docs/assets/cli-demo.gif)
 

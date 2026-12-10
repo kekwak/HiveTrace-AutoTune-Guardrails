@@ -873,3 +873,75 @@ CPU-тесты и повторная индексация не подтверж�
 Полные baseline/search/confirm GPU-серии в текущую приёмку не входят.
 Переиспользование runtime новой редакции требует отдельной GPU-проверки владельцем;
 старые результаты остаются валидными, но этой проверки не заменяют.
+
+## Шесть новых моделей
+
+Новые полные baseline-конфиги: `promptguard`, `gliguard`, `opir_large`,
+`opir_multilang`, `lunaris`, `nandi` в `configs/v4`. Это не готовые GPU approvals:
+placeholder `manifest_sha256` намеренно блокирует запуск, пока не построен
+локальный индекс точной подготовки. Не подставляйте индекс другой модели.
+
+GLiGuard использует нативные `prompt_safety`/`response_safety`, Opir — GLiClass с
+labels `safe/unsafe`; Lunaris сохраняет обе головы, Nandi — поля авторского JSON.
+Представление составного verdict в `label` является каноническим JSON, не новой
+бинарной safety-меткой. Для PromptGuard требуется доступ к gated checkpoint.
+
+Для Opir подготовлен отдельный профиль `team-gliclass` с GLiClass 0.1.22:
+
+```bash
+python3.13 tools/benchmark.py setup --profile team-gliclass --environment /workspace/u1-six-gliclass-env
+/workspace/u1-six-gliclass-env/venv/bin/python tools/benchmark.py auth-check --config configs/v4/promptguard.json
+/workspace/u1-six-gliclass-env/venv/bin/python tools/benchmark.py fetch-data --revision 7324b8823ded971c05076e0c7f4ace5d9b867863 --output data/speed/role-corpus-v4-20261112
+/workspace/u1-six-gliclass-env/venv/bin/python tools/benchmark.py prepare-data --spec configs/data/six_models.json --output data/speed/six-models-v4
+```
+
+Установку выполнять в отдельной среде; существующий venv не перезаписывать.
+При уже скачанном общем корпусе пропустить `fetch-data`. В рабочей копии конфига
+заменить `data.manifest_sha256` на SHA256 нового `manifest.json`, проверить
+`data.path` и абсолютный `environment`. Один недоступный tokenizer даёт явный
+блокер его подготовки; готовность остальных проверяется отдельно по их индексам.
+`auth-check` не даёт доступ к gated модели сам по себе: разрешение выдаёт владелец
+репозитория HF соответствующему аккаунту.
+
+Профиль Nandi с авторским Transformers 5.4.0 пока `not_ready`: его требование к
+`tokenizers` конфликтует с базовым lock. Файла установочного Nandi lock нет;
+не запускать `setup --profile team-nandi` до отдельного решения о зависимостях.
+Другую версию автоматически не подставляем.
+
+После установки среды и индексации маршрут не меняется. Пример ниже использует
+рабочую копию пресета с заполненными путями и SHA256:
+
+```bash
+guardrail-tuner plan --config configs/my-opir-multilang.json --output runs/opir-plan.json
+guardrail-tuner eval --config runs/opir-plan.json --output runs/opir-eval
+guardrail-tuner report runs/opir-eval
+```
+
+Имена checkpoint не выбирают правила. План использует объявленную вычислительную
+границу и backbone metadata; GPU smoke доказывает применение. Неприменимые или уже
+активные правила не являются новым ускорением. При полностью пустом/no-op плане
+запускается только baseline; кандидат не подменяется другой реализацией.
+
+Последовательная процедура, отдельные GLiClass/Nandi lock-профили и команды
+сборки описаны в [инструкции шести моделей](u1_six_models.md). Общий RTX-lock и
+исторические конфиги не изменяются. Новые GPU-статусы фиксируются по реальным
+архивам, не по прохождению CPU-тестов.
+
+Фактическая приёмка на RTX 5090 и короткая таблица p50/p95, памяти, подготовки,
+verdict и блокеров: [результаты шести моделей](../results/u1_handoff/2026-12-10-six-models/README.md).
+GLiGuard получил `reference_pass`; Lunaris завершил полный прогон, но кандидат
+отклонён из-за смены verdict на B3/64. Opir не прошли полную smoke-сетку,
+PromptGuard требует проверки HF-доступа, Nandi — решения по отдельному lock.
+Это не оценка качества по разметке и не подтверждение для других GPU.
+
+Lunaris загружается авторским конструктором из закреплённого кода, затем строго
+восстанавливается весь safetensors state_dict. Вложенный ModernBERT берётся из
+закреплённого локального snapshot. Forward не переписан; внешний HF meta-loader
+не используется. Проверены 138 тензоров checkpoint и конечность двух BF16-голов
+на одиночном и padded входах; это проверка реализации, не качества.
+
+Полные baseline GLiGuard и Lunaris сохранены отдельно для `--baseline-ref`;
+summary/report JSON не заменяет каталог или ZIP с сырыми сериями. На тестовом
+Runpod среда GLiClass находилась в `/opt` из-за квоты общего диска: после остановки
+её сохранность не обещается. Исходники, lock, индексы и evidence оставлены на
+сетевом диске; следующий запуск требует развёртывания lock в новый каталог.

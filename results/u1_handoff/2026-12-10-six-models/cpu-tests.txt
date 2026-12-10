@@ -1,0 +1,34 @@
+................................................................................................... [ 12%]
+........................................................................ [ 20%]
+......................................................................................................... [ 33%]
+............................................. [ 39%]
+........................................s......................................................... [ 51%]
+............................................................. [ 58%]
+............................. [ 62%]
+................................................................................... [ 72%]
+.................... [ 75%]
+......................................... [ 80%]
+........................................................ [ 86%]
+........................................................................ [ 95%]
+..................................                                   [100%]
+=============================== warnings summary ===============================
+tests/test_u1_batch_adapters.py: 7 warnings
+tests/test_team_native_rules.py: 8 warnings
+  /workspace/u1-six-models-20261210/cli-env/lib/python3.12/site-packages/torch/jit/_script.py:1488: DeprecationWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+tests/test_team_native_rules.py: 14 warnings
+  /workspace/u1-six-models-20261210/cli-env/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+tests/test_team_native_rules.py::test_flex_softcap_keeps_shield_verdicts
+tests/test_team_native_rules.py::test_flex_softcap_keeps_shield_verdicts
+tests/test_team_native_rules.py::test_flex_softcap_keeps_shield_verdicts
+tests/test_team_native_rules.py::test_flex_softcap_keeps_shield_verdicts
+  /workspace/u1-six-models-20261210/cli-env/lib/python3.12/site-packages/transformers/masking_utils.py:685: DeprecationWarning: _compile flag on create_block_mask was originally added to work around a torch.compile limitation. That limitation has since been addressed. So, to compile create_block_mask, we suggest doing torch.compile(create_block_mask). This still works for now, but will be removed in the future.
+    block_mask = create_block_mask(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_u1_roles.py:171: Pinned tokenizer assets not cached; no network in tests
+814 passed, 1 skipped, 33 warnings, 447 subtests passed in 320.91s (0:05:20)

@@ -119,6 +119,10 @@ def external_module(spec):
 def validate_settings(spec):
     """Return a normalized independent spec, rejecting ignored native overrides."""
     result = deepcopy(spec)
+    from .six_families import family
+    native_family = family(result.get('adapter'))
+    if native_family is not None:
+        return native_family.validate(result)
     if isinstance(result.get('adapter'), dict):
         return result  # External modules own their native option namespace.
     if result.get('adapter') == 'hf_sequence_classification':
@@ -431,6 +435,10 @@ def create_preparer(spec):
     if 'rules' in spec.get('execution', {}):
         from .team_rules import split_rules
         spec, _ = split_rules(spec)
+    from .six_families import family
+    native_family = family(spec.get('adapter'))
+    if native_family is not None:
+        return native_family.create_preparer(spec)
     if spec.get('adapter') == 'hf_sequence_classification':
         from .family_preparation import ClassificationPreparer
         return ClassificationPreparer(spec)

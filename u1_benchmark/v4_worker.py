@@ -379,6 +379,10 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
     except BaseException as error:
         cli_events.failure(error)
         result.update(status=error_status(error), error_type=type(error).__name__)
+        import traceback
+        result['error_frames'] = [{'file': Path(frame.filename).name, 'line': frame.lineno,
+                                   'function': frame.name}
+                                  for frame in traceback.extract_tb(error.__traceback__)]
     finally:
         result["seconds"] = time.monotonic() - start
         if sampler is not None:

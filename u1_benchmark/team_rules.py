@@ -66,6 +66,7 @@ class RuleAdapter:
         self.metadata = native.metadata
         self.metadata["variant_sha256"] = digest(spec)
         self.metadata["team_rules"] = {
+            "evidence_version": 2,
             "requested": self.requested,
             "applied": [],
             "skipped": {},
@@ -145,8 +146,15 @@ class RuleAdapter:
         if "u6" in self.requested:
             self._packed_encoder(module)
         family = self.spec["adapter"]
-        if family not in ("d3_decision", "open"):
-            target = model.encoder if family == "gliner" else model
+        self._rule_boundary = getattr(self.native, "rule_boundary", None)
+        if family not in ("d3_decision", "open", "nandi_generation"):
+            target = (
+                self._rule_boundary.target
+                if self._rule_boundary is not None
+                else model.encoder
+                if family == "gliner"
+                else model
+            )
             self.original = target.forward
             self._signature = inspect.signature(self.original)
 
@@ -558,6 +566,8 @@ class RuleAdapter:
 
         def core(values):
             output = original(**values)
+            if self._rule_boundary is not None:
+                return self._rule_boundary.tensors(output)
             if family == "gliner":
                 return output.last_hidden_state
             return output if family == "laya" else output.logits
@@ -607,6 +617,8 @@ class RuleAdapter:
         path = self.paths[key]
         path.preparing = self.preparing
         output = path(values)
+        if self._rule_boundary is not None:
+            return self._rule_boundary.restore(output)
         if family == "gliner":
             return BaseModelOutput(last_hidden_state=output)
         if family == "laya":
@@ -678,6 +690,8 @@ class RuleAdapter:
     def request_batch(self, payloads):
         if not self.installed:
             raise ValueError("Team rules have not been prepared")
+        if self.spec["adapter"] == "nandi_generation":
+            self._active(len(payloads), max(self.index(row)["total_tokens"] for row in payloads))
         try:
             return self._native_request(payloads)
         finally:
