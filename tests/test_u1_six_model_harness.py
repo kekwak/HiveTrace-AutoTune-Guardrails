@@ -116,6 +116,75 @@ def test_incomplete_smoke_blocks_model_but_continues(tmp_path, setup):
     assert all(i["diagnostic_code"] == "smoke_incomplete" for i in result["models"].values())
 
 
+@pytest.mark.parametrize("excluded,noop,expected", [
+    (False, False, ["gtplan", "smoke", "baseline"]),
+    (True, False, ["gtplan", "smoke", "baseline", "gteval", "report"]),
+    (True, True, ["gtplan", "smoke", "baseline", "report"]),
+])
+def test_oom_smoke_verifies_one_baseline_before_any_candidate(tmp_path, setup, excluded, noop, expected):
+    config_dir, _ = setup
+    cli = FakeCLI(noop=noop)
+    selected = []
+
+    def runner(args, out, err, seconds):
+        code = cli(args, out, err, seconds)
+        phase = out.name.split(".")[0]
+        if phase == "smoke":
+            summary_path = out.parent / "smoke/summary.json"
+            summary = harness.read(summary_path)
+            key = next(iter(summary["cells"]))
+            selected.append(key)
+            summary.update(status="smoke_partial_oom", complete=False)
+            summary["cells"][key].update(complete=False, oom_variants=["candidate"])
+            write(summary_path, summary)
+            path = out.parent / "smoke/jobs/0/result.json"
+            write(path, {"status": "oom"})
+            return 1
+        if phase == "baseline":
+            cells = {key: {"complete": True, "status": "baseline_complete"}
+                     for key in harness.read(out.parent / "smoke/summary.json")["cells"]}
+            if excluded:
+                cells[selected[0]] = {"complete": False, "status": "unsupported_oom"}
+            write(out.parent / "baseline/summary.json", {
+                "status": "baseline_partial_oom" if excluded else "baseline_complete",
+                "complete": not excluded, "cells": cells})
+        if phase == "gteval":
+            assert args[args.index("--baseline-ref") + 1] == str(out.parent / "baseline")
+        return code
+
+    result = harness.run(tmp_path / "run", 120, models=["nandi"],
+                         config_dir=config_dir, runner=runner)
+    assert [phase for phase, _, _ in cli.calls] == expected
+    item = result["models"]["nandi"]
+    if not excluded:
+        assert item["diagnostic_code"] == "smoke_candidate_oom_regression"
+        assert item["regression_stage"] == "smoke" and item["measured"] is False
+
+
+def test_oom_smoke_does_not_hide_other_worker_failure(tmp_path, setup):
+    config_dir, _ = setup
+    cli = FakeCLI()
+
+    def runner(args, out, err, seconds):
+        code = cli(args, out, err, seconds)
+        if out.name == "smoke.stdout.log":
+            root = out.parent / "smoke"
+            summary = harness.read(root / "summary.json")
+            first = next(iter(summary["cells"]))
+            summary.update(status="smoke_partial_oom", complete=False)
+            summary["cells"][first].update(complete=False, oom_variants=["candidate"])
+            write(root / "summary.json", summary)
+            write(root / "jobs/0/result.json", {"status": "oom"})
+            write(root / "jobs/1/result.json", {"status": "failed"})
+            return 1
+        return code
+
+    result = harness.run(tmp_path / "run", 120, models=["nandi"],
+                         config_dir=config_dir, runner=runner)
+    assert result["models"]["nandi"]["diagnostic_code"] == "smoke_incomplete"
+    assert [phase for phase, _, _ in cli.calls] == ["gtplan", "smoke"]
+
+
 def test_one_blocked_model_does_not_block_next_model(tmp_path, setup):
     config_dir, _ = setup
     bad, good = FakeCLI(incomplete=True), FakeCLI()

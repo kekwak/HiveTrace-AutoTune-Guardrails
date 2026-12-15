@@ -6,7 +6,8 @@ import re
 from .core import digest, read, sha
 
 SCHEMA_VERSION = 4
-RESULT_VERSION = 5
+RESULT_VERSION = 6
+ACCEPTANCE_VERSION = 1
 LEGACY_PROTOCOL_VERSION = "u1-static-batch-v4"
 PROTOCOL_VERSION = "u1-static-batch-v4-reuse-v1"
 MONITOR_VERSION = "nvidia-smi-stream-100ms-v2"
@@ -16,9 +17,11 @@ CACHE_POLICY = {"runtime": "retain_within_worker", "request_state": "independent
 
 
 def supported_result(value):
-    return value.get("schema_version", 4) == 4 and (
-        value.get("result_version"), value.get("protocol_version")) in {
-            (4, LEGACY_PROTOCOL_VERSION), (RESULT_VERSION, PROTOCOL_VERSION)}
+    return (value.get("schema_version", 4) == 4 and type(value.get("result_version")) is int
+            and ("acceptance_version" not in value or type(value["acceptance_version"]) is int) and (
+        value.get("result_version"), value.get("protocol_version"), value.get("acceptance_version")) in {
+            (4, LEGACY_PROTOCOL_VERSION, None), (5, PROTOCOL_VERSION, None),
+            (RESULT_VERSION, PROTOCOL_VERSION, ACCEPTANCE_VERSION)})
 
 
 class ConfigurationError(ValueError):
@@ -116,11 +119,17 @@ def validate_config(raw):
     cfg = deepcopy(read(raw) if isinstance(raw, (str, Path)) else raw)
     allowed = {"schema_version", "baseline", "candidate", "buckets", "batch_sizes_by_bucket", "quality_batch_sizes",
                "mode", "pilot", "profile_trace", "comparison", "seed", "timeout_seconds", "environment", "data",
-               "quality_data", "label_mapping", "baseline_ref", "monitor_validation"}
+               "quality_data", "label_mapping", "baseline_ref", "monitor_validation", "environment_lock"}
     if not isinstance(cfg, dict) or cfg.get("schema_version") != 4:
         raise ConfigurationError("Unsupported schema; v4 requires explicit migration")
     if set(cfg) - allowed:
         raise ConfigurationError("Unknown configuration fields")
+    if "environment_lock" in cfg:
+        lock = cfg["environment_lock"]
+        if (not isinstance(lock, dict) or set(lock) != {"path", "sha256"}
+                or not isinstance(lock["path"], str) or not lock["path"].strip()
+                or not isinstance(lock["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", lock["sha256"])):
+            raise ConfigurationError("Expected environment_lock with path and sha256")
     variant(cfg.get("baseline"))
     if cfg.get("candidate") is not None:
         variant(cfg["candidate"])

@@ -86,7 +86,8 @@ def agreement(value: dict[str, Any]) -> dict[str, Any]:
         value,
         "status n total common_n single_unique_n batch_unique_n coverage "
         "changed_count changed_fraction unstable_count unstable_fraction "
-        "max_abs_score_delta directions verdict_status quality_preserved",
+        "max_abs_score_delta directions verdict_status quality_preserved within_tolerance "
+        "changed_fraction_ci95 max_changed_fraction",
     )
     if isinstance(value.get("unstable_ids"), list):
         result["unstable_count"] = len(value["unstable_ids"])
@@ -266,13 +267,16 @@ def report_view(
         **pick(
             report,
             "status complete comparison_design baseline_reused "
-            "speed_status verdict_status memory_status quality_evaluated error_type",
+            "speed_status verdict_status memory_status quality_evaluated error_type "
+            "result_version acceptance_version coverage excluded_cells",
         ),
         **pick(
             evidence,
             "mode comparison all_cells_faster all_cells_meet_threshold "
             "independently_confirmed between_session_drift_checked monitoring_status "
-            "preparation_status size_status profile_status errors",
+            "preparation_status size_status profile_status errors "
+            "all_available_cells_faster all_available_cells_meet_threshold "
+            "result_version acceptance_version coverage excluded_cells",
         ),
     }
     result["identity"] = identity or {"status": "unavailable"}
@@ -346,7 +350,13 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
     """Keep the default CLI focused on outcomes; full evidence stays in --debug."""
     result = {
         "view_version": 2,
-        **pick(view, "status complete comparison_design quality_evaluated error_type errors"),
+        **pick(
+            view,
+            "status complete comparison_design quality_evaluated error_type errors "
+            "result_version acceptance_version coverage excluded_cells "
+            "all_cells_faster all_cells_meet_threshold "
+            "all_available_cells_faster all_available_cells_meet_threshold",
+        ),
         "model": view.get("identity", {})
         .get("variants", {})
         .get("baseline", {})
@@ -361,7 +371,20 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
         for quantile in ("p50", "p95"):
             for side in ("baseline", "candidate"):
                 item[f"{side}_{quantile}_ms"] = cell.get(quantile, {}).get(f"{side}_ms")
-        item["verdicts"] = pick(cell.get("verdicts"), "status n changed_count unstable_count")
+            if view.get("result_version") == 6 and "ratio_interval_95" in cell.get(quantile, {}):
+                item[f"{quantile}_ratio_interval_95"] = deepcopy(
+                    cell[quantile]["ratio_interval_95"]
+                )
+        item["verdicts"] = pick(
+            cell.get("verdicts"),
+            "status n changed_count unstable_count within_tolerance verdict_status",
+        )
+        if view.get("result_version") == 6:
+            item["verdicts"].update(
+                pick(cell.get("verdicts"), "changed_fraction changed_fraction_ci95")
+            )
+        if view.get("result_version") == 6 and "p95_reduction" in cell:
+            item["p95_reduction"] = deepcopy(cell["p95_reduction"])
         result["cells"][key] = item
     result["warnings"] = deepcopy(view.get("reference_compatibility", {}).get("warnings", []))
     if view.get("quality"):

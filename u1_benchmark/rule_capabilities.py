@@ -14,7 +14,7 @@ class RuleCapability:
 
 
 CAPABILITIES = {
-    "gliclass": RuleCapability("schema_classifier", ("c12", "c8", "u4", "u1")),
+    "gliclass": RuleCapability("model.model.encoder_model", ("c12", "c8", "u4", "u1")),
     "gliner2_schema": RuleCapability("schema_encoder", ("c12", "c8", "u4", "u1")),
     "dual_head": RuleCapability("multi_head_classifier", ("c12", "u4", "u1")),
     "nandi_generation": RuleCapability("cached_generation", ("c12",)),
@@ -121,7 +121,7 @@ def propose(spec, features, comparison, grid, bounds):
         "source": dict(SOURCE),
         "applicability": {"adapter": spec["adapter"], "target": cap.target, "cells": cells},
         "warnings": (
-            ["Historical runs contained verdict changes; current zero-flip criteria still apply"]
+            ["Historical runs contained verdict changes; v6 engineering/parameter allows at most 1% per cell and no unstable repeats"]
             if spec["adapter"] in ("laya", "shield", "hive")
             else ["Historical Halo combination also included C2; this plan excludes it"]
             if spec["adapter"] == "halo"

@@ -29,7 +29,7 @@ def reuse_format(archive):
     plans = planning.schedule(archive.cfg, archive.data)
     groups = planning.execution_groups(archive.cfg, plans)
     archive.resolved.update(result_version=config.RESULT_VERSION, protocol_version=config.PROTOCOL_VERSION,
-                            cache_policy=config.CACHE_POLICY, schedule=plans,
+                            acceptance_version=config.ACCEPTANCE_VERSION, cache_policy=config.CACHE_POLICY, schedule=plans,
                             execution_groups=[planning.group_identity(g) for g in groups])
     shutil.rmtree(archive.root / "jobs")
     archive.workers, archive.state["stages"] = [], []
@@ -38,7 +38,7 @@ def reuse_format(archive):
             raw = next(deepcopy(value) for value in records
                        if all(value["job"].get(k) == v for k, v in stage.items()))
             job = {**raw.pop("job"), **stage, "lifecycle_id": f"worker-{index:05d}", "stage_order": order}
-            raw.update(result_version=5, lifecycle_id=job["lifecycle_id"], stage_order=order,
+            raw.update(result_version=config.RESULT_VERSION, lifecycle_id=job["lifecycle_id"], stage_order=order,
                        process_id=index + 1, cache_policy=config.CACHE_POLICY, load_owner=order == 0)
             if order:
                 raw["setup_seconds"] = 0
@@ -114,6 +114,30 @@ class ReferenceCompatibilityTests(unittest.TestCase):
         self.assertEqual(result["comparison_design"], "paired")
         self.assertTrue(result["all_cells_faster"])
         self.assertEqual(result["model_loads"], 4)
+
+    def test_per_cell_flip_threshold_is_applied_to_unique_main_inputs(self):
+        archive = historical.Archive(self.root, mode="confirm", sizes=(1, 4))
+        reuse_format(archive)
+
+        def flip(value):
+            limit = 4 if value["job"]["batch_size"] == 1 else 5
+            for row in value["rows"]:
+                for key, score in zip(row["ids"], row["scores"], strict=True):
+                    if int(key.rsplit("-", 1)[1]) < limit:
+                        score["label"] = "class_b"
+
+        for path in archive.workers:
+            job = read(path / "job.json")
+            if job["stage"] == "latency" and job["variant"] == "candidate":
+                archive.mutate(path, flip)
+        result = build(self.root, save=False)
+        self.assertEqual(result["status"], "rejected", result["errors"])
+        for size, expected, changed in ((1, "confirm_pass", 4), (4, "rejected", 5)):
+            cell = result["cells"][f"custom/{size}"]
+            self.assertEqual(cell["status"], expected)
+            self.assertEqual(cell["verdicts"]["changed_count"], changed)
+            self.assertEqual(cell["verdicts"]["n"], 400)
+            self.assertGreater(cell["verdicts"]["changed_fraction_ci95"]["bounds"][1], .01)
 
     def test_legacy_confirm_status_is_not_upgraded_retroactively(self):
         historical.Archive(self.root, mode="confirm", monitoring=False)

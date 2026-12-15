@@ -20,7 +20,7 @@ from .precision import PrecisionTracker, validate_precision
 from .statistics import assess, assess_reference, baseline_diagnostics, quantile
 from .v4_config import PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, RESULT_VERSION, CACHE_POLICY, supported_result
 from .v4_evidence import assert_environment, environment_identity, reference_folder
-from .v4_planning import cells, schedule, smoke_plans, execution_groups, group_identity
+from .v4_planning import cells, schedule, smoke_plans, execution_plan, group_identity
 
 
 class InvalidArtifact(ValueError):
@@ -69,9 +69,14 @@ def frozen_config(cfg, variant_identities=None):
     required = {"schema_version", "baseline", "mode", "pilot", "profile_trace", "comparison", "seed",
                 "timeout_seconds", "quality_batch_sizes", "batch_sizes_by_bucket"}
     optional = {"candidate", "buckets", "environment", "data", "quality_data", "label_mapping",
-                "baseline_ref", "monitor_validation"}
+                "baseline_ref", "monitor_validation", "environment_lock"}
     require(isinstance(cfg, dict) and required <= cfg.keys() and not set(cfg) - required - optional,
             "incomplete_frozen_config")
+    if "environment_lock" in cfg:
+        lock = cfg["environment_lock"]
+        require(isinstance(lock, dict) and set(lock) == {"path", "sha256"}
+                and isinstance(lock["path"], str) and lock["path"].strip() and checksum(lock["sha256"]),
+                "invalid_frozen_environment_lock")
     if variant_identities is not None:
         require(isinstance(variant_identities, dict)
                 and set(variant_identities) == {k for k in ("baseline", "candidate") if k in cfg}
@@ -245,10 +250,13 @@ class Evidence:
         self.resolved = read(safe(root, "resolved_run.json"))
         self.state = read(safe(root, "status.json"))
         r = self.resolved
-        require(r.get("schema_version") == 4 and r.get("result_version") in (4, RESULT_VERSION),
+        require(r.get("schema_version") == 4 and r.get("result_version") in (4, 5, RESULT_VERSION),
                 "unsupported_old_format_explicit_migration_required")
         require(supported_result(r), "unsupported_protocol")
         self.legacy = r["result_version"] == 4
+        self.v6 = r["result_version"] == 6
+        self.excluded = r.get("excluded_cells", [])
+        require(isinstance(self.excluded, list) and (self.v6 or not self.excluded), "invalid_exclusions")
         self.sha = sha(safe(root, "resolved_run.json"))
         require(self.state.get("resolved_sha256") == self.sha, "resolved_hash_mismatch")
         self.cfg = frozen_config(r["config"], r.get("variant_identities"))
@@ -292,23 +300,29 @@ class Evidence:
             if not self.cfg["pilot"] and self.cfg["mode"] != "smoke":
                 require(all(len(rows) == len({r["id"] for r in rows}) == 400
                             for rows in self.data.values()), "full_speed_requires_400_unique_ids")
-        expected = schedule(self.cfg, self.data, protocol_version=r["protocol_version"]) if self.cfg["mode"] not in ("quality", "smoke") else []
+        expected, groups = execution_plan(self.cfg, self.data, excluded=self.excluded,
+                                          protocol_version=r["protocol_version"])
         require(r["schedule"] == expected, "saved_schedule_mismatch")
         if not self.legacy:
             require(r.get("cache_policy") == CACHE_POLICY, "unsupported_cache_policy")
             if self.cfg["mode"] == "quality":
                 require(r.get("quality_protocol_version") == 2, "unsupported_quality_protocol")
-            groups = execution_groups(self.cfg, expected)
             require(r.get("execution_groups") == [group_identity(g) for g in groups], "lifecycle_plan_mismatch")
             wanted = [(f"worker-{i:05d}", order, stage)
                       for i, g in enumerate(groups) for order, stage in enumerate(g["stages"])]
             require(len(self.jobs) <= len(wanted), "unexpected_lifecycle_stage")
+            if self.v6 and self.state["status"] not in ("failed", "timeout", "interrupted", "running"):
+                require(len(self.jobs) == len(wanted), "missing_lifecycle_stage")
             for job, (identity, order, stage) in zip(self.jobs, wanted):
                 require(job.get("lifecycle_id") == identity and job.get("stage_order") == order
                         and all(job.get(k) == v for k, v in stage.items()), "lifecycle_stage_mismatch")
         require(all((job.get("bucket"), job.get("batch_size")) in cells(self.cfg)
                     for job in self.jobs if job["stage"] in ("preflight", "latency", "profile")), "unexpected_worker_cell")
         self.invalid_cells = set()
+        self.inherited, self.resume = 0, None
+        if "resume" in r:
+            from .v4_resume import verify_origin
+            self.inherited, self.resume = verify_origin(self)
         fields = ("phase", "block", "bucket", "batch_size", "variant", "side")
         positions = {tuple(j[k] for k in fields): i for i, j in enumerate(expected)}
         previous = -1
@@ -334,10 +348,11 @@ class Evidence:
         require(read(safe(self.root, path / "job.json")) == job, "saved_job_mismatch")
         value = read(safe(self.root, path / "result.json"))
         require(value.get("result_version") == self.resolved["result_version"], "unsupported_worker_format")
-        require(value.get("job") == job and value.get("resolved_sha256") == self.sha
-                and job.get("resolved_sha256") == self.sha and job.get("seed") == self.cfg["seed"],
+        expected_sha = self.resolved["resume"]["parent_sha256"] if i < self.inherited else self.sha
+        require(value.get("job") == job and value.get("resolved_sha256") == expected_sha
+                and job.get("resolved_sha256") == expected_sha and job.get("seed") == self.cfg["seed"],
                 "worker_identity_mismatch")
-        if not self.legacy and value.get("status") == "passed":
+        if not self.legacy and (value.get("status") == "passed" or self.v6 and value.get("cuda_oom")):
             require(value.get("lifecycle_id") == job.get("lifecycle_id")
                     and value.get("stage_order") == job.get("stage_order")
                     and value.get("cache_policy") == self.resolved["cache_policy"]
@@ -401,7 +416,7 @@ def latency_rows(job, value):
     return labels
 
 
-def _preflights(evidence, cell):
+def _preflights(evidence, cell, *, failed=()):
     cfg = evidence.cfg
     if cfg["mode"] == "quality":
         return
@@ -415,6 +430,9 @@ def _preflights(evidence, cell):
         if key[:2] != cell:
             continue
         require(key in required and key not in seen, "unexpected_preflight")
+        if i in failed:
+            seen.add(key)
+            continue
         value = evidence.checked(i, job)
         expected = smoke_plans(evidence.data[job["bucket"]], job["batch_size"], cfg["seed"])
         require(value.get("plans") == expected, "preflight_plan_mismatch")
@@ -430,7 +448,9 @@ def _preflights(evidence, cell):
             for score in values:
                 response(score)
         seen.add(key)
-        for latency in evidence.jobs:
+        for idx, latency in enumerate(evidence.jobs):
+            if idx in failed:
+                continue
             if latency["stage"] == "latency" and (latency["bucket"], latency["batch_size"], latency["variant"]) == key:
                 require(latency.get("preflight_sha256") == sha(evidence.job_path(i, job) / "result.json"),
                         "preflight_hash_mismatch")
@@ -439,6 +459,8 @@ def _preflights(evidence, cell):
 
 def _profiles(evidence, cell):
     output = {}
+    if f"{cell[0]}/{cell[1]}" in evidence.excluded:
+        return {"status": "not_requested", "variants": {}}
     variants = ["candidate"] if evidence.cfg["mode"] == "search" else evidence.variants
     for i, job in enumerate(evidence.jobs):
         if job["stage"] != "profile" or (job["bucket"], job["batch_size"]) != cell:
@@ -460,7 +482,20 @@ def _profiles(evidence, cell):
     return {"status": status, "variants": output}
 
 
-def _series(records):
+def _attach_profiles(evidence, item, cell):
+    item["profiles"] = _profiles(evidence, cell)
+    item["profile_status"] = item["profiles"]["status"]
+    # A trace can exhaust VRAM even when the native request fits. Never use
+    # such a run to infer capacity, including if a different stage also OOMed.
+    if evidence.v6 and any(job["stage"] == "profile" and (job["bucket"], job["batch_size"]) == cell
+                           and entry["status"] == "oom"
+                           for job, entry in zip(evidence.jobs, evidence.state["stages"], strict=True)):
+        item.update(status="incomplete", complete=False, faster=False)
+        item.pop("oom_variants", None)
+        item["errors"].append("profile_oom")
+
+
+def _series(records, main_labels=None):
     groups, labels, throughput = defaultdict(dict), defaultdict(lambda: defaultdict(list)), {}
     for job, value in records:
         key = (job["phase"], job["block"])
@@ -468,6 +503,8 @@ def _series(records):
         groups[key][job["side"]] = value["rows"]
         for key, scores in latency_rows(job, value).items():
             labels[job["variant"]][key].extend(scores)
+            if main_labels is not None and job["phase"] != "aa":
+                main_labels[job["variant"]][key].extend(scores)
         if job["phase"] != "aa":
             rate = throughput.setdefault(job["variant"], {"batches": 0, "texts": 0, "latency_ms": 0,
                                                           "useful_tokens": 0, "padded_tokens": 0})
@@ -501,14 +538,26 @@ def _reference(evidence):
     for name, expected in manifest["files"].items():
         require(checksum(expected) and sha(safe(root, name)) == expected, "reference_file_hash_mismatch")
     ref = Evidence(root)
+    if ref.resume:
+        from .v4_resume import PARENT_FILES
+        required.update(PARENT_FILES)
     required.update(str(ref.job_path(i, job).relative_to(root) / filename)
                     for i, job in enumerate(ref.jobs) for filename in ("job.json", "result.json"))
     require(required <= manifest["files"].keys(), "unhashed_reference_jobs")
     require(ref.cfg["mode"] == "baseline" and not ref.cfg["pilot"], "reference_not_full_baseline")
     verified = _build(root)[0]
-    require(verified["status"] == "baseline_complete", "incomplete_reference")
+    if evidence.v6:
+        require(verified["status"] in ("baseline_complete", "baseline_partial_oom")
+                and ref.state["status"] == verified["status"]
+                and verified["verdict_status"] != "unstable"
+                and evidence.excluded == verified.get("excluded_cells", []), "invalid_reference_coverage")
+    else:
+        require(verified["status"] == "baseline_complete", "incomplete_reference")
     for k in ("baseline", "buckets", "batch_sizes_by_bucket", "seed"):
         require(ref.cfg[k] == evidence.cfg[k], "reference_config_mismatch")
+    if ref.v6:
+        require(ref.cfg.get("environment_lock", {}).get("sha256") ==
+                evidence.cfg.get("environment_lock", {}).get("sha256"), "reference_environment_mismatch")
     provenance = ("source_inventory", "input_indices", "data_manifest_sha256", "protocol_version") if evidence.legacy else ("input_indices", "data_manifest_sha256")
     for k in provenance:
         require(ref.resolved[k] == evidence.resolved[k], "reference_provenance_mismatch")
@@ -523,9 +572,70 @@ def _reference(evidence):
         schedule(evidence.cfg, evidence.data, reference_schedule=main)
     for i, job in enumerate(ref.jobs):
         if job["stage"] in ("preflight", "latency"):
+            if f"{job['bucket']}/{job['batch_size']}" in evidence.excluded:
+                continue
             value = ref.checked(i, job)
             evidence.precision.add("baseline", value)
     return ref, verified
+
+
+def _capacity_failure(evidence, bucket, size):
+    """An incomplete worker is not a capacity measurement without a clean exit receipt."""
+    key = f"{bucket}/{size}"
+    if key in evidence.excluded:
+        return {"bucket": bucket, "batch_size": size, "complete": False, "faster": False,
+                "status": "unsupported_oom", "speed_status": "not_measured",
+                "oom_variants": ["baseline"], "origin": "reference", "errors": []}
+    if not evidence.v6 or evidence.cfg["pilot"]:
+        return None
+    stages = evidence.state["stages"]
+    jobs = [(i, j) for i, j in enumerate(evidence.jobs)
+            if (j.get("bucket"), j.get("batch_size")) == (bucket, size)
+            and j["stage"] in ("preflight", "latency")]
+    if not any(stages[i]["status"] == "oom" for i, _ in jobs):
+        return None
+    failures, stopped, skipped = [], set(), set()
+    preflight_oom = {}
+    allowed = {"preflight": {"prepare", "verify", "repeat", "boundary"},
+               "latency": {"prepare", "warmup", "inference"}}
+    for i, job in jobs:
+        entry = stages[i]
+        path = safe(evidence.root, evidence.job_path(i, job) / "result.json")
+        worker = job["lifecycle_id"]
+        blocked = preflight_oom.get(job["variant"]) if worker not in stopped else None
+        if worker in stopped or blocked:
+            value = read(path)
+            valid_reason = (job["stage"] == "latency" and value.get("reason") == "preflight_oom"
+                            and value.get("preflight_sha256") == blocked) if blocked else (
+                                value.get("reason") == "previous_stage_failed")
+            require(entry["status"] == value["status"] == "not_run"
+                    and valid_reason and value.get("job") == job
+                    and value.get("resolved_sha256") == job["resolved_sha256"] == evidence.sha
+                    and value.get("result_version") == 6, "invalid_oom_tail")
+            skipped.add(i)
+            continue
+        if entry["status"] == "passed":
+            if job["stage"] == "latency":
+                latency_rows(job, evidence.checked(i, job))
+            continue
+        value = evidence.checked(i, job, allow_partial=True, track=False)
+        require(entry["status"] == "oom" and entry.get("controlled_exit") is True
+                and entry.get("result_sha256") == sha(path) and value.get("cleanup_complete") is True
+                and value.get("cuda_oom") is True and not value.get("close_error_type")
+                and value.get("error_type") in ("OutOfMemoryError", "CUDAOutOfMemoryError")
+                and value.get("failed_operation") in allowed[job["stage"]], "unproven_cuda_oom")
+        failures.append({"variant": job["variant"], "stage": job["stage"],
+                         "operation": value["failed_operation"], "worker": worker})
+        if job["stage"] == "preflight":
+            preflight_oom[job["variant"]] = entry["result_sha256"]
+        stopped.add(worker)
+        skipped.add(i)
+    _preflights(evidence, (bucket, size), failed=skipped)
+    variants = [v["variant"] for v in failures]
+    return {"bucket": bucket, "batch_size": size, "complete": False, "faster": False,
+            "status": "unsupported_oom" if "baseline" in variants else "candidate_oom",
+            "speed_status": "not_measured", "oom_variants": variants, "failures": failures,
+            "origin": evidence.cfg["mode"], "errors": []}
 
 
 def _cell(evidence, bucket, size, reference=None):
@@ -538,16 +648,20 @@ def _cell(evidence, bucket, size, reference=None):
     require(len(selected) == len(expected) and all({k: actual.get(k) for k in planned} == planned
             for (_, actual), planned in zip(selected, expected)), "latency_schedule_mismatch")
     records = [(job, evidence.checked(i, job)) for i, job in selected]
-    series, labels, rates = _series(records)
+    main_labels = defaultdict(lambda: defaultdict(list))
+    series, labels, rates = _series(records, main_labels)
     resources = [_worker_evidence(job, value) for job, value in records]
     mode, pilot = cfg["mode"], cfg["pilot"]
     item = {"bucket": bucket, "batch_size": size, "complete": True, "faster": False,
             "timing_unit": "batch", "throughput": rates, "errors": []}
+    if evidence.resume:
+        item["session_id"] = (evidence.resume["parent_session_id"] if selected[0][0] < evidence.inherited
+                              else evidence.resolved["session_id"])
     if mode == "search":
         ref, summary = reference
         records = [(j, ref.checked(i, j)) for i, j in enumerate(ref.jobs)
                    if j["stage"] == "latency" and (j["bucket"], j["batch_size"]) == (bucket, size)]
-        base, base_labels, base_rates = _series(records)
+        base, base_labels, base_rates = _series(records, main_labels)
         resources = [_worker_evidence(job, value, "reference") for job, value in records] + resources
         labels["baseline"] = base_labels["baseline"]
         rates.update(base_rates)
@@ -590,9 +704,15 @@ def _cell(evidence, bucket, size, reference=None):
         require(all(set(labels[v]) == expected for v in evidence.variants), "incomplete_unique_responses")
     if pilot and mode == "search":
         labels["baseline"] = {key: labels["baseline"][key] for key in labels["candidate"]}
-    verdict = agreement(labels["baseline"], labels["candidate"] if "candidate" in cfg else labels["baseline"])
-    item.update(verdicts=verdict, verdict_status="unstable" if verdict["unstable_ids"] else
-                "changed" if verdict["changed_count"] else "unchanged")
+    if evidence.v6 and not pilot and mode in ("search", "confirm") and cfg["comparison"] != "quantization":
+        from .verdict_policy import assess as assess_verdicts
+        require(all(set(main_labels[v]) == expected for v in evidence.variants), "incomplete_main_responses")
+        verdict, status = assess_verdicts(main_labels["baseline"], main_labels["candidate"],
+                                          labels["baseline"], labels["candidate"])
+    else:
+        verdict = agreement(labels["baseline"], labels["candidate"] if "candidate" in cfg else labels["baseline"])
+        status = "unstable" if verdict["unstable_ids"] else "changed" if verdict["changed_count"] else "unchanged"
+    item.update(verdicts=verdict, verdict_status=status)
     if pilot:
         item.update(status="pilot_complete", speed_status="not_evaluated_pilot", faster=False)
     elif mode == "confirm" or (mode == "search" and not evidence.legacy):
@@ -984,6 +1104,41 @@ def _quantization(cfg, results):
             "quality_preserved": None, "acceptance": "not_assessed_without_quality_rule", "by_batch_size": by_size}
 
 
+def _coverage(result, cfg):
+    cells_by_key = result["cells"]
+    excluded = [k for k, v in cells_by_key.items() if v["status"] == "unsupported_oom"]
+    available = [v for k, v in cells_by_key.items() if k not in excluded]
+    measured = [v for v in available if v["complete"]]
+    covered = bool(available) and len(measured) == len(available)
+    result.update(excluded_cells=excluded,
+                  coverage={"declared": len(cells_by_key), "available": len(available),
+                            "measured": 0 if cfg["mode"] == "smoke" else len(measured)},
+                  all_available_cells_faster=covered and all(v.get("faster") for v in measured),
+                  all_available_cells_meet_threshold=covered and all(v["speed_status"] == "pass" for v in measured))
+    if cfg["mode"] == "smoke":
+        if not result["complete"] and all(v["complete"] or v.get("oom_variants") for v in cells_by_key.values()):
+            result["status"] = "smoke_partial_oom"
+        return
+    if cfg["pilot"]:
+        return
+    verdicts = {v.get("verdict_status") for v in measured}
+    result["verdict_status"] = next((s for s in ("unstable", "changed", "within_tolerance") if s in verdicts),
+                                    "unchanged" if covered else "incomplete")
+    if cfg["mode"] == "baseline":
+        if "unstable" in verdicts:
+            result["status"] = "baseline_unstable"
+        elif excluded and covered:
+            result.update(status="baseline_partial_oom", speed_status="measured_baseline")
+        return
+    if any(v["status"] in ("candidate_oom", "rejected") for v in available):
+        result["status"] = "rejected"
+    elif excluded and covered:
+        if all(v["status"] in ("reference_pass", "confirm_pass") for v in measured):
+            result.update(status="partial_oom", speed_status="pass_available_only")
+        elif cfg["comparison"] != "quantization":
+            result["status"] = "inconclusive"
+
+
 def _build(root):
     result = {"schema_version": 4, "result_version": 4, "protocol_version": PROTOCOL_VERSION,
               "resolved_sha256": None, "mode": None, "comparison": None, "status": "incomplete", "complete": False,
@@ -1011,7 +1166,13 @@ def _build(root):
             result['capabilities'] = evidence.resolved['capabilities']
         run_finished = evidence.state.get("status") in ("completed", "baseline_complete", "baseline_unstable", "confirm_pass",
                 "inconclusive", "rejected", "exploratory", "pilot_complete", "preflight_passed", "quality_complete",
-                "quantization_measured", "incomplete", "partial", "reference_pass")
+                "quantization_measured", "incomplete", "partial", "reference_pass", "no_changes",
+                "baseline_partial_oom", "smoke_partial_oom", "partial_oom")
+        if evidence.v6:
+            result["acceptance_version"] = evidence.resolved["acceptance_version"]
+        if evidence.resume:
+            result["resume"] = evidence.resume
+            result["session_id"] = evidence.resolved["session_id"]
         if not evidence.legacy:
             result.update(monitoring_is_acceptance_gate=False, between_session_drift_checked=False,
                           model_loads=sum(bool(read(safe(root, p.parent / "result.json")).get("load_owner"))
@@ -1045,6 +1206,8 @@ def _build(root):
                 "lifecycle_differs": ref.resolved["protocol_version"] != evidence.resolved["protocol_version"],
                 "source_inventory_differs": ref.resolved["source_inventory"] != evidence.resolved["source_inventory"],
                 "baseline_repeated": False}
+            if ref.resume:
+                result["reference_compatibility"]["resume"] = ref.resume
         if cfg["mode"] == "quality":
             require(all(j["stage"] == "quality" for j in evidence.jobs), "unexpected_quality_stage")
             result["quality"] = _quality(evidence)
@@ -1057,23 +1220,26 @@ def _build(root):
                         "speed_status": "not_measured", "errors": []}
                 result["cells"][f"{bucket}/{size}"] = item
                 try:
-                    _preflights(evidence, (bucket, size))
+                    failure = _capacity_failure(evidence, bucket, size)
+                    if failure:
+                        item.update(failure)
+                    else:
+                        _preflights(evidence, (bucket, size))
                 except ARTIFACT_ERRORS as error:
                     item.update(status="incomplete", complete=False, errors=[_error(error)])
-                item["profiles"] = _profiles(evidence, (bucket, size))
-                item["profile_status"] = item["profiles"]["status"]
+                _attach_profiles(evidence, item, (bucket, size))
             result["complete"] = all(v["complete"] for v in result["cells"].values())
             result["status"] = "preflight_passed" if result["complete"] else "incomplete"
         else:
             for bucket, size in cells(cfg):
                 key = f"{bucket}/{size}"
                 try:
-                    result["cells"][key] = _cell(evidence, bucket, size, reference)
+                    result["cells"][key] = (_capacity_failure(evidence, bucket, size)
+                                            or _cell(evidence, bucket, size, reference))
                 except ARTIFACT_ERRORS as error:
                     item = result["cells"].setdefault(key, {"bucket": bucket, "batch_size": size})
                     item.update(status="incomplete", complete=False, faster=False, errors=[_error(error)])
-                result["cells"][key]["profiles"] = _profiles(evidence, (bucket, size))
-                result["cells"][key]["profile_status"] = result["cells"][key]["profiles"]["status"]
+                _attach_profiles(evidence, result["cells"][key], (bucket, size))
             values = list(result["cells"].values())
             result["complete"] = all(v["complete"] for v in values)
             result["verdict_status"] = ("unstable" if any(v.get("verdict_status") == "unstable" for v in values)
@@ -1115,12 +1281,18 @@ def _build(root):
             result["errors"].append("run_not_completed")
         if not result["complete"] and any(v["complete"] for v in result["cells"].values()):
             result["status"] = "partial"
+        if evidence.v6 and run_finished and cfg["mode"] != "quality":
+            _coverage(result, cfg)
         effect = rule_effect_status(evidence.records)
         if effect is not None:
             result["optimization_status"] = effect
         if effect == "no_changes" and cfg["mode"] in ("search", "confirm"):
             result.update(speed_status="not_applicable",
                           all_cells_faster=False, all_cells_meet_threshold=False)
+            if evidence.v6:
+                result.update(all_available_cells_faster=False, all_available_cells_meet_threshold=False)
+                if result["status"] in ("reference_pass", "confirm_pass", "partial_oom"):
+                    result["status"] = "no_changes"
             if (result["complete"] and result["verdict_status"] == "unchanged"
                     and result["status"] != "rejected"):
                 result["status"] = "no_changes"
@@ -1173,7 +1345,15 @@ def build(directory, save=True):
         text += ["", f"All cells faster above noise: {result['all_cells_faster']}",
                  f"All cells meet threshold: {result['all_cells_meet_threshold']}",
                  "No independent confirmation or automatic quality-preservation approval.", *result["errors"]]
-        if result["result_version"] == RESULT_VERSION:
+        if result.get("coverage"):
+            coverage = result["coverage"]
+            text += [f"Measured: {coverage['measured']}/{coverage['declared']}; available: {coverage['available']}",
+                     f"Baseline OOM: {', '.join(result['excluded_cells']) or 'none'}",
+                     f"Faster on all available cells: {result['all_available_cells_faster']}"]
+        if result["result_version"] in (5, 6):
+            resume = result.get("resume") or result.get("reference_compatibility", {}).get("resume")
+            if resume:
+                text += ["", "Baseline spans two sessions. Reused cells: " + ", ".join(resume["reused_cells"])]
             text += ["", f"Comparison design: {result.get('comparison_design', 'not_applicable')}",
                      f"Model loads: {result.get('model_loads', 0)}",
                      "Monitoring overhead validation is informational, not an acceptance gate.",
@@ -1197,24 +1377,34 @@ def table(inputs, out):
         except (*ARTIFACT_ERRORS, BadZipFile) as error:
             rejected.append({"source": str(source), "status": "incomplete", "errors": [_error(error)]})
             continue
-        if evidence is None or not summary["complete"]:
+        incomplete = [cell for cell in summary["cells"].values() if not cell["complete"]]
+        partial_oom = (summary["result_version"] == 6
+                       and summary["status"] in ("baseline_partial_oom", "partial_oom", "rejected", "inconclusive")
+                       and not summary["errors"] and bool(incomplete)
+                       and all(cell["status"] in ("unsupported_oom", "candidate_oom")
+                               and cell.get("oom_variants") for cell in incomplete))
+        if evidence is None or (not summary["complete"] and not partial_oom):
             rejected.append({"source": str(source), "status": summary["status"], "errors": summary["errors"]})
             continue
         identity = {"environment": summary["environment"], "data_manifest_sha256": summary["data_manifest_sha256"],
                     "protocol_version": summary["protocol_version"], "source_inventory_sha256": summary["source_inventory_sha256"]}
-        if summary["result_version"] == 5:
+        if summary["result_version"] in (5, 6):
             identity["comparison_design"] = summary.get("comparison_design")
+        if "acceptance_version" in summary:
+            identity["acceptance_version"] = summary["acceptance_version"]
         key = digest(identity)
         group = groups.setdefault(key, {"identity": identity, "runs": []})
         group["runs"].append({"source": str(source), "resolved_sha256": summary["resolved_sha256"],
                               "mode": summary["mode"], "status": summary["status"], "cells": summary["cells"],
                               "quality": summary["quality"], "precision": summary["precision"],
-                              **{k: summary[k] for k in ("comparison_design", "reference_compatibility", "model_loads") if k in summary},
+                              **{k: summary[k] for k in ("comparison_design", "reference_compatibility", "model_loads", "resume", "session_id",
+                                 "complete", "coverage", "excluded_cells", "all_available_cells_faster",
+                                 "all_available_cells_meet_threshold", "all_cells_faster", "all_cells_meet_threshold") if k in summary},
                               **{k: summary[k] for k in ("monitoring_status", "monitoring_evidence") if k in summary},
                               **{k: summary[k] for k in ("worker_evidence", "single_to_batch", "quantization",
                                   "macro_verdict_change_fraction_by_batch_size", "profile_status", "preparation_status",
                                   "memory_status", "size_status")}})
-    result = {"schema_version": 4, "result_version": 5, "status": "partial" if rejected else "completed",
+    result = {"schema_version": 4, "result_version": RESULT_VERSION, "status": "partial" if rejected else "completed",
               "rows": sum(len(group["runs"]) for group in groups.values()), "omitted": len(rejected),
               "groups": groups, "rejected": rejected}
     target = Path(out)

@@ -107,22 +107,68 @@ def inside(root, path):
     return path
 
 
-def smoke_decision(directory, config, requested):
+def smoke_decision(directory, config, requested, *, baseline=None):
     """Use runner completeness, then require explicit no-op coverage of every rule/cell."""
     from u1_benchmark.v4_planning import cells
 
     summary = read(inside(directory, directory / "summary.json"))
     expected = set(cells(config))
-    if (summary.get("complete") is not True or summary.get("status") != "preflight_passed"
-            or set(summary.get("cells", {})) != {f"{b}/{s}" for b, s in expected}
-            or any(c.get("complete") is not True for c in summary["cells"].values())):
+    partial = summary.get("status") == "smoke_partial_oom"
+    if (set(summary.get("cells", {})) != {f"{b}/{s}" for b, s in expected}
+            or summary.get("errors")
+            or (not partial and (summary.get("complete") is not True
+                                 or summary.get("status") != "preflight_passed"))):
         raise Blocked("smoke_incomplete")
+    oom = {}
+    for key, cell in summary["cells"].items():
+        variants = cell.get("oom_variants", [])
+        if variants:
+            if not partial or not isinstance(variants, list) or set(variants) - {"baseline", "candidate"}:
+                raise Blocked("smoke_incomplete")
+            oom[key] = set(variants)
+        elif cell.get("complete") is not True:
+            raise Blocked("smoke_incomplete")
+    if partial:
+        if not oom:
+            raise Blocked("smoke_incomplete")
+        observed = {}
+        for path in sorted(directory.glob("jobs/*/job.json")):
+            job = read(inside(directory, path))
+            result = read(inside(directory, path.with_name("result.json")))
+            if result.get("status") == "passed":
+                continue
+            key = f"{job.get('bucket')}/{job.get('batch_size')}"
+            if (job.get("stage") != "preflight" or result.get("status") != "oom"
+                    or job.get("variant") not in oom.get(key, set())):
+                raise Blocked("smoke_incomplete")
+            observed.setdefault(key, set()).add(job["variant"])
+        if observed != oom:
+            raise Blocked("smoke_incomplete")
+        if baseline is None:
+            return "verify_baseline"
+    excluded = set()
+    if baseline is not None:
+        if (baseline.get("status") not in ("baseline_complete", "baseline_partial_oom")
+                or baseline.get("errors")
+                or set(baseline.get("cells", {})) != {f"{b}/{s}" for b, s in expected}):
+            raise Blocked("baseline_incomplete")
+        for key, cell in baseline["cells"].items():
+            if cell.get("status") == "unsupported_oom":
+                excluded.add(key)
+            elif cell.get("complete") is not True:
+                raise Blocked("baseline_incomplete")
+        if len(excluded) == len(expected):
+            raise Blocked("baseline_incomplete")
+        if any("candidate" in sides and key not in excluded for key, sides in oom.items()):
+            raise Blocked("smoke_candidate_oom_regression")
     proofs = {}
     for path in sorted(directory.glob("jobs/*/job.json")):
         job = read(inside(directory, path))
         if job.get("stage") != "preflight" or job.get("variant") != "candidate":
             continue
         key = (job.get("bucket"), job.get("batch_size"))
+        if f"{key[0]}/{key[1]}" in excluded:
+            continue
         if key not in expected or key in proofs:
             raise Blocked("smoke_invalid_evidence")
         result = read(inside(directory, path.with_name("result.json")))
@@ -144,7 +190,7 @@ def smoke_decision(directory, config, requested):
                 raise Blocked("smoke_missing_rule_proof")
             noop &= not applied
         proofs[key] = noop
-    if set(proofs) != expected:
+    if set(proofs) != {key for key in expected if f"{key[0]}/{key[1]}" not in excluded}:
         raise Blocked("smoke_incomplete")
     return "baseline" if all(proofs.values()) else "eval"
 
@@ -244,6 +290,7 @@ def run(output, budget_seconds, *, models=MODELS, config_dir=None, runner=None, 
                 raise Blocked("invalid_plan_rules")
             branch = "baseline" if not rules else "eval"
             reason = "empty_plan" if not rules else "rules_active"
+            baseline_ref = None
             if rules:
                 smoke = bounded(config)
                 smoke.update(mode="smoke", pilot=False)
@@ -251,15 +298,40 @@ def run(output, budget_seconds, *, models=MODELS, config_dir=None, runner=None, 
                 smoke_path = target / "smoke.private.json"
                 save(smoke_path, smoke)
                 smoke_dir = target / "smoke"
-                if not step("smoke", benchmark + ["preflight", "--config", str(smoke_path),
-                            "--environment", str(environment), "--output", str(smoke_dir)]):
-                    raise Blocked("smoke_failed")
+                smoke_passed = step("smoke", benchmark + ["preflight", "--config", str(smoke_path),
+                            "--environment", str(environment), "--output", str(smoke_dir)])
                 branch = smoke_decision(smoke_dir, smoke, rules)
+                if not smoke_passed and branch != "verify_baseline":
+                    raise Blocked("smoke_failed")
+                reason = "all_rules_noop" if branch == "baseline" else "rules_active"
+            if branch == "verify_baseline":
+                baseline = bounded(config)
+                baseline.update(mode="baseline", pilot=False)
+                baseline.pop("candidate", None)
+                baseline.pop("baseline_ref", None)
+                path = target / "baseline.private.json"
+                save(path, baseline)
+                baseline_ref = target / "baseline"
+                step("baseline", benchmark + ["run", "--config", str(path),
+                     "--environment", str(environment), "--output", str(baseline_ref)])
+                baseline_summary = read(inside(baseline_ref, baseline_ref / "summary.json"))
+                try:
+                    branch = smoke_decision(smoke_dir, smoke, rules, baseline=baseline_summary)
+                except Blocked as error:
+                    if error.code == "smoke_candidate_oom_regression":
+                        smoke_summary = read(smoke_dir / "summary.json")
+                        item.update(regression_stage="smoke", measured=False,
+                                    regression_cells=[key for key, cell in smoke_summary["cells"].items()
+                                        if "candidate" in cell.get("oom_variants", [])
+                                        and baseline_summary["cells"][key].get("status") != "unsupported_oom"])
+                    raise
                 reason = "all_rules_noop" if branch == "baseline" else "rules_active"
             item.update(branch=branch, reason=reason)
             destination = target / ("baseline" if branch == "baseline" else "evaluation")
             item["result_path"] = str(destination)
-            if branch == "baseline":
+            if branch == "baseline" and baseline_ref is not None:
+                passed = baseline_summary.get("status") == "baseline_complete"
+            elif branch == "baseline":
                 baseline = bounded(config)
                 baseline.update(mode="baseline", pilot=False)
                 baseline.pop("candidate", None)
@@ -273,11 +345,22 @@ def run(output, budget_seconds, *, models=MODELS, config_dir=None, runner=None, 
                 evaluation["config"] = bounded(config)
                 path = target / "eval-plan.private.json"
                 save(path, evaluation)
-                passed = step("gteval", cli + ["eval", "--config", str(path),
-                              "--output", str(destination)])
+                command = cli + ["eval", "--config", str(path), "--output", str(destination)]
+                if baseline_ref is not None:
+                    command += ["--baseline-ref", str(baseline_ref)]
+                passed = step("gteval", command)
             # Even failed measurements get the existing offline diagnostic report.
             reported = step("report", cli + ["report", str(destination), "--debug"])
             item["report_path"] = str(target / "report.stdout.log")
+            if reported:
+                report = read(target / "report.stdout.log")
+                for key in ("coverage", "excluded_cells", "all_available_cells_faster",
+                            "all_available_cells_meet_threshold"):
+                    if key in report:
+                        item[key] = report[key]
+                if report.get("status") in ("partial_oom", "baseline_partial_oom", "rejected"):
+                    item["status"] = report["status"]
+                    continue
             if not passed:
                 raise Blocked("measurement_incomplete")
             if not reported:

@@ -285,6 +285,8 @@ class DataTests(unittest.TestCase):
         meta = manifest["indices"].pop(self.key)
         values = data._lines(root / meta["index_file"])
         oldfile = f"indices/{adapter}.jsonl"
+        for value in values:
+            value["bucket"] = "B1"
         data._jsonl(root / oldfile, values)
         manifest["files"][oldfile] = sha(root / oldfile)
         manifest["indices"] = {adapter: {"assets": {"task_role_preparation": "a" * 64} if task_overlay else {},
@@ -320,6 +322,121 @@ class DataTests(unittest.TestCase):
         self.assertFalse(result["blockers"])
         self.assertEqual(self.manifest(result)["reindex"]["comparisons"][self.key]["compared_rows"], 5)
         self.assertEqual(sha(source / "corpus.jsonl"), sha(Path(result["path"]) / "corpus.jsonl"))
+
+    def test_v4_reindex_is_pinned_target_only_and_preserves_every_selected_id(self):
+        other = variant("open")
+        old = self.prepare(preparations=[self.reference(), self.reference(other, name="unrequested")])
+        source = Path(old["path"])
+        before = {str(p): sha(p) for p in source.rglob("*") if p.is_file()}
+        called = []
+        def factory(spec):
+            called.append(spec)
+            return NativeFixture(spec)
+        result = data.prepare({"operation": "reindex", "schema_version": 4,
+            "source": {"path": str(source), "manifest_sha256": old["manifest_sha256"]},
+            "configs": [self.reference()]}, self.root / "reindexed-v4", factory)
+        current = self.manifest(result)
+        prior = self.manifest(old)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(called, [self.spec])
+        self.assertEqual(set(current["indices"]), {self.key})
+        self.assertEqual(current["reindex"]["comparisons"][self.key]["compared_rows"], 512)
+        self.assertEqual(current["reindex"]["comparisons"][self.key]["preparation_identity"], self.key)
+        old_ids = source / prior["model_buckets"][self.key]["B1"]["ids_file"]
+        new_ids = Path(result["path"]) / current["model_buckets"][self.key]["B1"]["ids_file"]
+        self.assertEqual(data._read(old_ids), data._read(new_ids))
+        self.assertEqual(sha(source / "corpus.jsonl"), sha(Path(result["path"]) / "corpus.jsonl"))
+        self.assertEqual(before, {str(p): sha(p) for p in source.rglob("*") if p.is_file()})
+        data.verified(result["path"], result["manifest_sha256"])
+
+    def test_v4_reindex_rejects_unpinned_and_wrong_pin_before_output(self):
+        old = self.prepare(5)
+        for source in (old["path"], {"path": old["path"]},
+                       {"path": old["path"], "manifest_sha256": "0" * 64}):
+            with self.subTest(source=source), self.assertRaises(data.DataError):
+                data.reindex(source, self.root / "never-v4", [self.reference()], NativeFixture)
+            self.assertFalse((self.root / "never-v4").exists())
+
+    def test_v4_reindex_detects_mask_ids_lengths_and_support_drift_on_unselected_row(self):
+        old = self.prepare()
+        source = Path(old["path"])
+        prior = self.manifest(old)
+        selected = set(data._read(source / prior["model_buckets"][self.key]["B1"]["ids_file"]))
+        excluded = next(r["id"] for r in data._lines(source / "corpus.jsonl") if r["id"] not in selected)
+        for field in ("mask_sha256", "ids_sha256", "total_tokens", "supported"):
+            class Changed(NativeFixture):
+                def index(self, row):
+                    value = super().index(row)
+                    if row["id"] == excluded:
+                        if field == "supported":
+                            value.update(supported=False, reason="outside_input_limit")
+                        else:
+                            value[field] = value[field] + 1 if field == "total_tokens" else "0" * 64
+                    return value
+            with self.subTest(field=field):
+                result = data.reindex({"path": old["path"], "manifest_sha256": old["manifest_sha256"]},
+                    self.root / ("changed-" + field), [self.reference()], Changed)
+                self.assertEqual(result["blockers"][self.key]["stage"], "reindex_parity")
+                self.assertEqual(result["blockers"][self.key]["mismatch_count"], 1)
+                current = self.manifest(result)
+                self.assertFalse(current["indices"])
+                self.assertFalse(current["model_buckets"])
+                self.assertFalse(list((Path(result["path"]) / "buckets").glob("**/*.json")))
+
+    def test_v4_reindex_explicit_prior_identity_for_real_nandi_adapter(self):
+        old = self.prepare(5)
+        target = variant("nandi_generation")
+        target_key = preparation_identity(target)
+        result = data.reindex({"path": old["path"], "manifest_sha256": old["manifest_sha256"]},
+            self.root / "nandi-v4", [self.reference(target,
+                old_source={"preparation_identity": self.key})], NativeFixture)
+        self.assertFalse(result["blockers"])
+        self.assertEqual(set(self.manifest(result)["indices"]), {target_key})
+        self.assertEqual(self.manifest(result)["reindex"]["comparisons"][target_key]["compared_rows"], 5)
+
+    def test_v4_reindex_full_config_reference_and_explicit_external_prior(self):
+        old = self.prepare(5)
+        pinned = {"path": old["path"], "manifest_sha256": old["manifest_sha256"]}
+        config = {"schema_version": 4, "baseline": self.spec, "mode": "baseline",
+                  "buckets": BOUNDS, "data": pinned}
+        path = self.root / "v4-config.json"
+        write(path, config)
+        result = data.prepare({"operation": "reindex", "source": pinned, "configs": [
+            {"config": str(path), "name": "target", "variant": "baseline",
+             "old_source": {**pinned, "preparation_identity": self.key}}]},
+            self.root / "v4-config-reindex", NativeFixture)
+        self.assertFalse(result["blockers"])
+        self.assertEqual(self.manifest(result)["reindex"]["comparisons"][self.key]["compared_rows"], 5)
+
+    def test_v4_reindex_unknown_or_unpinned_old_identity_blocks_before_native_work(self):
+        old = self.prepare(5)
+        pinned = {"path": old["path"], "manifest_sha256": old["manifest_sha256"]}
+        for n, mapping in enumerate(({"preparation_identity": "0" * 64},
+                                      {"preparation_identity": self.key, "path": old["path"]})):
+            with patch.object(data, "_factory") as factory:
+                result = data.reindex(pinned, self.root / f"invalid-old-{n}",
+                                      [self.reference(old_source=mapping)])
+                factory.assert_not_called()
+            self.assertEqual(result["blockers"][self.key]["stage"], "old_source")
+            self.assertFalse(self.manifest(result)["model_buckets"])
+
+    def test_v4_reindex_unrelated_prior_blocker_does_not_block_requested_target(self):
+        old = self.prepare()
+        self.mutate(old, lambda root, m: m.update(status="not_ready", blockers={
+            "f" * 64: {"status": "not_ready", "stage": "native_preparation"}}))
+        result = data.reindex({"path": old["path"],
+            "manifest_sha256": sha(Path(old["path"]) / "manifest.json")},
+            self.root / "only-target-v4", [self.reference()], NativeFixture)
+        self.assertEqual(result["status"], "ready")
+        self.assertFalse(result["blockers"])
+
+    def test_v4_reindex_allows_configured_bucket_subset_without_reselection(self):
+        buckets = {"B1": {"min": 1, "max": 400}, "B2": {"min": 401, "max": 512}}
+        old = self.prepare(preparations=[self.reference(buckets=buckets)])
+        result = data.reindex({"path": old["path"], "manifest_sha256": old["manifest_sha256"]},
+            self.root / "subset-v4", [self.reference(buckets={"B2": buckets["B2"]})], NativeFixture)
+        self.assertFalse(result["blockers"])
+        self.assertEqual(set(self.manifest(result)["model_buckets"][self.key]), {"B2"})
 
     def test_invalid_dispatch_never_creates_output(self):
         for envelope in ({"operation": "unknown"}, {"operation": "reindex", "source": "missing"},

@@ -1,5 +1,6 @@
 """Audited native Lunaris dual-head model with a pinned, local nested backbone."""
 from copy import deepcopy
+from contextlib import nullcontext
 import hashlib
 import importlib.metadata
 import json
@@ -237,7 +238,80 @@ class LunarisAdapter(FamilyAdapter):
         self.metadata['attention'] = actual
 
     def forward_batch(self, payloads):
-        return classify(self.model(**self._hf_inputs(payloads)), len(payloads), self.spec['scoring'])
+        inputs = self._hf_inputs(payloads)
+        output = self.model(**inputs)
+        observer = getattr(self, '_diagnostic_observer', None)
+        if observer is not None:
+            observer(inputs, output)
+        return classify(output, len(payloads), self.spec['scoring'])
+
+    def diagnostic_capabilities(self):
+        return {'version': 1, 'boundaries': ['encoder'] +
+                ['pooling/' + head for head in HEADS] + ['logits/' + head for head in HEADS]}
+
+    def diagnostic_request(self, payloads, *, pad_to=None, instrument=False):
+        """Replay the real request; retain only summaries, never raw activations."""
+        from .diagnostics import tensor_summary
+        if getattr(self, '_diagnostic_observer', None) is not None:
+            raise ValueError('Nested numerical diagnostics are not supported')
+        records, handles, logits, input_proofs = {}, [], [], []
+        selected_tokens = self.index(payloads[0])['total_tokens']
+
+        def record(role, value):
+            # Lunaris pads right. Compare the same selected row and real tokens,
+            # not other batch members or arbitrary padded encoder positions.
+            selected = value[0, :selected_tokens] if role == 'encoder' else value[0]
+            # Keep graph hooks tensor-only. Hash on the host after the native
+            # request; a bypassed hook cannot supply evidence from an earlier call.
+            records.setdefault(role, []).append(selected.detach().clone())
+
+        def observe(inputs, output):
+            from .adapters import input_index, check_index
+            import torch
+            proofs = []
+            ids, masks = inputs['input_ids'], inputs['attention_mask']
+            if ids.shape != masks.shape or ids.shape[0] != len(payloads):
+                raise ValueError('Diagnostic input cardinality changed')
+            for row_ids, mask, payload in zip(ids, masks, payloads):
+                if not bool(((mask == 0) | (mask == 1)).all()):
+                    raise ValueError('Nonbinary diagnostic mask')
+                keep = mask.bool()
+                n = int(keep.sum())
+                if not torch.equal(keep, torch.arange(len(mask), device=mask.device) < n):
+                    raise ValueError('Diagnostic padding contiguity changed')
+                if bool((~keep).any()) and not bool((row_ids[~keep] == self.tokenizer.pad_token_id).all()):
+                    raise ValueError('Diagnostic padding IDs changed')
+                expected = self.index(payload)
+                actual = input_index({'input_ids': row_ids[keep][None],
+                                      'attention_mask': mask[keep][None]}, expected['user_tokens'])
+                check_index(actual, {key: expected[key] for key in actual})
+                proofs.append(actual)
+            input_proofs.append(proofs)
+            logits.append({head: tensor_summary(output[head + '_logits']) for head in HEADS})
+
+        self._diagnostic_observer = observe
+        try:
+            if instrument:
+                # Pooling is functional in audited code: observe its actual head inputs.
+                handles.append(self.model.backbone.register_forward_hook(
+                    lambda module, args, output: record('encoder', output.last_hidden_state)))
+                for head in HEADS:
+                    module = getattr(self.model, head + '_head')
+                    handles.append(module.register_forward_pre_hook(
+                        lambda module, args, head=head: record('pooling/' + head, args[0])))
+                    handles.append(module.register_forward_hook(
+                        lambda module, args, output, head=head: record('logits/' + head, output)))
+            with self.diagnostic_padding(pad_to) if pad_to is not None else nullcontext():
+                responses = self.request_batch(payloads)
+            if len(logits) != 1:
+                raise ValueError('Diagnostic did not observe exactly one native output')
+            summaries = {k: [tensor_summary(value) for value in values] for k, values in records.items()}
+            return {'responses': responses, 'logits': logits[0], 'boundaries': summaries,
+                    'inputs': input_proofs[0]}
+        finally:
+            self._diagnostic_observer = None
+            for handle in reversed(handles):
+                handle.remove()
 
     def close(self):
         self.rule_boundary = None

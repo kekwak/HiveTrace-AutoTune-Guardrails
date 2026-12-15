@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CASES = (
     ("promptguard", "hf_sequence_classification", "classifier", ("c12", "c8", "u4", "u1")),
     ("gliguard", "gliner2_schema", "schema_encoder", ("c12", "c8", "u4", "u1")),
-    ("opir_multilang", "gliclass", "schema_classifier", ("c12", "c8", "u4", "u1")),
-    ("opir_large", "gliclass", "schema_classifier", ("c12", "c8", "u4", "u1")),
+    ("opir_multilang", "gliclass", "model.model.encoder_model", ("c12", "c8", "u4", "u1")),
+    ("opir_large", "gliclass", "model.model.encoder_model", ("c12", "c8", "u4", "u1")),
     ("lunaris", "dual_head", "multi_head_classifier", ("c12", "u4", "u1")),
     ("nandi", "nandi_generation", "cached_generation", ("c12",)),
 )

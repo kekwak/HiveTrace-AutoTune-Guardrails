@@ -182,17 +182,29 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
             "version": 2,
             "variant": config[variant],
             "environment": config["environment"],
+            **(
+                {"environment_lock": config["environment_lock"]}
+                if "environment_lock" in config
+                else {}
+            ),
             "batch_size": 1,
             "seed": config["seed"],
             "timeout_seconds": config["timeout_seconds"],
             "comparison": config["comparison"],
         }
     selects_baseline = document.get("plan_version") == 2 and variant == "baseline"
+    evaluation = document.get("evaluation", {})
+    tolerance_unversioned = evaluation.get("verdict_status") == "within_tolerance" and (
+        type(evaluation.get("result_version")) is not int
+        or evaluation["result_version"] != 6
+        or type(evaluation.get("acceptance_version")) is not int
+        or evaluation["acceptance_version"] != 1
+    )
     if not selects_baseline and (
         document.get("status") == "parity_failed"
         or document.get("rules", {}).get("parity", {}).get("passed") is False
         or (
-            document.get("evaluation", {}).get("verdict_status") in ("changed", "unstable")
+            (evaluation.get("verdict_status") in ("changed", "unstable") or tolerance_unversioned)
             and result.get("comparison", "engineering") != "quantization"
         )
     ):

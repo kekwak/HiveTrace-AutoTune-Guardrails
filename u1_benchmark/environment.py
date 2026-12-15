@@ -20,13 +20,19 @@ def rtx_name(name):
 def profile(environment):
     path = Path(environment) / "setup/profile.json"
     value = read(path)["profile"] if path.exists() else "team-t4"
-    if value not in ("team-t4", "team-t4-laya") + RTX_PROFILES:
+    if value not in ("team-t4", "team-t4-laya") + RTX_PROFILES + ("custom",):
         raise ValueError("Unknown saved environment profile")
+    if value == "custom" and not read(path).get("custom_lock"):
+        raise ValueError("Custom profile requires an explicit audited lock")
     return value
 
 
 def expected_lock(environment):
     selected = profile(environment)
+    saved = Path(environment) / "setup/profile.json"
+    if saved.exists() and read(saved).get("custom_lock"):
+        from .env_lock import validate_lock
+        return validate_lock(read(Path(environment) / "setup/lock.json"))
     name = {"team-t4": "team_environment.lock.json", "team-d3": "team_d3.lock.json",
             "team-gliclass": "team_gliclass.lock.json", "team-nandi": "team_nandi.lock.json"}.get(
         selected, "team_rtx.lock.json")
@@ -48,7 +54,7 @@ def rtx_requirements(lock):
 def extended_gpu(name, selected):
     if selected == "team-t4-laya":
         return name.strip() in ("Tesla T4", "NVIDIA T4")
-    if selected in RTX_PROFILES:
+    if selected in RTX_PROFILES + ("custom",):
         return rtx_name(name)
     raise ValueError("Unknown extended environment profile")
 
@@ -124,8 +130,9 @@ def setup_rtx(directory, selected="team-rtx"):
         raise ValueError("Unknown extended environment profile")
     directory = Path(directory).resolve()
     check_archive_target(directory)
+    directory.mkdir(parents=True, exist_ok=False)
     folder = directory / "setup"
-    folder.mkdir(parents=True, exist_ok=False)
+    folder.mkdir()
     write(folder / "profile.json", {"profile": selected})
     state = {"status": "running", "profile": selected, "gpu_verified_for_models": False}
     try:
@@ -175,3 +182,52 @@ def auth_check(model="shield"):
     except Exception as error:
         result["error_type"] = type(error).__name__
     return result
+
+
+def setup_lock(directory, lock_path):
+    """Install an audited v2 lock into a new directory, without any GPU claims."""
+    from .env_lock import target_host, validate_lock
+    from followup.team_lock import requirements, verify_python
+    directory = Path(directory).resolve()
+    if directory.exists() or directory.is_symlink():
+        raise ValueError("Fresh environment directory required; never alter an existing venv")
+    lock_path = Path(lock_path).resolve()
+    payload = lock_path.read_bytes()
+    lock = validate_lock(json.loads(payload))
+    directory.mkdir(parents=True, exist_ok=False)
+    folder = directory / "setup"
+    folder.mkdir()
+    state = {"status": "not_ready", "profile": lock.get("profile", "custom"),
+             "lock_sha256": sha(lock_path), "gpu_verified_for_models": False,
+             "cuda_primitive_passed": False}
+    try:
+        (folder / "lock.json").write_bytes(payload)
+        if sha(folder / "lock.json") != state["lock_sha256"]:
+            raise ValueError("Lock changed during setup")
+        write(folder / "profile.json", {"profile": state["profile"], "custom_lock": True})
+        if not target_host():
+            state["diagnostic_code"] = "requires_linux_x86_64_cpython313"
+            return state
+        python = directory / "venv/bin/python"
+        req = folder / "requirements.txt"
+        req.write_text(requirements(lock).replace(
+            "# Original smoke passed; redeployment from this lock has NOT been verified.",
+            "# Audited wheel resolution only; installation and GPU execution NOT verified."))
+        commands = [
+            [sys.executable, "-m", "venv", "--without-pip", str(directory / "venv")],
+            [sys.executable, "-m", "pip", "--isolated", "--python", str(python),
+             "install", "--no-cache-dir", "--no-deps", "--require-hashes", "--only-binary=:all:",
+             "-r", str(req), "--report", str(folder / "install.json")],
+            [sys.executable, "-m", "pip", "--isolated", "--python", str(python), "check"]]
+        for index, command in enumerate(commands):
+            with (folder / f"install-{index}.log").open("x") as log:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
+                               check=True, timeout=3600 if index == 1 else 120)
+        verify_python(lock, python)
+        state.update(status="installed", inventory_verified=True, gpu_checked=False)
+    except Exception as error:
+        state.update(status="not_ready", diagnostic_code="installation_failed",
+                     error_type=type(error).__name__)
+    finally:
+        write(folder / "status.json", state)
+    return state

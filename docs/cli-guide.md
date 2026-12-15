@@ -402,7 +402,8 @@ PyTorch. `--seed` задаёт seed Python, NumPy и PyTorch в процессе
 
 Для ProtectAI, AccuKnox и восьми исходных адаптеров используйте полный нативный конфиг:
 `plan --config ... --output plan.json`, затем `eval --config plan.json --output ...`.
-`--baseline-ref` повторно использует полный baseline; без него eval сначала
+`--baseline-ref` повторно использует полный baseline или проверенный
+`baseline_partial_oom` v6 (только доступные ячейки); без него eval сначала
 снимает baseline, затем измеряет candidate существующим runner У1. Результат
 может быть отрицательным: план не является обещанием ускорения.
 `run/serve --config plan.json` исполняют только выбранную сторону; baseline

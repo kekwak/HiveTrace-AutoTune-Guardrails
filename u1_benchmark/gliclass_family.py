@@ -216,7 +216,12 @@ class GLiClassAdapter(FamilyAdapter):
                 raise ValueError('GLiClass checkpoint loading mismatch')
             super().__init__(spec, directory, preparer, model.to(device='cuda:0', dtype=torch.float32).eval())
             from .rule_boundary import RuleBoundary
-            self.rule_boundary = RuleBoundary(self.model, 'logits')
+            self.rule_boundary = RuleBoundary(
+                self.model.model.encoder_model, 'hidden',
+                input_names=('input_ids', 'inputs_embeds'),
+                mask_names=('attention_mask',),
+                output_fields=('last_hidden_state', 'hidden_states', 'attentions'),
+                target_path='model.model.encoder_model')
             self.weight_path, self.labels = weights, list(LABELS)
             inventory = {str(p.relative_to(weights)): {'sha256': sha(p), 'bytes': p.stat().st_size}
                 for p in sorted(weights.rglob('*')) if p.is_file() and p.suffix in ('.safetensors', '.bin')}

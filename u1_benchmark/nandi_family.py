@@ -232,8 +232,11 @@ class NandiAdapter(FamilyAdapter):
 
     def __init__(self, spec, directory):
         import torch
+        from importlib.metadata import version
         from transformers import AutoModelForCausalLM
         spec = validate(spec)
+        if version("transformers") != "5.4.0":
+            raise ValueError("Author Transformers 5.4.0 environment required for Nandi inference")
         preparer = NandiPreparer(spec)
         try:
             weights = source_path(spec['weights'], ('config.json', 'generation_config.json',

@@ -341,7 +341,7 @@ class NativeBatchCPU(unittest.TestCase):
                 self.assertEqual(output['scores'], dict(zip(['safe', 'unsafe'], scores)))
                 self.assertEqual(output['score_type'], 'probabilities')
 
-    def test_factory_loads_native_model_and_exposes_outer_logits_rule_boundary(self):
+    def test_factory_loads_native_model_and_exposes_encoder_rule_boundary(self):
         import torch
         base = adapter(segment_embeddings=True)
         self.addCleanup(base.close)
@@ -365,9 +365,12 @@ class NativeBatchCPU(unittest.TestCase):
                     patch.object(model, 'to', return_value=model) as move, \
                     patch.object(family.GLiClassAdapter, 'check_device'):
                 a = family.create(spec(), directory)
-            self.assertIs(a.rule_boundary.target, model)
+            self.assertIs(a.rule_boundary.target, model.model.encoder_model)
             self.assertIs(a.target, model)
-            self.assertEqual(a.rule_boundary.output_kind, 'logits')
+            self.assertEqual(a.rule_boundary.output_kind, 'hidden')
+            self.assertEqual(a.rule_boundary.input_names, ('input_ids', 'inputs_embeds'))
+            self.assertEqual(a.rule_boundary.mask_names, ('attention_mask',))
+            self.assertEqual(a.rule_boundary.target_path, 'model.model.encoder_model')
             self.assertEqual(a.metadata['native_model']['class_token_pooling'], 'average')
             self.assertEqual(a.metadata['native_model']['scorer_type'], 'mlp')
             self.assertEqual(a.metadata['native_model']['use_segment_embeddings'], True)
@@ -376,8 +379,13 @@ class NativeBatchCPU(unittest.TestCase):
             move.assert_called_once_with(device='cuda:0', dtype=torch.float32)
             self.assertIn('model.safetensors', a.metadata['artifacts']['weight_files'])
             boundary = a.rule_boundary
-            output = SimpleNamespace(logits=torch.zeros(1, 2))
-            self.assertIs(boundary.tensors(output), output.logits)
+            output = SimpleNamespace(last_hidden_state=torch.zeros(1, 2, 4),
+                                     hidden_states=(torch.ones(1, 2, 4),), attentions=None)
+            packed = boundary.tensors(output)
+            restored = boundary.restore(packed)
+            self.assertIs(restored.last_hidden_state, output.last_hidden_state)
+            self.assertIs(restored.hidden_states, output.hidden_states)
+            self.assertIsNone(restored.attentions)
             a.close()
             self.assertIsNone(a.rule_boundary)
             self.assertIsNone(a.model)

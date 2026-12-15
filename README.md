@@ -7,7 +7,9 @@
 [протокол измерений](docs/measurement_protocol_v1.md) ·
 [полные конфиги моделей](configs/v4) ·
 [подключение шести новых моделей](docs/u1_handoff.md#шесть-новых-моделей) ·
-[их результаты на RTX 5090](results/u1_handoff/2026-12-10-six-models/README.md) ·
+[результаты RTX 5090 v6](results/u1_handoff/2026-12-15-v6/README.md) ·
+[история v5](results/u1_handoff/2026-12-10-six-models/README.md) ·
+[повторная диагностика](results/u1_handoff/2026-12-13-diagnostics/README.md) ·
 [остальные команды CLI](docs/cli-guide.md) · [разработка](CONTRIBUTING.md)
 ![Демонстрация plan и run на трёх моделях](docs/assets/cli-demo.gif)
 
@@ -40,7 +42,9 @@ uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
 - ProtectAI: HF sequence classifier; AccuKnox: нативный D3 probabilities/readout, не vLLM/generate.
 - Среды моделей: Linux/Python 3.13, закреплённые `team-rtx` и `team-d3`. Основной CLI не меняет их зависимости.
 - Модельные бакеты и батчи задаются JSON-конфигом. Память собирается со скоростью; основные метрики p95/p50 полного батча.
-- Конфиги измерителя — schema 4, новые результаты — версия 5. Полный baseline v4 читается без миграции с проверкой совместимости.
+- Конфиги измерителя: schema 4. Результаты v6: фиксированная сетка, до 1% смен вердиктов в каждой ячейке и отсутствие нестабильных повторов. Для совместимых полных baseline v4/v5 миграция не нужна.
+- Подтверждённый OOM baseline ограничивает покрытие, а не меняет размер батча. `partial_oom` не означает успех на всей сетке. [Подключение моделей, lock и диагностика](docs/u1_handoff.md#диагностика-одной-ячейки).
+- [Прерванный baseline v6](docs/u1_handoff.md#продолжение-baseline) можно продолжить с первой незавершённой ячейки. До завершения он не подходит для `--baseline-ref`.
 - Новый CLI-план имеет `plan_version=2`; это не изменение версии протокола измерений.
 - Старые команды `benchmark/optimize/tune-model` сохраняются, но их прежний p99-протокол не является приёмкой У1.
 - `optimize` сохраняет исполняемый артефакт для `run/serve`, включая ONNX external data и контрольные суммы.

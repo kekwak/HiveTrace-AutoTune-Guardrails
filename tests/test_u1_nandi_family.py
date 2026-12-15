@@ -204,11 +204,20 @@ class NandiContracts(unittest.TestCase):
         with patch.object(Path, 'rglob', return_value=[]), self.assertRaises(ValueError):
             nandi.audit_checkpoint(root)
 
+    def test_wrong_inference_version_stops_before_download(self):
+        with patch("importlib.metadata.version", return_value="5.8.1"), \
+                patch.dict("sys.modules", {"torch": TORCH, "transformers": SimpleNamespace(
+                    AutoModelForCausalLM=Mock())}), patch.object(nandi, "source_path") as fetch, \
+                self.assertRaisesRegex(ValueError, "5.4.0"):
+            nandi.create(spec(), "/unused")
+        fetch.assert_not_called()
+
     def test_failed_audit_never_calls_remote_model_loader(self):
         p, settings = preparer(), spec()
         loader = Mock()
         with patch.dict('sys.modules', {'torch': TORCH, 'transformers': SimpleNamespace(
                 AutoModelForCausalLM=loader)}), \
+                patch("importlib.metadata.version", return_value="5.4.0"), \
                 patch.object(nandi, 'NandiPreparer', return_value=p), \
                 patch.object(nandi, 'source_path', return_value=Path('/mock-nandi')), \
                 patch.object(nandi, 'audit_checkpoint', side_effect=ValueError('unaudited code')), \

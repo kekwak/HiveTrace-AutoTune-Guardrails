@@ -14,6 +14,9 @@ def describe(spec):
                           'nandi_generation': 'native cached generation -> strict JSON'}[adapter]}
         constraints = ['Pinned native preparation and output contract; CUDA proof required',
                        'Rule applicability is checked separately; no runtime fallback']
+        if adapter == 'gliclass':
+            constraints += ['U4/U1 target encoder_model only; fullgraph with fallback disabled',
+                            'SDK segmentation, pooling, head and postprocessing remain native; full request timing']
     elif adapter == 'hf_sequence_classification':
         paths = {'eager': 'AutoModelForSequenceClassification.forward -> logits',
                  'compile': 'classifier tensor-forward -> logits',
