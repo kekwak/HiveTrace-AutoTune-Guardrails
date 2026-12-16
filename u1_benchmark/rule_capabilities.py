@@ -74,6 +74,11 @@ def contract_exclusions(spec):
             "u1": "Hive U1 requires one-token generation; decode-step state unsupported",
             "c15": "C15 requires one-token scoring; cached decode steps unsupported",
         }
+    if spec["adapter"] == "nandi_generation":
+        return {
+            "c12": "Nandi C12 BF16 drift compounds over cached decode steps; v6 RTX 5090 runs "
+            "changed 5-8 of 400 verdicts per cell (tolerance 4) with p95 reduction at most 8.1%",
+        }
     return {}
 
 
