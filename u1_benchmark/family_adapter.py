@@ -1,5 +1,6 @@
 """Reusable measurement boundary for native single-call batch implementations."""
 from pathlib import Path
+from contextlib import contextmanager
 
 from .batch_adapters import BatchAdapter, _payloads, _responses
 from .core import digest
@@ -86,6 +87,32 @@ class FamilyAdapter:
 
     def forward_batch(self, payloads):
         raise NotImplementedError('Provide a native batched forward and ordered response parser')
+
+    @contextmanager
+    def diagnostic_padding(self, length):
+        """Explicit padding for a diagnostic only; never mutate tokenizer policy."""
+        if type(length) is not int or not 0 < length <= self.limit:
+            raise ValueError('Invalid diagnostic padding length')
+        original = self._hf_inputs
+        present = '_hf_inputs' in self.__dict__
+
+        def padded(payloads):
+            import torch
+            rows = [self.preparer.prepare(value) for value in payloads]
+            if any(not 0 < len(row['input_ids']) <= length for row in rows):
+                raise ValueError('Diagnostic padding would truncate input')
+            inputs = self.tokenizer.pad(rows, padding='max_length', max_length=length,
+                                        return_tensors='pt')
+            return {k: v.to(self.device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+
+        self._hf_inputs = padded
+        try:
+            yield
+        finally:
+            if present:
+                self._hf_inputs = original
+            else:
+                del self._hf_inputs
 
     def check_device(self):
         import torch

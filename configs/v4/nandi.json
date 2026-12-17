@@ -1,0 +1,46 @@
+{
+  "schema_version": 4,
+  "baseline": {
+    "adapter": "nandi_generation",
+    "weights": {
+      "repo": "FrontiersMind/Nandi-Mini-150M-GuardRails",
+      "revision": "e77ee070b9f332b3314fd28473737efd2bf94677"
+    },
+    "tokenizer": {
+      "repo": "FrontiersMind/Nandi-Mini-150M-GuardRails",
+      "revision": "e77ee070b9f332b3314fd28473737efd2bf94677"
+    },
+    "template": null,
+    "sdk_assets": {},
+    "preparation": {"limit": 1848},
+    "scoring": {
+      "max_new_tokens": 200,
+      "do_sample": false,
+      "use_cache": true,
+      "eos_token_id": 0,
+      "pad_token_id": 3,
+      "num_beams": 1,
+      "num_return_sequences": 1,
+      "return_dict_in_generate": false
+    },
+    "execution": {
+      "runtime": "eager",
+      "dtype": "bfloat16",
+      "attention": "native",
+      "sdpa_backend": null,
+      "linear_attention": "reference"
+    }
+  },
+  "buckets": {"B1": {"min": 1, "max": 512}, "B2": {"min": 513, "max": 1024}},
+  "batch_sizes_by_bucket": {"B1": [1, 64], "B2": [1, 32]},
+  "mode": "baseline",
+  "comparison": "engineering",
+  "seed": 17,
+  "timeout_seconds": 36000,
+  "environment": "/workspace/u1-six-nandi-env",
+  "data": {
+    "path": "data/speed/six-models-v4",
+    "manifest_sha256": "NOT_READY_REQUIRES_EXPLICIT_INDEX_MANIFEST"
+  },
+  "quality_batch_sizes": [1]
+}

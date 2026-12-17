@@ -132,6 +132,92 @@ def test_reference_never_runs_baseline(tmp_path):
     assert calls[0]["baseline_ref"] == "/saved/reference.zip"
 
 
+def test_partial_oom_baseline_is_reused_and_v6_acceptance_is_saved(tmp_path):
+    calls = []
+    result = {
+        "status": "partial_oom",
+        "complete": False,
+        "result_version": 6,
+        "verdict_status": "within_tolerance",
+    }
+    with patch.object(cli_integration, "report", return_value=result):
+        cli_integration.evaluate(
+            plan(),
+            tmp_path / "eval",
+            runner=lambda cfg, out: calls.append(cfg) or {"status": "baseline_partial_oom"},
+        )
+    assert [cfg["mode"] for cfg in calls] == ["baseline", "search"]
+    saved = read(tmp_path / "eval/.private/evaluated_plan.json")["evaluation"]
+    assert saved == {
+        "status": "partial_oom",
+        "verdict_status": "within_tolerance",
+        "result_version": 6,
+        "acceptance_version": 1,
+    }
+
+
+@pytest.mark.parametrize("version", [4, 5])
+def test_historical_evaluation_does_not_gain_v6_acceptance(tmp_path, version):
+    with patch.object(
+        cli_integration,
+        "report",
+        return_value={"status": "inconclusive", "complete": True, "result_version": version},
+    ):
+        cli_integration.evaluate(
+            plan(), tmp_path / "eval", "/reference", runner=lambda *args: {"status": "inconclusive"}
+        )
+    saved = read(tmp_path / "eval/.private/evaluated_plan.json")["evaluation"]
+    assert "acceptance_version" not in saved
+    assert "result_version" not in saved
+
+
+@pytest.mark.parametrize("status", ["partial_oom", "rejected"])
+def test_report_keeps_restricted_or_rejected_speed_when_quality_incomplete(tmp_path, status):
+    root = tmp_path / "eval"
+    write(
+        root / "status.json",
+        {
+            "status": "completed",
+            "baseline_reused": True,
+            "stages": [],
+            "requested_config_sha256": "a" * 64,
+        },
+    )
+    write(root / "candidate/status.json", {})
+    write(root / "quality/status.json", {})
+    candidate = {
+        "status": status,
+        "complete": False,
+        "cells": {},
+        "verdict_status": "within_tolerance",
+        "speed_status": "passed",
+        "memory_status": "passed",
+        "result_version": 6,
+        "acceptance_version": 1,
+        "coverage": {"declared": 2, "available": 1, "measured": 1},
+        "excluded_cells": ["B1/2"],
+        "all_available_cells_faster": True,
+        "all_available_cells_meet_threshold": True,
+    }
+    with patch(
+        "u1_benchmark.v4_report.build",
+        side_effect=lambda path, save: (
+            candidate if path.name == "candidate" else {"quality": {}, "complete": False}
+        ),
+    ):
+        result = cli_integration.report(root, save=False)
+    assert result["status"] == status and result["complete"] is False
+    for key in (
+        "coverage",
+        "excluded_cells",
+        "result_version",
+        "acceptance_version",
+        "all_available_cells_faster",
+        "all_available_cells_meet_threshold",
+    ):
+        assert result[key] == candidate[key]
+
+
 def test_failed_baseline_keeps_partial_archive_and_skips_candidate(tmp_path):
     calls = []
     with patch.object(cli_integration, "report", fake_report):

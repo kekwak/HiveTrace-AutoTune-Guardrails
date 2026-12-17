@@ -40,6 +40,18 @@ def report(directory, *, save=True):
             speed_status=candidate["speed_status"],
             memory_status=candidate["memory_status"],
         )
+        for key in (
+            "result_version",
+            "acceptance_version",
+            "coverage",
+            "excluded_cells",
+            "all_cells_faster",
+            "all_cells_meet_threshold",
+            "all_available_cells_faster",
+            "all_available_cells_meet_threshold",
+        ):
+            if candidate.get("result_version") == 6 and key in candidate:
+                result[key] = deepcopy(candidate[key])
     result["rule_evidence"] = []
     for path in sorted(root.glob("*/jobs/*/result.json")):
         saved = read(path)
@@ -74,7 +86,9 @@ def report(directory, *, save=True):
         )
     quality = result.get("quality", {}).get("quality", {})
     if result.get("quality") and not result["quality"].get("complete"):
-        result.update(complete=False, status="incomplete")
+        result.update(complete=False)
+        if result.get("result_version") != 6 or result["status"] not in ("rejected", "partial_oom"):
+            result["status"] = "incomplete"
     result["quality_evaluated"] = quality.get("quality_evaluated", False)
     if quality:
         result["team_quality"] = team_quality(root / "quality", quality)
@@ -191,7 +205,10 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             baseline = deepcopy(cfg)
             baseline.pop("candidate", None)
             baseline["mode"] = "baseline"
-            if stage("baseline", baseline)["status"] != "baseline_complete":
+            if stage("baseline", baseline)["status"] not in (
+                "baseline_complete",
+                "baseline_partial_oom",
+            ):
                 raise ValueError("Baseline did not complete; candidate was not started")
             baseline_ref = root / "baseline"
         candidate = {**cfg, "mode": "search", "baseline_ref": str(baseline_ref)}
@@ -222,14 +239,17 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             write(root / "report.json", result)
         private = root / ".private"
         private.mkdir(mode=0o700, exist_ok=True)
+        evaluation = {
+            "verdict_status": result.get("verdict_status", "incomplete"),
+            "status": result["status"],
+        }
+        if result.get("result_version") == 6:
+            evaluation.update(result_version=6, acceptance_version=1)
         write(
             private / "evaluated_plan.json",
             {
                 **document,
-                "evaluation": {
-                    "verdict_status": result.get("verdict_status", "incomplete"),
-                    "status": result["status"],
-                },
+                "evaluation": evaluation,
             },
         )
         cli_events.stage("archive")
@@ -242,7 +262,7 @@ def infer_session(config, stream, output, directory):
 
     from .precision import PrecisionGuard
     from .v4_adapters import load_adapter
-    from .v4_evidence import configure_gpu
+    from .v4_evidence import check_requested_lock, configure_gpu
     from .v4_worker import responses, safe_metadata
 
     adapter = None
@@ -254,6 +274,7 @@ def infer_session(config, stream, output, directory):
                 cli_events.stage("load")
                 if adapter is not None:
                     raise ValueError("Runtime already loaded")
+                check_requested_lock(config)
                 configure_gpu(config["environment"])
                 adapter = load_adapter(config["variant"], directory)
                 if callable(getattr(adapter, "set_graph_policy", None)):

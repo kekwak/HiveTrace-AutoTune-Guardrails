@@ -66,6 +66,7 @@ class RuleAdapter:
         self.metadata = native.metadata
         self.metadata["variant_sha256"] = digest(spec)
         self.metadata["team_rules"] = {
+            "evidence_version": 2,
             "requested": self.requested,
             "applied": [],
             "skipped": {},
@@ -145,10 +146,25 @@ class RuleAdapter:
         if "u6" in self.requested:
             self._packed_encoder(module)
         family = self.spec["adapter"]
-        if family not in ("d3_decision", "open"):
-            target = model.encoder if family == "gliner" else model
+        self._rule_boundary = getattr(self.native, "rule_boundary", None)
+        if family not in ("d3_decision", "open", "nandi_generation"):
+            target = (
+                self._rule_boundary.target
+                if self._rule_boundary is not None
+                else model.encoder
+                if family == "gliner"
+                else model
+            )
             self.original = target.forward
             self._signature = inspect.signature(self.original)
+            if self._rule_boundary is not None:
+                self.metadata["team_rules"]["boundary"] = {
+                    "declared": self._rule_boundary.declaration(),
+                    "installed": True,
+                    "observed": [],
+                    "fullgraph": True,
+                    "fallback": False,
+                }
 
             @wraps(self.original)
             def forward(*args, **kwargs):
@@ -557,7 +573,11 @@ class RuleAdapter:
         original = self.original
 
         def core(values):
+            if self._rule_boundary is not None and self._rule_boundary.output_fields:
+                values = {**values, "return_dict": True}
             output = original(**values)
+            if self._rule_boundary is not None:
+                return self._rule_boundary.tensors(output)
             if family == "gliner":
                 return output.last_hidden_state
             return output if family == "laya" else output.logits
@@ -580,18 +600,24 @@ class RuleAdapter:
                 values.update(value)
             else:
                 values[name] = value
-        ids = values.get("input_ids")
-        if ids is None:
-            raise ValueError("Optimized forward requires explicit input_ids")
-        active = self._active(*ids.shape)
+        boundary = self._rule_boundary
+        if boundary is not None:
+            shape = boundary.shape(values)
+        else:
+            ids = values.get("input_ids")
+            if ids is None:
+                raise ValueError("Optimized forward requires explicit input_ids")
+            shape = tuple(ids.shape)
+        active = self._active(*shape)
         family = self.spec["adapter"]
         tail = self._prefix_values(values) if "c15" in active and self.prefix else None
         if tail is not None:
             values = tail
         if not {"u4", "u1", "c3"}.intersection(active):
             return self.original(**values) if tail is not None else self.original(*args, **kwargs)
-        if values.get("return_dict") is False or any(
-            values.get(k) for k in ("output_hidden_states", "output_attentions")
+        if not (boundary is not None and boundary.output_fields) and (
+            values.get("return_dict") is False
+            or any(values.get(k) for k in ("output_hidden_states", "output_attentions"))
         ):
             raise ValueError("Unsupported optimized output contract")
         from .team_tensor import TensorPath
@@ -607,6 +633,25 @@ class RuleAdapter:
         path = self.paths[key]
         path.preparing = self.preparing
         output = path(values)
+        if boundary is not None:
+            evidence = self.metadata["team_rules"]["boundary"]
+            observed = {
+                "inputs": [k for k in boundary.input_names if values.get(k) is not None],
+                "masks": [k for k in boundary.mask_names if values.get(k) is not None],
+                "shape": list(shape),
+                "compile_count": path.compile_count,
+                "capture_count": path.capture_count,
+            }
+            if observed not in evidence["observed"]:
+                evidence["observed"].append(observed)
+            if boundary.output_fields:
+                return_dict = values.get("return_dict")
+                if return_dict is None:
+                    return_dict = getattr(
+                        getattr(boundary.target, "config", None), "use_return_dict", True
+                    )
+                return boundary.restore(output, return_dict=return_dict)
+            return boundary.restore(output)
         if family == "gliner":
             return BaseModelOutput(last_hidden_state=output)
         if family == "laya":
@@ -656,6 +701,10 @@ class RuleAdapter:
                 self.request_batch(batch)
             if any("u4" in r["applied"] for r in self.observed.values()) and not self.compile_count:
                 raise ValueError("Requested compiled boundary did not execute")
+            if any(
+                key[0] and path.calls and not path.compile_count for key, path in self.paths.items()
+            ):
+                raise ValueError("Requested boundary lacks compilation evidence")
         finally:
             self.preparing = False
             for path in self.paths.values():
@@ -678,6 +727,8 @@ class RuleAdapter:
     def request_batch(self, payloads):
         if not self.installed:
             raise ValueError("Team rules have not been prepared")
+        if self.spec["adapter"] == "nandi_generation":
+            self._active(len(payloads), max(self.index(row)["total_tokens"] for row in payloads))
         try:
             return self._native_request(payloads)
         finally:
@@ -714,6 +765,10 @@ class RuleAdapter:
             raise ValueError("CUDA graph did not execute")
         if "u4" in evidence["applied"] and not self.compile_count:
             raise ValueError("Compiled boundary did not execute")
+        if any(
+            key[0] and path.calls and not path.compile_count for key, path in self.paths.items()
+        ):
+            raise ValueError("Observed boundary lacks compilation evidence")
         evidence.update(
             compile_count=self.compile_count,
             capture_count=self.capture_count,

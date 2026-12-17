@@ -317,6 +317,10 @@ def load_adapter(spec, directory):
         native, rules = split_rules(spec)
         adapter = load_adapter(native, directory)
         return RuleAdapter(adapter, spec, rules) if rules else adapter
+    from .six_families import family
+    native_family = family(spec.get('adapter'))
+    if native_family is not None:
+        return native_family.create(spec, directory)
     if spec.get('adapter') == 'hf_sequence_classification':
         from .classifier_family import ClassificationAdapter
         return ClassificationAdapter(spec, directory)

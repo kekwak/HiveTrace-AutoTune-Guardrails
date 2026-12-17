@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "scope": "offline_json_verification_of_limited_gpu_diagnostics",
+  "new_gpu_execution": false,
+  "archive_code_executed": false,
+  "quality_evaluated": false,
+  "full_v6_acceptance": false,
+  "sources_sha256": {
+    "diagnostics-5090.zip": "2a557c60bb2de1916de82caa203a2487c3cb6655c80f4d06454bb556fe19f143",
+    "diagnostics-5090.zip!compile-check.zip": "5e218268169b8b37722fa61aaa8bc1842bf287c4d7f141df8ea8f1c757555d01",
+    "diagnostics-5090.zip!nandi-preflight.zip": "4da0e0981af83cca904ee332b9aa08832bd922a381b665fb54536b0672f90d25",
+    "smoke2.zip": "ea7c59514507f30d70c2e647a6441ed617dfbcd184fb28041cb1f052273fddb6",
+    "baseline.zip": "c0c269d116f4ca32c7c3187d26f0e45169050cfcb443747cce7309f756cdf933",
+    "eval-metadata.zip": "e3720eca3ad2a732fa676843c42e9f3e1e1442178f2fbf2f4569fa50f865c1d2",
+    "first-batch-replay.py": "62e31a6b20df6be6ebf1e2bf4f241f5752ffcc6a518cc4d81654f4125ba7d259"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "vram_bytes": 33670758400,
+    "driver": "595.112.07",
+    "cuda": "13.0",
+    "torch": "2.11.0+cu130",
+    "opir_nandi_python": "3.13.14",
+    "promptguard_python": "3.13.15"
+  },
+  "setup": {
+    "gliclass": {
+      "source_member": "gl/setup/status.json",
+      "source_sha256": "c51ee761b742d834ed503c333a9bd774c1626ba0502a139bba8c228a2e37a25f",
+      "status": "passed",
+      "cuda_primitive_passed": true,
+      "gpu_verified_for_models": false,
+      "lock_sha256": "ebcaba582fba134b11476b1507b94173dd8d962357490ec18ce10652b6f83065"
+    },
+    "nandi": {
+      "source_member": "nan/setup/status.json",
+      "source_sha256": "3e40630da02f82d1aeec571ac2a3fcf6d66203ec4252c9447588ef658f3718d4",
+      "status": "installed",
+      "inventory_verified": true,
+      "gpu_checked": false,
+      "cuda_primitive_passed": false,
+      "gpu_verified_for_models": false,
+      "lock_sha256": "fe2ca48068d868807ec03c57dd99c7a1899666d47e3bb0b77913f987e6b9c7df"
+    }
+  },
+  "opir_large_compile": {
+    "source_archive": "diagnostics-5090.zip!compile-check.zip",
+    "source_json_sha256": {
+      "summary.json": "f943330aa24c0c36f2f4c258f378af4a32950c70ea1cdb0b5066bf152843864c",
+      "jobs/00000/result.json": "69298b6e85dc2b85325a43428c89cb39deaf43ad0dc75db54870f21a9d2245cf",
+      "jobs/00001/result.json": "d66f3d04dd7595b825798e6d0b23e2c9a87747feb9ccaf2af44175cb25fb4393"
+    },
+    "result_version": 6,
+    "acceptance_version": 1,
+    "status": "preflight_passed",
+    "cell": "B1/1",
+    "stage_statuses": ["passed", "passed"],
+    "variants": ["baseline", "candidate"],
+    "measured_cells": 0,
+    "outer_backend_actual": "eager",
+    "precision": "float32",
+    "target": "model.model.encoder_model",
+    "applied": ["c12", "c8", "u4", "u1"],
+    "fullgraph": true,
+    "fallback": false,
+    "compile_count": 4,
+    "capture_count": 4,
+    "aba_passed_both": true,
+    "over_limit_rejected_both": true
+  },
+  "oom": [
+    {
+      "model": "opir_large",
+      "cell": "B1/256",
+      "source_member": "opir_large-B1/diagnostics.json",
+      "source_sha256": "bcf95505e4fb795f6eb7a42810daf4e12391fdb088cad2e8e1bc0dd357c53d7b",
+      "status": "passed",
+      "hypothesis": "capacity_or_live_allocation_pressure",
+      "step_statuses": [["passed", "oom"], ["passed", "oom"]],
+      "separate_processes": true,
+      "same_runtime_and_step_hashes": true,
+      "causal_proof": false,
+      "normal_timing": false,
+      "automatic_adjustments": false
+    },
+    {
+      "model": "opir_large",
+      "cell": "B2/128",
+      "source_member": "opir_large-B2/diagnostics.json",
+      "source_sha256": "9683a207bd5d60924232fd49fef2bec15c9d0d5825ab4efcbea8481f9b4b3439",
+      "status": "inconclusive",
+      "hypothesis": "failure_before_suspect",
+      "step_statuses": [["oom"], ["oom"]],
+      "separate_processes": true,
+      "same_runtime_and_step_hashes": true,
+      "causal_proof": false,
+      "normal_timing": false,
+      "automatic_adjustments": false
+    },
+    {
+      "model": "opir_multilang",
+      "cell": "B2/128",
+      "source_member": "opir_multilang-B2/diagnostics.json",
+      "source_sha256": "8c043f04f3864afbf66bc286002562d8bbf5a9da38d98351ee33b97342b21512",
+      "status": "passed",
+      "hypothesis": "capacity_or_live_allocation_pressure",
+      "step_statuses": [["passed", "oom"], ["passed", "oom"]],
+      "separate_processes": true,
+      "same_runtime_and_step_hashes": true,
+      "causal_proof": false,
+      "normal_timing": false,
+      "automatic_adjustments": false
+    }
+  ],
+  "opir_large_b2_supplemental_first_request": {
+    "source_json_sha256": {
+      "opir_large-B2/first-control.json": "33176f671d9465468e28a01a4dbdaba97d824e03fd5c18882a7090a3e181241c",
+      "opir_large-B2/first-clear.json": "ec2da45dd1097dc02ff41945ecdb09feaffc028b276d60f539e531b18378baef"
+    },
+    "separate_processes": true,
+    "same_config_inputs_runtime_and_first_step": true,
+    "calls": [1, 1],
+    "clear_executed": [false, true],
+    "first_cuda_oom": [true, true],
+    "normal_timing": false,
+    "replaces_standard_diagnostic": false,
+    "causal_proof": false
+  },
+  "nandi_preflight": {
+    "source_archive": "diagnostics-5090.zip!nandi-preflight.zip",
+    "source_json_sha256": {
+      "summary.json": "161e65a151894404f59f41bdc506674028056fadd46b23cc98263aba40e17e52",
+      "jobs/00000/result.json": "555896c1472432a2106671856d5e6c287881c0069c0135a056aa9adc613c4ef1",
+      "jobs/00001/result.json": "9d9fdc8e889c3b5e2c19f167bdec376364deeeea1706a5bc10c22f65954fd5d7"
+    },
+    "result_version": 6,
+    "acceptance_version": 1,
+    "status": "preflight_passed",
+    "cells": ["B1/1", "B2/1"],
+    "variants": ["baseline", "baseline"],
+    "stage_statuses": ["passed", "passed"],
+    "measured_cells": 0,
+    "transformers": "5.4.0",
+    "tokenizers": "0.22.2",
+    "precision": "bfloat16",
+    "runtime": "eager",
+    "attention": "sdpa",
+    "aba_passed_both": true,
+    "over_limit_rejected_both": true,
+    "lock_matches_installation_receipt": true
+  },
+  "promptguard": {
+    "smoke": {
+      "source_archive": "smoke2.zip",
+      "source_json_sha256": {
+        "status.json": "36e66c517e66af64356d8955dc93299f1d2840587537ce1a66f2c6bf21b1f21b",
+        "summary.json": "577b71c89f25d1b7f0f9b8fa0bf36616b733d23e9f6ebc66c32712955c79fadc"
+      },
+      "result_version": 6,
+      "acceptance_version": 1,
+      "status": "preflight_passed",
+      "complete": true,
+      "passed_stages": 16,
+      "total_stages": 16,
+      "cells": ["B1/1", "B1/256", "B2/1", "B2/128", "B3/1", "B3/64", "B4/1", "B4/32"],
+      "variants_per_cell": ["baseline", "candidate"],
+      "measured_cells": 0,
+      "speed_status": "not_measured",
+      "verdict_status": "not_measured",
+      "candidate_applied_batch1": ["u4", "u1"],
+      "candidate_applied_larger_batches": ["u4"],
+      "c12_skipped": true
+    },
+    "baseline": {
+      "source_archive": "baseline.zip",
+      "source_json_sha256": {
+        "status.json": "0610587202495821c4fac8dc6f734891274a24d4491d5586a8df0d4de21af05f",
+        "summary.json": "e749041860fdd8cdec8db702c68d46f6254890067428d5573f9168d802ce58ed"
+      },
+      "status": "failed",
+      "error_type": "KeyboardInterrupt",
+      "summary_status": "incomplete",
+      "complete": false,
+      "errors": ["stage_ledger_incomplete"],
+      "usable_reference": false
+    },
+    "evaluation": {
+      "source_archive": "eval-metadata.zip",
+      "source_json_sha256": {
+        "status.json": "c41310a07f1cadc5af2e43323b35004ee39d3116d4e9c023a1eeae235a1c2bfa",
+        "report.json": "835096d41555d64ef4d00910010e3b2d33ffd9646e8237f451ee0b5fca3f7f45"
+      },
+      "status": "failed",
+      "error_type": "ValueError",
+      "baseline_reused": false,
+      "complete": false
+    }
+  },
+  "historical_v5": {
+    "gliguard": "reference_pass",
+    "lunaris": "rejected",
+    "rerun": false,
+    "reassessed_under_v6": false
+  }
+}

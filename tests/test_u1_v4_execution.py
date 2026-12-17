@@ -279,9 +279,8 @@ class Fixture(unittest.TestCase):
         return value
 
     def report_stub(self):
-        # Report validation is owned by a separate test suite. Keep imports
-        # independent while that module is concurrently being implemented.
-        return patch.dict("sys.modules", {"u1_benchmark.v4_report": SimpleNamespace(build=self.fake_report)})
+        # Keep lazy runtime imports alive across different worker stages.
+        return patch("u1_benchmark.v4_report.build", side_effect=self.fake_report)
 
     def runner_inputs(self, cfg, source=None):
         source = input_rows() if source is None else source
@@ -302,6 +301,7 @@ class Fixture(unittest.TestCase):
                     "schedule": planning.schedule(cfg, data, protocol_version=config.LEGACY_PROTOCOL_VERSION)}
         checksum = evidence.immutable(root / "resolved_run.json", resolved)
         write(root / "status.json", {"status": "baseline_complete", "resolved_sha256": checksum})
+        self.fake_report(root)
         return root
 
     def archive_text(self, directory):

@@ -300,7 +300,8 @@ def main() -> int:
             source = raw["baseline"]["weights"]
             metadata = (
                 sdk_metadata(raw["baseline"])
-                if raw["baseline"].get("adapter") in ("gliner", "laya")
+                if raw["baseline"].get("adapter")
+                in ("gliner", "laya", "gliclass", "gliner2_schema", "dual_head", "nandi_generation")
                 else inspect_model(source.get("repo", source.get("path")), source.get("revision"))
             )
             result = make_plan(raw, metadata)
@@ -333,13 +334,22 @@ def main() -> int:
             for diagnostic in observation.diagnostics():
                 print(json.dumps(diagnostic), file=sys.stderr)
             shown = result if args.debug else display_report(result, args.output)
-            if quality_configs is not None and result.get("complete"):
+            if quality_configs is not None and (
+                result.get("complete") or result.get("status") == "partial_oom"
+            ):
                 quality_dir = Path(args.output).expanduser().resolve() / "quality"
                 diagnostic_phase = "quality"
                 run_quality(quality_configs, quality_dir)
                 shown = {**shown, "quality_report": str(quality_dir / "quality_report.json")}
             print(json.dumps(shown, indent=2, ensure_ascii=False))
-            return 0 if result.get("complete") else 1
+            return (
+                0
+                if (
+                    result.get("complete")
+                    and result.get("status") not in ("partial_oom", "rejected")
+                )
+                else 1
+            )
         if args.command == "report":
             from .u1_bridge import display_report, offline_report
 

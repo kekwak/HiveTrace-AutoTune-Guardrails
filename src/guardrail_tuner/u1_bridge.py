@@ -45,18 +45,28 @@ def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
     """Read the declared SDK config, never instantiate its model or preparer."""
     from .rules import rule_features
 
-    source = spec["sdk_assets"]["config"]
+    adapter = spec["adapter"]
+    if adapter in ("gliclass", "nandi_generation"):
+        source = spec["weights"]
+    elif adapter == "dual_head":
+        source = spec["sdk_assets"]["backbone"]
+    elif adapter == "gliner2_schema":
+        source = spec.get("sdk_assets", {}).get("config", spec["weights"])
+    else:
+        source = spec["sdk_assets"]["config"]
     filename = source.get(
         "file", "rl_agent_config.json" if spec["adapter"] == "laya" else "config.json"
     )
     path = module("v4_preparation").source_path(source, [filename])
     path = path / filename if path.is_dir() else path
     config = read_document(str(path))
-    if spec["adapter"] == "gliner":
+    if spec["adapter"] in ("gliner", "gliner2_schema"):
         source = spec["weights"]
         filename = "encoder_config/config.json"
         path = module("v4_preparation").source_path(source, [filename]) / filename
         config = read_document(str(path))
+    elif adapter == "gliclass":
+        config = config.get("encoder_config", config)
     return {
         "rule_features": rule_features(config),
         "source": {k: source[k] for k in ("repo", "revision", "file") if k in source},
@@ -172,17 +182,29 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
             "version": 2,
             "variant": config[variant],
             "environment": config["environment"],
+            **(
+                {"environment_lock": config["environment_lock"]}
+                if "environment_lock" in config
+                else {}
+            ),
             "batch_size": 1,
             "seed": config["seed"],
             "timeout_seconds": config["timeout_seconds"],
             "comparison": config["comparison"],
         }
     selects_baseline = document.get("plan_version") == 2 and variant == "baseline"
+    evaluation = document.get("evaluation", {})
+    tolerance_unversioned = evaluation.get("verdict_status") == "within_tolerance" and (
+        type(evaluation.get("result_version")) is not int
+        or evaluation["result_version"] != 6
+        or type(evaluation.get("acceptance_version")) is not int
+        or evaluation["acceptance_version"] != 1
+    )
     if not selects_baseline and (
         document.get("status") == "parity_failed"
         or document.get("rules", {}).get("parity", {}).get("passed") is False
         or (
-            document.get("evaluation", {}).get("verdict_status") in ("changed", "unstable")
+            (evaluation.get("verdict_status") in ("changed", "unstable") or tolerance_unversioned)
             and result.get("comparison", "engineering") != "quantization"
         )
     ):

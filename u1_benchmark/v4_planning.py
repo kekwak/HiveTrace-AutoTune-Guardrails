@@ -249,7 +249,19 @@ def schedule(cfg, data, reference_schedule=None, *, protocol_version=PROTOCOL_VE
     return jobs
 
 
-def execution_groups(cfg, jobs):
+def execution_plan(cfg, data, reference_schedule=None, *, excluded=(), protocol_version=PROTOCOL_VERSION):
+    """Verify the whole declared workload before omitting reference-only OOM cells."""
+    jobs = schedule(cfg, data, reference_schedule, protocol_version=protocol_version)
+    if excluded:
+        declared = {f"{b}/{s}" for b, s in cells(cfg)}
+        if (cfg["mode"] != "search" or not isinstance(excluded, list)
+                or len(set(excluded)) != len(excluded) or not set(excluded) < declared):
+            raise ValueError("Invalid reference exclusions")
+        jobs = [j for j in jobs if f"{j['bucket']}/{j['batch_size']}" not in excluded]
+    return jobs, execution_groups(cfg, jobs, excluded=excluded)
+
+
+def execution_groups(cfg, jobs, *, excluded=()):
     """Contiguous stages sharing one loaded variant, with immutable task order."""
     variants = (["candidate"] if cfg["mode"] == "search" else
                 ["baseline"] + (["candidate"] if "candidate" in cfg else []))
@@ -260,6 +272,8 @@ def execution_groups(cfg, jobs):
                  "main_batches": []} for variant in variants]
     groups = []
     for bucket, size in cells(cfg):
+        if f"{bucket}/{size}" in excluded:
+            continue
         cell = {"bucket": bucket, "batch_size": size}
         timed = [job for job in jobs if (job["bucket"], job["batch_size"]) == (bucket, size)]
         if not timed:

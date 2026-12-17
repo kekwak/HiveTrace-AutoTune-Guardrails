@@ -1,0 +1,30 @@
+Post-run CPU regressions, 2026-12-10
+Environment: macOS, Python 3.14, pytest 9.0.2, psutil 7.2.2; no Torch/CUDA.
+
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:.:tests python -m pytest -q \
+  -p no:cacheprovider \
+  tests/test_u1_six_model_harness.py tests/test_u1_six_integration.py \
+  tests/test_u1_v4_report.py \
+  -k 'not test_installing_rule_tensor_boundary_does_not_shadow_limit_probe and not test_tensor_boundary_preserves_cpu_tensor_identity_and_output_type and not test_dual_head_rule_core_pack_unpack_preserves_both_heads_and_gradients'
+
+141 passed, 4 deselected, 26 subtests passed in 7.61s
+
+The four explicit deselections require Torch, absent in this local tools venv.
+An initial invocation including them failed only on missing Torch (4 failed,
+141 passed, 26 subtests); it is not claimed as a complete passing run.
+The earlier full GPU-stage CPU run is preserved separately in cpu-tests.txt.
+It predates the post-run timeout/status corrections, so its count is not reused
+as proof that the expanded current suite was rerun in full.
+
+New regression coverage:
+- ignored parent SIGINT, cooperative/unresponsive CLI and separate-session
+  descendants, grace-period escalation, original exception and private logs;
+- no-op rule evidence does not hide changed/unstable verdict rejection,
+  interrupted/incomplete runs or below-target rejection.
+
+Repository CI lint/format scope: Ruff 0.14.6, all checks passed, 29 files formatted.
+Type check: mypy 1.20.2 --no-incremental, no issues in 22 source files.
+git diff --check: passed.
+
+Offline GLiGuard/Lunaris reports remain identical to the preserved GPU reports.
+No weights, models, HF requests or GPU runs were used for these corrections.

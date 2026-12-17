@@ -1,0 +1,24 @@
+{
+  "schema_version": 4,
+  "baseline": {
+    "adapter": "dual_head",
+    "weights": {"repo": "auren-research/lunaris-guard", "revision": "7616e3df98e58d5b4fbcca20470acdae4a9c0bda"},
+    "tokenizer": {"repo": "auren-research/lunaris-guard", "revision": "7616e3df98e58d5b4fbcca20470acdae4a9c0bda"},
+    "template": null,
+    "sdk_assets": {
+      "backbone": {"repo": "answerdotai/ModernBERT-base", "revision": "8949b909ec900327062f0ebf497f51aef5e6f0c8"}
+    },
+    "preparation": {"limit": 2048, "text_selection": "assistant_else_user", "add_special_tokens": true},
+    "scoring": {"injection_threshold": 0.5, "safety_threshold": 0.5},
+    "execution": {"runtime": "eager", "dtype": "bfloat16", "attention": "native", "sdpa_backend": null, "linear_attention": "reference", "trust_remote_code": true}
+  },
+  "buckets": {"B1": {"min": 1, "max": 512}, "B2": {"min": 513, "max": 1024}, "B3": {"min": 1025, "max": 2048}},
+  "batch_sizes_by_bucket": {"B1": [1, 256], "B2": [1, 128], "B3": [1, 64]},
+  "mode": "baseline",
+  "comparison": "engineering",
+  "seed": 17,
+  "timeout_seconds": 36000,
+  "environment": "/workspace/u1-six-rtx-env",
+  "data": {"path": "data/speed/six-models-v4", "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+  "quality_batch_sizes": [1]
+}
