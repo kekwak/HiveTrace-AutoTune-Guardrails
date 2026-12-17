@@ -234,6 +234,31 @@ def test_nandi_plan_declares_c12_but_excludes_it_by_v6_evidence(tmp_path, monkey
         u1_bridge.validate_plan(plan)
 
 
+def test_saved_nandi_c12_plan_allows_only_the_original_baseline(monkeypatch):
+    # Recreate the plan before the evidence-based C12 exclusion.
+    with monkeypatch.context() as old:
+        old.setattr("u1_benchmark.rule_capabilities.contract_exclusions", lambda spec: {})
+        old.setattr("u1_benchmark.team_rules.contract_exclusions", lambda spec: {})
+        plan = u1_bridge.make_plan(preset("nandi"), {"rule_features": FEATURES})
+    assert plan["status"] == "unverified"
+    assert plan["rules"]["rules"] == ["c12"]
+    original = copy.deepcopy(plan)
+    assert u1_bridge.execution(plan, "baseline")["variant"] == original["config"]["baseline"]
+    assert plan == original
+    with pytest.raises(ValueError, match="Nandi C12"):
+        u1_bridge.execution(plan, "candidate")
+    with pytest.raises(ValueError, match="Nandi C12"):
+        u1_bridge.validate_plan(plan)
+
+    plan["config"]["baseline"]["execution"]["rules"] = ["c12"]
+    with pytest.raises(ValueError, match="Nandi C12"):
+        u1_bridge.execution(plan, "baseline")
+    cells = original["rules"]["applicability"]["cells"]
+    next(iter(cells.values()))["eligible"] = []
+    with pytest.raises(ValueError, match="Saved rule scope"):
+        u1_bridge.execution(original, "baseline")
+
+
 def test_explicit_nandi_c12_rejected_before_loading(tmp_path, monkeypatch):
     spec = preset("nandi")["baseline"]
     spec["execution"]["rules"] = ["c12"]

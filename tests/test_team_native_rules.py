@@ -664,6 +664,19 @@ def test_prepared_cuda_graph_memory_stays_bounded():
         assert path.capture_count == len(lengths)
         # Private per-graph pools grow with every shape (about len(lengths) times the first).
         assert torch.cuda.memory_reserved() - base < 6 * first
+        path.preparing = False
+        captures = path.capture_count
+        replay_values = [
+            {"input_ids": (torch.arange(length, device="cuda")[None] + offset) % 64}
+            for length, offset in ((lengths[0], 1), (lengths[-1], 2), (lengths[0], 3))
+        ]
+        expected = [forward(values) for values in replay_values]
+        assert not torch.allclose(expected[0], expected[2])
+        # Keep the returned tensors alive so later replays expose output aliasing.
+        actual = [path(values) for values in replay_values]
+        assert path.capture_count == captures
+        for result, reference in zip(actual, expected):
+            torch.testing.assert_close(result, reference)
     finally:
         path.close()
 

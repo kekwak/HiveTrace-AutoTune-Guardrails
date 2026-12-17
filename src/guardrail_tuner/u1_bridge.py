@@ -110,19 +110,33 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_plan(document: dict[str, Any], *, for_eval: bool = True) -> dict[str, Any]:
+def validate_plan(
+    document: dict[str, Any], *, execution_variant: str | None = None
+) -> dict[str, Any]:
     if document.get("plan_version") != 2 or not isinstance(document.get("config"), dict):
         raise ValueError("eval requires a version 2 plan from plan --config")
     if document.get("status") == "needs_inference_contract":
         raise ValueError("Complete the native inference contract before eval")
-    if for_eval and document.get("status") == "no_applicable_rules":
+    if execution_variant is None and document.get("status") == "no_applicable_rules":
         raise ValueError("No applicable rules; eval would compare unchanged configurations")
     config = deepcopy(document["config"])
-    if "candidate" not in config:
+    candidate = config.get("candidate")
+    if not isinstance(candidate, dict):
         raise ValueError("Plan must contain a complete candidate")
     config.pop("baseline_ref", None)
     config["mode"] = "smoke"
     config["pilot"] = False
+    # Historical Nandi plans predate the C12 exclusion. Check their original
+    # scope below, but never validate the retired rule as executable for baseline.
+    runtime = candidate.get("execution", {})
+    saved_rules = runtime.get("rules", [])
+    if (
+        execution_variant == "baseline"
+        and candidate.get("adapter") == "nandi_generation"
+        and runtime.get("runtime") == "eager"
+        and saved_rules == ["c12"]
+    ):
+        runtime.pop("rules")
     checked = module("v4_config").validate_config(config)
     declared = document.get("rules", {}).get("applicability")
     if declared is not None:
@@ -151,12 +165,14 @@ def validate_plan(document: dict[str, Any], *, for_eval: bool = True) -> dict[st
                 raise ValueError("Saved rule scope differs from configured grid")
             active, _ = caps.scope(
                 spec["adapter"],
-                spec["execution"].get("rules", []),
+                saved_rules,
                 int(size),
                 checked["buckets"][bucket]["max"],
             )
             if active != cell["eligible"]:
                 raise ValueError("Saved rule scope differs from requested rules")
+    if execution_variant == "baseline":
+        del checked["candidate"]
     return checked
 
 
@@ -177,7 +193,7 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
     if document.get("execution", {}).get("version") == 2:
         result = deepcopy(document["execution"])
     else:
-        config = validate_plan(document, for_eval=False)
+        config = validate_plan(document, execution_variant=variant)
         result = {
             "version": 2,
             "variant": config[variant],
