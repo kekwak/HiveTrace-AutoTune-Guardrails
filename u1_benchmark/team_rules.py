@@ -697,8 +697,9 @@ class RuleAdapter:
             for batch in batches:
                 key = (len(batch), max(self.index(row)["total_tokens"] for row in batch))
                 shapes.setdefault(key, batch)
-            for batch in shapes.values():
-                self.request_batch(batch)
+            # Largest shapes first, so later CUDA graphs fit into blocks of the shared pool.
+            for key in sorted(shapes, key=lambda s: s[0] * s[1], reverse=True):
+                self.request_batch(shapes[key])
             if any("u4" in r["applied"] for r in self.observed.values()) and not self.compile_count:
                 raise ValueError("Requested compiled boundary did not execute")
             if any(

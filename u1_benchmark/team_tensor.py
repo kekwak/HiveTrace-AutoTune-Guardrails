@@ -29,6 +29,7 @@ class TensorPath:
         self.capture_seconds = 0.0
         self.graph_targets = set()
         self.graphs = {}
+        self.pool = self.stream = None
         self.preparing = True
         if graph_enabled and not compile_enabled:
             raise ValueError("U1 requires U4")
@@ -65,16 +66,20 @@ class TensorPath:
                 self.clear_graphs()
             started = time.monotonic()
             static = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in values.items()}
-            stream = torch.cuda.Stream()
+            # One pool for all graphs; its free blocks are reused only on the same capture stream.
+            pool, stream = self.pool, self.stream
+            if pool is None:
+                pool, stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 for _ in range(3):
                     self.forward(static)
             torch.cuda.current_stream().wait_stream(stream)
-            graph, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+            graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool, stream=stream):
                 output = self.forward(static)
             self.graphs[key] = (static, graph, output, pool)
+            self.pool, self.stream = pool, stream
             self.capture_count += 1
             self.capture_seconds += time.monotonic() - started
         static, graph, output, _pool = self.graphs[key]
@@ -90,6 +95,7 @@ class TensorPath:
 
             torch.cuda.synchronize()
             self.graphs.clear()
+        self.pool = self.stream = None
 
     def close(self):
         self.clear_graphs()
