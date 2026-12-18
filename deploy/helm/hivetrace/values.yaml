@@ -1,0 +1,21 @@
+image:
+  repository: hivetrace-serve
+  tag: cpu
+  digest: ""
+  pullPolicy: IfNotPresent
+replicas: 1
+port: 8000
+queueSize: 8
+requestTimeout: 30
+warmupText: The service is ready.
+offline: false
+plan:
+  configMap: ""
+  existingClaim: ""
+  filename: plan.json
+resources:
+  requests:
+    cpu: "1"
+    memory: 1Gi
+  limits:
+    memory: 4Gi

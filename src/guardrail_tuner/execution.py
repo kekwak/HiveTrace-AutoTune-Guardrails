@@ -2,12 +2,12 @@
 
 import json
 import platform
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
 from .model_tuning import TorchForwardRunner
 from .rules import RULES, RuledModel
+from .serving import serve_http
 
 OPTIMIZATIONS = {"sequence_classification": "batching", "generation": "kv_cache"}
 
@@ -83,6 +83,7 @@ class Inference:
             raise ValueError("Install the inference extra") from exc
 
         self.config = config
+        self.ruled: RuledModel | None = None
         device = config["device"]
         if device == "cuda" and not torch.cuda.is_available():
             raise ValueError("CUDA is unavailable")
@@ -121,7 +122,13 @@ class Inference:
         ruled = RuledModel(self.model, self.config["rules"], self.tokenizer.pad_token_id)
         if self.config["task"] == "sequence_classification":
             self.runner.model = ruled
+        self.ruled = ruled
         return ruled
+
+    def rule_report(self) -> dict[str, Any] | None:
+        if self.ruled is None:
+            return None
+        return {"applied": list(self.ruled.applied), "skipped": dict(self.ruled.skipped)}
 
     def predict(self, inputs: list[str]) -> list[dict[str, Any]]:
         import torch
@@ -154,66 +161,42 @@ class Inference:
         return outputs
 
 
+def load_inference(config: dict[str, Any]) -> Inference:
+    inference = Inference(config)
+    if config["rules"]:
+        inference.enable_rules()
+    return inference
+
+
 def run_inference(config: dict[str, Any], inputs: list[str]) -> dict[str, Any]:
     if not inputs or any(not text.strip() for text in inputs):
         raise ValueError("Provide non-empty text with --text or stdin")
-    inference = Inference(config)
-    result = {
+    inference = load_inference(config)
+    outputs = inference.predict(inputs)
+    rules = inference.rule_report()
+    return {
         "execution": {**config, "revision": inference.revision},
         "environment": inference.environment,
-    }
-    if not config["rules"]:
-        return {**result, "outputs": inference.predict(inputs)}
-    ruled = inference.enable_rules()
-    outputs = inference.predict(inputs)
-    return {
-        **result,
-        "rules": {"applied": ruled.applied, "skipped": ruled.skipped},
+        **({"rules": rules} if rules is not None else {}),
         "outputs": outputs,
     }
 
 
-def serve(config: dict[str, Any], port: int) -> None:
-    inference = Inference(config)
-    if config["rules"]:
-        inference.enable_rules()
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if self.path != "/infer" or not 0 < length <= 1_000_000:
-                    raise ValueError
-                body = json.loads(self.rfile.read(length))
-                inputs = body.get("inputs") if isinstance(body, dict) else None
-                if (
-                    not isinstance(inputs, list)
-                    or not 0 < len(inputs) <= 128
-                    or not all(isinstance(item, str) and item.strip() for item in inputs)
-                ):
-                    raise ValueError
-            except (ValueError, UnicodeError):
-                self.respond(400, {"error": "Expected POST /infer with a list of text inputs"})
-                return
-            try:
-                self.respond(200, {"outputs": inference.predict(inputs)})
-            except (RuntimeError, ValueError):
-                self.respond(500, {"error": "Inference failed"})
-
-        def respond(self, status: int, result: dict[str, Any]) -> None:
-            payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-    with HTTPServer(("127.0.0.1", port), Handler) as server:
-        print(f"Listening on http://127.0.0.1:{server.server_port}/infer", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+def serve(
+    config: dict[str, Any],
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    queue_size: int = 8,
+    timeout: float = 30,
+    warmup_text: str | None = None,
+) -> None:
+    _require_supported_runtime(config)
+    serve_http(
+        lambda: load_inference(config),
+        port,
+        host=host,
+        queue_size=queue_size,
+        timeout=timeout,
+        warmup_text=warmup_text,
+    )
