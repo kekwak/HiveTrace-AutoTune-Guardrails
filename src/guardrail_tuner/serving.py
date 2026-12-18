@@ -152,6 +152,7 @@ def create_app(
         raise ValueError("Warm-up text must not be empty")
 
     pending: OrderedDict[asyncio.Future[Any], tuple[list[Any], float, float]] = OrderedDict()
+    readers: set[asyncio.Task[list[Any]]] = set()
     wake_worker = asyncio.Event()
     stopping = False
     ready = False
@@ -160,6 +161,23 @@ def create_app(
     status_counts: Counter[int] = Counter()
     timed_count = 0
     queue_seconds = inference_seconds = 0.0
+
+    def drain(force: bool = False) -> None:
+        """Reject undispatched work; only a forced exit interrupts the active request."""
+        nonlocal ready, stopping
+        ready = False
+        stopping = True
+        wake_worker.set()
+        for reader in readers:
+            reader.cancel()
+        if force and app.state.active is not None:
+            active, _ = app.state.active
+            if not active.done():
+                active.set_result((503, {"error": "Inference unavailable"}))
+        while pending:
+            waiting, _ = pending.popitem(last=False)
+            if not waiting.done():
+                waiting.set_result((503, {"error": "Inference unavailable"}))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
@@ -170,16 +188,11 @@ def create_app(
         stop_by = 0.0
 
         def stop() -> None:
-            nonlocal ready, stopping, cleanup, stop_by
+            nonlocal cleanup, stop_by
             if cleanup is not None:
                 return
-            ready = False
-            stopping = True
             stop_by = time.monotonic() + SHUTDOWN_GRACE
-            while pending:
-                waiting, _ = pending.popitem(last=False)
-                if not waiting.done():
-                    waiting.set_result((503, {"error": "Inference unavailable"}))
+            drain()
             cleanup = control.stop(runtime)
 
         def rule_report() -> Any:
@@ -187,10 +200,10 @@ def create_app(
             return getter() if callable(getter) else None
 
         def refresh_health() -> None:
-            nonlocal failed, ready
+            nonlocal failed
             if ready and control.runner is not None and control.runner.process.poll() is not None:
-                ready = False
                 failed = True
+                stop()
 
         app.state.refresh_health = refresh_health
 
@@ -202,11 +215,15 @@ def create_app(
             return rule_report()
 
         async def consume() -> None:
-            nonlocal ready, failed, rules, timed_count, queue_seconds, inference_seconds
+            nonlocal failed, rules, timed_count, queue_seconds, inference_seconds
             while not stopping:
                 if not pending:
                     wake_worker.clear()
-                    await wake_worker.wait()
+                    # Reap an idle worker's group even without external health probes.
+                    try:
+                        await asyncio.wait_for(wake_worker.wait(), 1 if control.runner else None)
+                    except asyncio.TimeoutError:
+                        refresh_health()
                     continue
                 future, (inputs, enqueued, deadline) = pending.popitem(last=False)
                 if future.done():
@@ -215,13 +232,15 @@ def create_app(
                 if start >= deadline:
                     future.set_result((504, {"error": "Request deadline exceeded"}))
                     continue
-                if not ready:
+                if not ready or app.state.exit_requested:
                     future.set_result((503, {"error": "Inference unavailable"}))
                     continue
                 queue_seconds += start - enqueued
+                model_deadline = start + inference_timeout
+                app.state.active = (future, min(deadline, model_deadline))
                 try:
                     outputs, rules = await control.call(
-                        lambda: (runtime.predict(inputs), rule_report()), start + inference_timeout
+                        lambda: (runtime.predict(inputs), rule_report()), model_deadline
                     )
                     result = (200, {"outputs": outputs})
                 except WorkerDeadlineExceeded:
@@ -236,10 +255,11 @@ def create_app(
                         app.state.request_exit()
                     return
                 except Exception:
-                    ready = False
                     failed = True
+                    stop()
                     result = (500, {"error": "Inference failed"})
                 finally:
+                    app.state.active = None
                     inference_seconds += time.monotonic() - start
                     timed_count += 1
                 if not future.done():
@@ -284,6 +304,8 @@ def create_app(
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(_BoundedSend)
     app.state.failure = None
+    app.state.active = None
+    app.state.drain = drain
     app.state.startup = None
     app.state.exit_requested = False
     app.state.request_exit = lambda: None
@@ -311,19 +333,30 @@ def create_app(
 
     @app.post("/infer")
     async def infer(request: Request) -> JSONResponse:
-        if not ready:
+        if not ready or app.state.exit_requested:
             return respond(503, {"error": "Inference unavailable"})
         loop = asyncio.get_running_loop()
         deadline = time.monotonic() + timeout
+        reader = asyncio.create_task(read_inputs(request))
+        readers.add(reader)
         try:
-            inputs = await asyncio.wait_for(read_inputs(request), deadline - time.monotonic())
+            done, _ = await asyncio.wait([reader], timeout=deadline - time.monotonic())
+            if not done:
+                return respond(504, {"error": "Request deadline exceeded"})
+            if stopping and reader.cancelled():
+                return respond(503, {"error": "Inference unavailable"}, deadline)
+            inputs = reader.result()
         except InvalidInput:
             return respond(400, {"error": "Invalid inference request"}, deadline)
-        except asyncio.TimeoutError:
-            return respond(504, {"error": "Request deadline exceeded"})
+        finally:
+            readers.discard(reader)
+            if not reader.done():
+                reader.cancel()
+                with suppress(asyncio.CancelledError):
+                    await reader
         if time.monotonic() >= deadline:
             return respond(504, {"error": "Request deadline exceeded"})
-        if not ready:
+        if not ready or app.state.exit_requested:
             return respond(503, {"error": "Inference unavailable"})
         if len(pending) >= queue_size:
             return respond(503, {"error": "Inference queue is full"})
@@ -401,12 +434,27 @@ def serve_http(
     class InferenceServer(uvicorn.Server):
         def handle_exit(self, sig: int, frame: Any) -> None:
             super().handle_exit(sig, frame)
+            # A second Ctrl+C must break our wait, but Uvicorn's force_exit
+            # would also skip the lifespan shutdown that reaps the model.
+            force = self.force_exit
+            self.force_exit = False
             # Uvicorn checks should_exit only after lifespan startup returns.
             # Cancel the load task, never the lifespan that reaps its process.
             app.state.exit_requested = True
             startup = app.state.startup
             if startup is not None:
                 startup.get_loop().call_soon_threadsafe(startup.cancel)
+            else:
+                asyncio.get_running_loop().call_soon_threadsafe(app.state.drain, force)
+
+        async def shutdown(self, sockets: Any = None) -> None:
+            app.state.drain()
+            # Uvicorn's send grace starts only after the active request settles.
+            # A fatal timeout resolves its future immediately, even during SIGTERM.
+            if app.state.active is not None:
+                future, deadline = app.state.active
+                await asyncio.wait([future], timeout=max(0, deadline - time.monotonic()))
+            await super().shutdown(sockets=sockets)
 
     server = InferenceServer(
         uvicorn.Config(

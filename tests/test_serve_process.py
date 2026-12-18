@@ -36,9 +36,8 @@ def record(kind, **fields):
     with (root / "events.jsonl").open("a") as stream:
         stream.write(json.dumps(event) + "\n")
 
-def hang():
-    signal.signal(signal.SIGTERM, lambda *_: record("term"))
-    child = subprocess.Popen([sys.executable, "-S", "-c", """
+def spawn_descendant():
+    subprocess.Popen([sys.executable, "-S", "-c", """
     + repr("""
 import json
 import os
@@ -53,6 +52,10 @@ while True:
     time.sleep(1)
 """)
     + r""", str(root / "events.jsonl")])
+
+def hang():
+    signal.signal(signal.SIGTERM, lambda *_: record("term"))
+    spawn_descendant()
     while True:
         time.sleep(1)
 
@@ -61,6 +64,8 @@ class Runtime:
         record("predict", inputs=inputs)
         if inputs == ["hang"]:
             hang()
+        if inputs == ["slow"]:
+            time.sleep(7)
         if inputs == ["large"]:
             return [{"text": "a" * (4 * 1024 * 1024 + 1)}]
         return [{"label": "OK", "logits": [1.0, 0.0]} for _ in inputs]
@@ -76,6 +81,8 @@ def load(config):
     record("load")
     if os.environ["GT_PROCESS_MODE"] == "load_hang":
         hang()
+    if os.environ["GT_PROCESS_MODE"] == "idle_child":
+        spawn_descendant()
     return Runtime()
 
 """
@@ -392,11 +399,16 @@ def test_packaged_worker_keeps_large_outputs(tmp_path, family):
 
 
 def test_idle_worker_exit_is_visible_on_probes(tmp_path):
-    with _serve(tmp_path) as server:
+    with _serve(tmp_path, mode="idle_child") as server:
         server.wait_for(server.ready)
+        server.wait_event("descendant")
         loaded = next(event for event in server.events() if event["kind"] == "load")
+        descendant = next(event for event in server.events() if event["kind"] == "descendant")
+        assert _running(descendant["pid"])
         os.kill(loaded["pid"], signal.SIGKILL)
-        server.wait_for(lambda: server.request("/livez")[0] == 503)
+        # No probe or supervisor intervention should be needed to reap the group.
+        server.wait_for(lambda: not _running(descendant["pid"]), seconds=5)
+        assert server.request("/livez")[0] == 503
         assert server.request("/readyz")[0] == 503
         assert server.request("/infer", ["should not run"])[0] == 503
         server.assert_single_load()
@@ -404,6 +416,72 @@ def test_idle_worker_exit_is_visible_on_probes(tmp_path):
         server.process.terminate()
         server.process.wait(timeout=10)
         server.assert_children_stopped(deadline)
+
+
+def test_sigterm_drains_only_dispatched_request(tmp_path):
+    with _serve(tmp_path, http_timeout=30, inference_timeout=30) as server:
+        server.wait_for(server.ready)
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            active = clients.submit(server.request, "/infer", ["slow"])
+            server.wait_event("predict")
+            queued = clients.submit(server.request, "/infer", ["queued"])
+            server.wait_for(
+                lambda: "guardrail_inference_queue_depth 1" in server.request("/metrics")[1]
+            )
+            deadline = time.monotonic() + 12
+            server.process.terminate()
+            assert queued.result(timeout=3)[0] == 503
+            assert active.result(timeout=10)[0] == 200
+        server.process.wait(timeout=deadline - time.monotonic())
+        server.assert_children_stopped(deadline)
+        assert [e["inputs"] for e in server.events() if e["kind"] == "predict"] == [["slow"]]
+
+
+def test_second_interrupt_ends_drain_and_reaps_hung_worker(tmp_path):
+    with _serve(tmp_path, http_timeout=60, inference_timeout=60) as server:
+        server.wait_for(server.ready)
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            active = clients.submit(server.request, "/infer", ["hang"])
+            server.wait_event("descendant")
+            queued = clients.submit(server.request, "/infer", ["queued"])
+            server.wait_for(
+                lambda: "guardrail_inference_queue_depth 1" in server.request("/metrics")[1]
+            )
+            server.process.send_signal(signal.SIGINT)
+            assert queued.result(timeout=3)[0] == 503
+            # Let Uvicorn enter shutdown after its next 100 ms main-loop tick.
+            time.sleep(0.3)
+            assert not active.done()
+            deadline = time.monotonic() + 10
+            server.process.send_signal(signal.SIGINT)
+            assert active.result(timeout=3)[0] == 503
+        server.process.wait(timeout=deadline - time.monotonic())
+        server.assert_children_stopped(deadline)
+
+
+@pytest.mark.parametrize("sigterm", [False, True])
+def test_shutdown_rejects_unfinished_upload_and_preserves_fatal_deadline(tmp_path, sigterm):
+    with _serve(tmp_path, http_timeout=60, inference_timeout=2) as server:
+        server.wait_for(server.ready)
+        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as upload:
+            upload.sendall(
+                b"POST /infer HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n"
+                b"Expect: 100-continue\r\n\r\n"
+            )
+            with upload.makefile("rb") as response, ThreadPoolExecutor(1) as clients:
+                assert response.readline().startswith(b"HTTP/1.1 100 ")
+                assert response.readline() == b"\r\n"
+                active = clients.submit(server.request, "/infer", ["hang"])
+                server.wait_event("descendant")
+                dispatched = next(e["at"] for e in server.events() if e["kind"] == "predict")
+                if sigterm:
+                    server.process.terminate()
+                assert response.readline().startswith(b"HTTP/1.1 503 ")
+                assert active.result(timeout=5)[0] == 504
+        deadline = dispatched + 2 + 10
+        server.wait_failed_exit(deadline)
+        server.assert_children_stopped(deadline)
+        assert any(event["kind"] == "term" for event in server.events())
 
 
 @pytest.mark.parametrize("disconnect", [False, True])

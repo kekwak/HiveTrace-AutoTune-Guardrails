@@ -199,7 +199,7 @@ def main() -> int:
         "--load-timeout",
         type=float,
         default=600,
-        help="Startup deadline in seconds including optional warmup",
+        help="Model loading deadline in seconds including warmup, excluding DNS and port binding",
     )
     api.add_argument("--warmup-text", help="Run one text input before accepting requests")
     api.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
