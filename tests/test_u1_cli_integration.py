@@ -490,6 +490,7 @@ def test_serve_loads_once_and_releases_runtime(monkeypatch):
 
     def serve(load_runtime, port, **kwargs):
         assert port == 0
+        assert kwargs.pop("host") == "127.0.0.1"
         app = create_app(load_runtime, **kwargs)
 
         async def exercise():
@@ -513,6 +514,7 @@ def test_serve_loads_once_and_releases_runtime(monkeypatch):
     monkeypatch.setattr(u1_bridge, "serve_http", serve)
     config = {"variant": {"adapter": "fixture"}}
     u1_bridge.serve_native(config, 0)
-    load.assert_called_once_with(config)
+    load.assert_called_once()
+    assert load.call_args.args[0] == config
     assert runtime.predict.call_count == 2
     runtime.close.assert_called_once()

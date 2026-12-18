@@ -7,6 +7,7 @@ metadata:
   name: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.replicas }}
+  progressDeadlineSeconds: {{ add (int (ceil (float64 .Values.loadTimeout))) 60 }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name | quote }}
@@ -39,6 +40,10 @@ spec:
             - {{ .Values.queueSize | quote }}
             - --timeout
             - {{ .Values.requestTimeout | quote }}
+            - --inference-timeout
+            - {{ .Values.inferenceTimeout | quote }}
+            - --load-timeout
+            - {{ .Values.loadTimeout | quote }}
             {{- with .Values.warmupText }}
             - --warmup-text
             - {{ . | quote }}
@@ -61,7 +66,7 @@ spec:
               path: /readyz
               port: http
             periodSeconds: 5
-            failureThreshold: 60
+            failureThreshold: {{ add (int (ceil (divf (float64 .Values.loadTimeout) 5))) 2 }}
           readinessProbe:
             httpGet:
               path: /readyz

@@ -1,0 +1,431 @@
+"""Loopback tests of the real CLI and its disposable inference process."""
+
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("uvicorn")
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+
+
+_RUNTIME = (
+    r"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+root = Path(os.environ["GT_PROCESS_FIXTURE"])
+
+def record(kind, **fields):
+    event = dict(kind=kind, pid=os.getpid(), pgid=os.getpgrp(), at=time.monotonic(), **fields)
+    with (root / "events.jsonl").open("a") as stream:
+        stream.write(json.dumps(event) + "\n")
+
+def hang():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen([sys.executable, "-S", "-c", """
+    + repr("""
+import json
+import os
+import signal
+import sys
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], "a") as stream:
+    stream.write(json.dumps(dict(kind="descendant", pid=os.getpid(),
+                               pgid=os.getpgrp(), at=time.monotonic())) + "\\n")
+while True:
+    time.sleep(1)
+""")
+    + r""", str(root / "events.jsonl")])
+    while True:
+        time.sleep(1)
+
+class Runtime:
+    def predict(self, inputs):
+        record("predict", inputs=inputs)
+        if inputs == ["hang"]:
+            hang()
+        if inputs == ["large"]:
+            return [{"text": "a" * (4 * 1024 * 1024 + 1)}]
+        return [{"label": "OK", "logits": [1.0, 0.0]} for _ in inputs]
+
+    def rule_report(self):
+        return {"applied": ["c8"], "skipped": {}}
+
+    def close(self):
+        record("close")
+
+def load(config):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    record("load")
+    if os.environ["GT_PROCESS_MODE"] == "load_hang":
+        hang()
+    return Runtime()
+
+"""
+)
+
+_SITECUSTOMIZE = (
+    _RUNTIME
+    + """
+import guardrail_tuner.execution as execution
+import guardrail_tuner.exported_classifier as exported
+execution.load_inference = load
+exported.ExportedClassifier = load
+"""
+)
+
+
+def _v2_config(fixture, family):
+    if family == "export":
+        return {
+            "version": 2,
+            "batch_size": 1,
+            "variant": {
+                "adapter": "exported_sequence_classification",
+                "weights": {"path": "model"},
+                "tokenizer": {"path": "model"},
+                "execution": {"runtime": "pytorch", "device": "cpu"},
+            },
+        }
+    # Replace only the locked interpreter with a CPU fixture speaking native JSONL.
+    interpreter = fixture / "venv/bin/python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text(
+        f"#!{sys.executable}\n"
+        + _RUNTIME
+        + """
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["operation"] == "load":
+        runtime = load({})
+        answer = {"status": "ready"}
+    else:
+        answer = {"status": "passed", "outputs": runtime.predict(req["inputs"])}
+    answer["metadata"] = {"team_rules": runtime.rule_report()}
+    print(json.dumps(answer), flush=True)
+"""
+    )
+    interpreter.chmod(0o700)
+    preset = Path(__file__).resolve().parents[1] / "configs/v4/koala.json"
+    return {
+        "version": 2,
+        "batch_size": 1,
+        "environment": str(fixture),
+        "timeout_seconds": 36000,
+        "variant": json.loads(preset.read_text())["baseline"],
+    }
+
+
+class Server:
+    def __init__(self, process, port, root):
+        self.process = process
+        self.port = port
+        self.root = root
+
+    def events(self):
+        path = self.root / "events.jsonl"
+        if not path.exists():
+            return []
+        # Ignore a last record while the child is still writing it.
+        return [
+            json.loads(line)
+            for line in path.read_text().splitlines(keepends=True)
+            if line.endswith("\n")
+        ]
+
+    def request(self, path, inputs=None, timeout=12):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            body = json.dumps({"inputs": inputs}) if inputs is not None else None
+            connection.request(
+                "POST" if inputs is not None else "GET",
+                path,
+                body,
+                {"Content-Type": "application/json"} if body is not None else {},
+            )
+            response = connection.getresponse()
+            return response.status, response.read().decode()
+        finally:
+            connection.close()
+
+    def wait_for(self, predicate, seconds=10):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            if self.process.poll() is not None:
+                pytest.fail(f"serve exited early ({self.process.returncode})")
+            time.sleep(0.02)
+        pytest.fail("timed out waiting for serve fixture")
+
+    def wait_event(self, kind):
+        self.wait_for(lambda: any(event["kind"] == kind for event in self.events()))
+
+    def ready(self):
+        try:
+            return self.request("/readyz", timeout=0.3)[0] == 200
+        except (OSError, http.client.HTTPException):
+            return False
+
+    def wait_failed_exit(self, deadline):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "fatal shutdown exceeded its external deadline"
+        try:
+            code = self.process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pytest.fail("serve did not exit within the fatal shutdown bound")
+        assert code != 0, "fatal inference deadline must produce a nonzero CLI exit"
+
+    def assert_single_load(self):
+        loads = [event for event in self.events() if event["kind"] == "load"]
+        assert len(loads) == 1, "serve must never reload or retry the model"
+        assert loads[0]["pid"] != self.process.pid, "model loaded in the HTTP process"
+
+    def assert_children_stopped(self):
+        pids = {event["pid"] for event in self.events() if event["kind"] in ("load", "descendant")}
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if not any(_running(pid) for pid in pids):
+                return
+            time.sleep(0.02)
+        pytest.fail("inference process or TERM-ignoring descendant survived server exit")
+
+
+def _running(pid):
+    # A reparented zombie is terminated, even if init has not reaped it yet.
+    result = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        timeout=2,
+    )
+    return bool(result.stdout.strip()) and not result.stdout.lstrip().startswith("Z")
+
+
+@contextmanager
+def _serve(
+    tmp_path,
+    *,
+    http_timeout=8,
+    inference_timeout=2,
+    load_timeout=5,
+    mode="normal",
+    warmup=None,
+    family="legacy",
+):
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    (fixture / "sitecustomize.py").write_text(_SITECUSTOMIZE)
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"architectures": ["FixtureClassifier"]}))
+    config = tmp_path / "plan.json"
+    spec = {
+        "version": 1,
+        "model": str(model),
+        "revision": None,
+        "architecture": "FixtureClassifier",
+        "runtime": "transformers",
+        "task": "sequence_classification",
+        "optimization": "batching",
+        "device": "cpu",
+        "max_length": 16,
+        "max_new_tokens": 1,
+        "batch_size": 1,
+        "rules": [],
+    }
+    if family != "legacy":
+        spec = _v2_config(fixture, family)
+    config.write_text(json.dumps({"execution": spec}))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    source = Path(__file__).resolve().parents[1] / "src"
+    env = {
+        **os.environ,
+        "GT_PROCESS_FIXTURE": str(fixture),
+        "GT_PROCESS_MODE": mode,
+        "PYTHONPATH": os.pathsep.join(
+            (str(fixture), str(source), os.environ.get("PYTHONPATH", ""))
+        ),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "CUDA_VISIBLE_DEVICES": "",
+    }
+    command = [
+        sys.executable,
+        "-m",
+        "guardrail_tuner",
+        "serve",
+        "--config",
+        str(config),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--queue-size",
+        "2",
+        "--timeout",
+        str(http_timeout),
+        "--inference-timeout",
+        str(inference_timeout),
+        "--load-timeout",
+        str(load_timeout),
+    ]
+    if warmup is not None:
+        command.extend(("--warmup-text", warmup))
+    with (tmp_path / "serve.log").open("wb") as log:
+        process = subprocess.Popen(
+            command,
+            cwd=tmp_path,
+            env=env,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+        server = Server(process, port, fixture)
+        try:
+            yield server
+        finally:
+            # Workers can create a separate session, so clean their recorded groups too.
+            groups = {process.pid} | {event["pgid"] for event in server.events()}
+            for group in groups - {os.getpgrp()}:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("family", ["legacy", "export", "native"])
+def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, family):
+    with _serve(tmp_path, warmup="warmup", family=family) as server:
+        server.wait_for(server.ready)
+        assert json.loads(server.request("/readyz")[1])["rules"]["applied"] == ["c8"]
+        assert server.request("/livez")[0] == 200
+        for text in ("first", "second"):
+            status, body = server.request("/infer", [text])
+            assert status == 200
+            assert json.loads(body) == {"outputs": [{"label": "OK", "logits": [1.0, 0.0]}]}
+        server.assert_single_load()
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            active = clients.submit(server.request, "/infer", ["hang"])
+            server.wait_event("descendant")
+            dispatched = next(
+                event["at"]
+                for event in server.events()
+                if event["kind"] == "predict" and event["inputs"] == ["hang"]
+            )
+            queued = clients.submit(server.request, "/infer", ["queued"])
+            server.wait_for(
+                lambda: (
+                    "guardrail_inference_queue_depth 1"
+                    in server.request("/metrics", timeout=0.3)[1]
+                ),
+                seconds=1,
+            )
+            assert active.result(timeout=10)[0] == 504
+            assert queued.result(timeout=10)[0] == 503
+        for path, field in (("/readyz", "ready"), ("/livez", "live")):
+            try:
+                status, body = server.request(path, timeout=0.3)
+            except (OSError, http.client.HTTPException):
+                continue  # The listener may already have stopped after sending the errors.
+            assert status == 503
+            assert json.loads(body)[field] is False
+        server.wait_failed_exit(dispatched + 2 + 10)
+        assert "Inference deadline exceeded" in (tmp_path / "serve.log").read_text()
+        server.assert_single_load()
+        assert [event["inputs"] for event in server.events() if event["kind"] == "predict"] == [
+            ["warmup"],
+            ["first"],
+            ["second"],
+            ["hang"],
+        ]
+        server.assert_children_stopped()
+
+
+@pytest.mark.parametrize("family", ["legacy", "export"])
+def test_packaged_worker_keeps_large_outputs(tmp_path, family):
+    with _serve(tmp_path, family=family) as server:
+        server.wait_for(server.ready)
+        status, body = server.request("/infer", ["large"])
+        assert status == 200
+        assert len(json.loads(body)["outputs"][0]["text"]) > 4 * 1024 * 1024
+        server.assert_single_load()
+        server.process.terminate()
+        server.process.wait(timeout=10)
+        server.assert_children_stopped()
+
+
+def test_idle_worker_exit_is_visible_on_probes(tmp_path):
+    with _serve(tmp_path) as server:
+        server.wait_for(server.ready)
+        loaded = next(event for event in server.events() if event["kind"] == "load")
+        os.kill(loaded["pid"], signal.SIGKILL)
+        server.wait_for(lambda: server.request("/livez")[0] == 503)
+        assert server.request("/readyz")[0] == 503
+        assert server.request("/infer", ["should not run"])[0] == 503
+        server.assert_single_load()
+        server.process.terminate()
+        server.process.wait(timeout=10)
+        server.assert_children_stopped()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(tmp_path, disconnect):
+    with _serve(tmp_path, http_timeout=0.5, inference_timeout=3) as server:
+        server.wait_for(server.ready)
+        if disconnect:
+            connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
+            try:
+                connection.request("POST", "/infer", json.dumps({"inputs": ["hang"]}))
+                server.wait_event("descendant")
+            finally:
+                connection.close()
+        else:
+            status, _ = server.request("/infer", ["hang"])
+            assert status == 504
+        server.wait_event("descendant")
+        dispatched = next(event["at"] for event in server.events() if event["kind"] == "predict")
+        assert time.monotonic() < dispatched + 3
+        assert server.process.poll() is None
+        assert server.request("/readyz")[0] == 200
+        assert server.request("/livez")[0] == 200
+        server.wait_failed_exit(dispatched + 3 + 10)
+        server.assert_single_load()
+        server.assert_children_stopped()
+
+
+@pytest.mark.parametrize("family", ["legacy", "native"])
+@pytest.mark.parametrize("mode,warmup", [("load_hang", None), ("normal", "hang")])
+def test_serve_startup_deadline_includes_loading_and_warmup(tmp_path, mode, warmup, family):
+    with _serve(
+        tmp_path, mode=mode, warmup=warmup, load_timeout=2, family=family, inference_timeout=30
+    ) as server:
+        server.wait_event("descendant")
+        loaded = next(event["at"] for event in server.events() if event["kind"] == "load")
+        assert not server.ready()
+        server.wait_failed_exit(loaded + 2 + 10)
+        server.assert_single_load()
+        server.assert_children_stopped()
+        predictions = [event["inputs"] for event in server.events() if event["kind"] == "predict"]
+        assert predictions == ([] if mode == "load_hang" else [["hang"]])

@@ -13,7 +13,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from .jsonl_process import PersistentJSONLRunner, drain_diagnostics
+from .jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded, drain_diagnostics
+from .serve_process import LocalInference, WorkerControl
 from .serving import serve_http
 
 
@@ -368,7 +369,7 @@ def evaluate(path: str, output: str, baseline_ref: str | None) -> dict[str, Any]
 
 
 class NativeInference:
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], control: WorkerControl | None = None) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-")
         self.runner: PersistentJSONLRunner | None = None
         self.diagnostics: list[dict[str, Any]] = []
@@ -384,14 +385,19 @@ class NativeInference:
                     "--config",
                     str(path),
                 ],
-                config["timeout_seconds"],
+                config["timeout_seconds"] if control is None else 0,
                 env=module("process").child_environment(),
                 diagnostic_sink=self.diagnostics.append,
             )
+            if control is not None:
+                control.attach(self.runner)
             ready = self.runner.run({"operation": "load"})
             if ready.get("status") != "ready":
                 raise module("cli_events").NativeFailure(ready.get("diagnostic", {}))
             self.metadata = ready.get("metadata", {})
+        except WorkerDeadlineExceeded:
+            # The HTTP supervisor must be notified before transport cleanup.
+            raise
         except BaseException as error:
             try:
                 self.close()
@@ -476,22 +482,28 @@ def serve_native(
     host: str = "127.0.0.1",
     queue_size: int = 8,
     timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
     warmup_text: str | None = None,
 ) -> None:
     serve_http(
-        lambda: load_native(config),
+        lambda control: load_native(config, control),
         port,
         allow_messages=config["variant"]["adapter"] != "exported_sequence_classification",
         host=host,
         queue_size=queue_size,
         timeout=timeout,
+        inference_timeout=inference_timeout,
+        load_timeout=load_timeout,
         warmup_text=warmup_text,
     )
 
 
-def load_native(config: dict[str, Any]) -> Any:
+def load_native(config: dict[str, Any], control: WorkerControl | None = None) -> Any:
     if config["variant"]["adapter"] == "exported_sequence_classification":
+        if control is not None:
+            return LocalInference(config, control)
         from .exported_classifier import ExportedClassifier
 
         return ExportedClassifier(config)
-    return NativeInference(config)
+    return NativeInference(config, control)

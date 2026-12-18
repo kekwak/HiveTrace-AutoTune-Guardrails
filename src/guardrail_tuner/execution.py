@@ -7,6 +7,7 @@ from typing import Any
 
 from .model_tuning import TorchForwardRunner
 from .rules import RULES, RuledModel
+from .serve_process import LocalInference
 from .serving import serve_http
 
 OPTIMIZATIONS = {"sequence_classification": "batching", "generation": "kv_cache"}
@@ -189,14 +190,18 @@ def serve(
     host: str = "127.0.0.1",
     queue_size: int = 8,
     timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
     warmup_text: str | None = None,
 ) -> None:
     _require_supported_runtime(config)
     serve_http(
-        lambda: load_inference(config),
+        lambda control: LocalInference(config, control),
         port,
         host=host,
         queue_size=queue_size,
         timeout=timeout,
+        inference_timeout=inference_timeout,
+        load_timeout=load_timeout,
         warmup_text=warmup_text,
     )

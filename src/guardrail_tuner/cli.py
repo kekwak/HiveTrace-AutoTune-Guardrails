@@ -16,6 +16,7 @@ from .manifest import Recorder, write_manifest
 from .model_tuning import tune_model
 from .optimize import optimize
 from .rules import rule_features, select_rules
+from .serving import ServeError
 from .workload import DEFAULT_BATCH_SIZES, DEFAULT_BUCKETS, Workload
 
 
@@ -188,6 +189,18 @@ def main() -> int:
     api.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     api.add_argument("--queue-size", type=int, default=8, help="Maximum waiting inference requests")
     api.add_argument("--timeout", type=float, default=30, help="HTTP request deadline in seconds")
+    api.add_argument(
+        "--inference-timeout",
+        type=float,
+        default=30,
+        help="Worker deadline in seconds from dispatch; expiry stops serve",
+    )
+    api.add_argument(
+        "--load-timeout",
+        type=float,
+        default=600,
+        help="Startup deadline in seconds including optional warmup",
+    )
     api.add_argument("--warmup-text", help="Run one text input before accepting requests")
     api.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
     datasets_parser = commands.add_parser(
@@ -351,6 +364,8 @@ def main() -> int:
                         queue_size=args.queue_size,
                         host=args.host,
                         timeout=args.timeout,
+                        inference_timeout=args.inference_timeout,
+                        load_timeout=args.load_timeout,
                         warmup_text=args.warmup_text,
                     )
                 else:
@@ -380,6 +395,8 @@ def main() -> int:
                 queue_size=args.queue_size,
                 host=args.host,
                 timeout=args.timeout,
+                inference_timeout=args.inference_timeout,
+                load_timeout=args.load_timeout,
                 warmup_text=args.warmup_text,
             )
             return 0
@@ -562,6 +579,8 @@ def main() -> int:
             else:
                 result["run_manifest"] = manifest
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, KeyboardInterrupt) as exc:
+        if isinstance(exc, ServeError):
+            parser.exit(1, f"guardrail-tuner: {exc}\n")
         if native_command:
             from .u1_bridge import module
 

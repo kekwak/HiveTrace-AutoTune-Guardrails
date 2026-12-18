@@ -12,6 +12,12 @@ services:
     command:
       - --config
       - /plans/plan.json
+      - --timeout
+      - "${HIVETRACE_REQUEST_TIMEOUT:-30}"
+      - --inference-timeout
+      - "${HIVETRACE_INFERENCE_TIMEOUT:-30}"
+      - --load-timeout
+      - "${HIVETRACE_LOAD_TIMEOUT:-600}"
       - --warmup-text
       - The service is ready.
     healthcheck:
@@ -19,7 +25,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
-      start_period: 2m
+      start_period: "${HIVETRACE_START_PERIOD:-610s}"
     stop_grace_period: 45s
 volumes:
   model-cache:

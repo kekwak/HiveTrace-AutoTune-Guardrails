@@ -6,6 +6,7 @@ import queue
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from typing import IO, Any
 
@@ -32,6 +33,10 @@ def drain_diagnostics(stream: IO[str], sink: Callable[[dict[str, Any]], None]) -
         return
 
 
+class WorkerDeadlineExceeded(TimeoutError):
+    """Serve must report the timeout before waiting for the child to exit."""
+
+
 class PersistentJSONLRunner:
     def __init__(
         self,
@@ -40,8 +45,11 @@ class PersistentJSONLRunner:
         *,
         env: dict[str, str] | None = None,
         diagnostic_sink: Callable[[dict[str, Any]], None] | None = None,
+        response_limit: int | None = 4 * 1024 * 1024,
     ) -> None:
         self.timeout = timeout
+        self.response_limit = response_limit
+        self.deadline: float | None = None
         self.closed = False
         self.diagnostic_sink = diagnostic_sink
         self.stderr_thread: threading.Thread | None = None
@@ -95,11 +103,12 @@ class PersistentJSONLRunner:
             try:
                 self.process.stdin.write(request)
                 self.process.stdin.flush()
-                line = self.process.stdout.readline(4 * 1024 * 1024 + 1)
+                limit = self.response_limit
+                line = self.process.stdout.readline(-1 if limit is None else limit + 1)
                 if not line:
                     self.responses.put(("error", "Runner closed stdout before responding"))
                     return
-                if len(line) > 4 * 1024 * 1024 or not line.endswith("\n"):
+                if (limit is not None and len(line) > limit) or not line.endswith("\n"):
                     self.responses.put(
                         ("error", "Runner response exceeds line limit or lacks newline")
                     )
@@ -114,11 +123,19 @@ class PersistentJSONLRunner:
             self._diagnostic("worker_exit")
             raise ValueError(f"Runner exited with status {self.process.returncode}")
         try:
-            self.requests.put_nowait(json.dumps(row, allow_nan=False) + "\n")
-            status, line = self.responses.get(timeout=self.timeout)
+            request = json.dumps(row, allow_nan=False) + "\n"
+            remaining = self.timeout
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WorkerDeadlineExceeded
+            self.requests.put_nowait(request)
+            status, line = self.responses.get(timeout=min(remaining, threading.TIMEOUT_MAX))
         except queue.Full as exc:
             raise ValueError("Runner already has a pending request") from exc
         except queue.Empty as exc:
+            if self.deadline is not None:
+                raise WorkerDeadlineExceeded from exc
             self._diagnostic("timeout")
             self.close()
             raise ValueError("Runner failed: TimeoutExpired") from exc
@@ -145,7 +162,10 @@ class PersistentJSONLRunner:
                 self.process.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 self._stop(force=True)
-                self.process.wait()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self._diagnostic("worker_exit")
         if os.name == "posix":
             self._stop(force=True)
         try:

@@ -3,18 +3,83 @@
 import asyncio
 import json
 import math
+import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
+
+from .jsonl_process import WorkerDeadlineExceeded
+from .serve_process import WorkerControl
 
 MAX_BODY_BYTES = 1_000_000
 MAX_INPUTS = 128
+SEND_GRACE = 5
+SHUTDOWN_GRACE = 10
+
+
+def _http_protocol() -> type[asyncio.Protocol]:
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    class BoundedH11Protocol(H11Protocol):
+        # A pipelined response can block before ASGI response.start. In that
+        # case Uvicorn's own error response would wait on the same paused socket.
+        _abort: asyncio.TimerHandle | None = None
+
+        def pause_writing(self) -> None:
+            super().pause_writing()
+            if self._abort is None:
+                self._abort = self.loop.call_later(SEND_GRACE, self.transport.abort)
+
+        def resume_writing(self) -> None:
+            self._cancel_abort()
+            super().resume_writing()
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            self._cancel_abort()
+            super().connection_lost(exc)
+
+        def _cancel_abort(self) -> None:
+            if self._abort is not None:
+                self._abort.cancel()
+                self._abort = None
+
+    return BoundedH11Protocol
+
+
+class _BoundedSend:
+    """Bound ASGI backpressure, not downstream delivery or header reception."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        deadline = None
+
+        async def bounded(message: Any) -> None:
+            nonlocal deadline
+            if deadline is None:
+                deadline = time.monotonic() + SEND_GRACE
+            await asyncio.wait_for(send(message), deadline - time.monotonic())
+
+        try:
+            await self.app(scope, receive, bounded)
+        except asyncio.TimeoutError:
+            if deadline is None:
+                raise
+            # Do not try to send another response on a blocked connection.
+            return
 
 
 class InvalidInput(ValueError):
     pass
+
+
+class ServeError(ValueError):
+    """Public server diagnostic, never derived from model output or request data."""
 
 
 def _valid_messages(value: Any) -> bool:
@@ -58,11 +123,13 @@ def parse_inputs(body: Any, allow_messages: bool) -> list[Any]:
 
 
 def create_app(
-    load: Callable[[], Any],
+    load: Callable[[WorkerControl], Any],
     *,
     allow_messages: bool = False,
     queue_size: int = 8,
     timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
     warmup_text: str | None = None,
 ) -> Any:
     try:
@@ -74,8 +141,13 @@ def create_app(
 
     if queue_size < 1:
         raise ValueError("Queue size must be positive")
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("Request timeout must be a positive finite number")
+    for name, value in (
+        ("Request", timeout),
+        ("Inference", inference_timeout),
+        ("Load", load_timeout),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            raise ServeError(f"{name} timeout must be a positive finite number")
     if warmup_text is not None and not warmup_text.strip():
         raise ValueError("Warm-up text must not be empty")
 
@@ -90,19 +162,48 @@ def create_app(
     queue_seconds = inference_seconds = 0.0
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> Any:
+    async def lifespan(app: FastAPI) -> Any:
         nonlocal ready, failed, rules, timed_count, queue_seconds, inference_seconds, stopping
-        loop = asyncio.get_running_loop()
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guardrail-inference")
-        runtime = None
+        control = WorkerControl()
+        runtime: Any = None
+        cleanup: asyncio.Future[None] | None = None
+        stop_by = 0.0
+
+        def stop() -> None:
+            nonlocal ready, stopping, cleanup, stop_by
+            if cleanup is not None:
+                return
+            ready = False
+            stopping = True
+            stop_by = time.monotonic() + SHUTDOWN_GRACE
+            while pending:
+                waiting, _ = pending.popitem(last=False)
+                if not waiting.done():
+                    waiting.set_result((503, {"error": "Inference unavailable"}))
+            cleanup = control.stop(runtime)
 
         def rule_report() -> Any:
             getter = getattr(runtime, "rule_report", None)
             return getter() if callable(getter) else None
 
-        async def consume(predict: Callable[[list[Any]], Any]) -> None:
+        def refresh_health() -> None:
+            nonlocal failed, ready
+            if ready and control.runner is not None and control.runner.process.poll() is not None:
+                ready = False
+                failed = True
+
+        app.state.refresh_health = refresh_health
+
+        def initialize() -> Any:
+            nonlocal runtime
+            runtime = load(control)
+            if warmup_text is not None:
+                runtime.predict([warmup_text])
+            return rule_report()
+
+        async def consume() -> None:
             nonlocal ready, failed, rules, timed_count, queue_seconds, inference_seconds
-            while pending or not stopping:
+            while not stopping:
                 if not pending:
                     wake_worker.clear()
                     await wake_worker.wait()
@@ -110,24 +211,34 @@ def create_app(
                 future, (inputs, enqueued, deadline) = pending.popitem(last=False)
                 if future.done():
                     continue
-                if loop.time() >= deadline:
+                start = time.monotonic()
+                if start >= deadline:
                     future.set_result((504, {"error": "Request deadline exceeded"}))
                     continue
                 if not ready:
                     future.set_result((503, {"error": "Inference unavailable"}))
                     continue
-                start = loop.time()
                 queue_seconds += start - enqueued
                 try:
-                    outputs = await loop.run_in_executor(executor, predict, inputs)
-                    rules = await loop.run_in_executor(executor, rule_report)
+                    outputs, rules = await control.call(
+                        lambda: (runtime.predict(inputs), rule_report()), start + inference_timeout
+                    )
                     result = (200, {"outputs": outputs})
+                except WorkerDeadlineExceeded:
+                    failed = True
+                    if not future.done():
+                        future.set_result((504, {"error": "Inference deadline exceeded"}))
+                    # A cancelled/expired HTTP future does not cancel model supervision.
+                    stop()
+                    app.state.failure = "Inference deadline exceeded"
+                    app.state.request_exit()
+                    return
                 except Exception:
                     ready = False
                     failed = True
                     result = (500, {"error": "Inference failed"})
                 finally:
-                    inference_seconds += loop.time() - start
+                    inference_seconds += time.monotonic() - start
                     timed_count += 1
                 if not future.done():
                     future.set_result(result)
@@ -135,31 +246,34 @@ def create_app(
         worker = None
         try:
             try:
-                runtime = await loop.run_in_executor(executor, load)
-                if warmup_text is not None:
-                    await loop.run_in_executor(executor, runtime.predict, [warmup_text])
-                rules = await loop.run_in_executor(executor, rule_report)
+                rules = await control.call(initialize, time.monotonic() + load_timeout)
+            except WorkerDeadlineExceeded:
+                app.state.failure = "Model startup deadline exceeded"
+                raise RuntimeError(app.state.failure) from None
             except Exception:
-                raise RuntimeError("Inference runtime failed to initialize") from None
+                app.state.failure = "Inference runtime failed to initialize"
+                raise RuntimeError(app.state.failure) from None
             ready = True
             failed = False
             stopping = False
-            worker = asyncio.create_task(consume(runtime.predict))
+            worker = asyncio.create_task(consume())
             yield
         finally:
-            ready = False
+            stop()
             if worker is not None:
-                stopping = True
-                wake_worker.set()
-                await worker
-            close = getattr(runtime, "close", None)
-            try:
-                if callable(close):
-                    await loop.run_in_executor(executor, close)
-            finally:
-                executor.shutdown()
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+            assert cleanup is not None
+            done, _ = await asyncio.wait([cleanup], timeout=max(0, stop_by - time.monotonic()))
+            if not done:
+                app.state.failure = "Worker shutdown deadline exceeded"
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(_BoundedSend)
+    app.state.failure = None
+    app.state.request_exit = lambda: None
+    app.state.refresh_health = lambda: None
 
     async def read_inputs(request: Request) -> list[Any]:
         content = bytearray()
@@ -172,43 +286,52 @@ def create_app(
         except (ValueError, RecursionError, ClientDisconnect):
             raise InvalidInput from None
 
-    def respond(status: int, payload: dict[str, Any]) -> JSONResponse:
+    def respond(
+        status: int, payload: dict[str, Any], deadline: float | None = None
+    ) -> JSONResponse:
+        response = JSONResponse(payload, status_code=status)
+        if deadline is not None and time.monotonic() >= deadline:
+            return respond(504, {"error": "Request deadline exceeded"})
         status_counts[status] += 1
-        return JSONResponse(payload, status_code=status)
+        return response
 
     @app.post("/infer")
     async def infer(request: Request) -> JSONResponse:
         if not ready:
             return respond(503, {"error": "Inference unavailable"})
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        deadline = time.monotonic() + timeout
         try:
-            inputs = await asyncio.wait_for(read_inputs(request), timeout=timeout)
+            inputs = await asyncio.wait_for(read_inputs(request), deadline - time.monotonic())
         except InvalidInput:
-            return respond(400, {"error": "Invalid inference request"})
+            return respond(400, {"error": "Invalid inference request"}, deadline)
         except asyncio.TimeoutError:
+            return respond(504, {"error": "Request deadline exceeded"})
+        if time.monotonic() >= deadline:
             return respond(504, {"error": "Request deadline exceeded"})
         if not ready:
             return respond(503, {"error": "Inference unavailable"})
         if len(pending) >= queue_size:
             return respond(503, {"error": "Inference queue is full"})
         future = loop.create_future()
-        pending[future] = (inputs, loop.time(), deadline)
+        pending[future] = (inputs, time.monotonic(), deadline)
         wake_worker.set()
         try:
-            status, result = await asyncio.wait_for(future, timeout=deadline - loop.time())
+            status, result = await asyncio.wait_for(future, timeout=deadline - time.monotonic())
         except asyncio.TimeoutError:
             return respond(504, {"error": "Request deadline exceeded"})
         finally:
             pending.pop(future, None)
-        return respond(status, result)
+        return respond(status, result, deadline)
 
     @app.get("/livez")
     async def live() -> JSONResponse:
+        app.state.refresh_health()
         return JSONResponse({"live": not failed}, status_code=503 if failed else 200)
 
     @app.get("/readyz")
     async def readiness() -> JSONResponse:
+        app.state.refresh_health()
         payload = {"ready": ready, **({"rules": rules} if ready and rules is not None else {})}
         return JSONResponse(payload, status_code=200 if ready else 503)
 
@@ -235,13 +358,15 @@ def create_app(
 
 
 def serve_http(
-    load: Callable[[], Any],
+    load: Callable[[WorkerControl], Any],
     port: int,
     *,
     allow_messages: bool = False,
     host: str = "127.0.0.1",
     queue_size: int = 8,
     timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
     warmup_text: str | None = None,
 ) -> None:
     try:
@@ -254,6 +379,23 @@ def serve_http(
         allow_messages=allow_messages,
         queue_size=queue_size,
         timeout=timeout,
+        inference_timeout=inference_timeout,
+        load_timeout=load_timeout,
         warmup_text=warmup_text,
     )
-    uvicorn.run(app, host=host, port=port, access_log=False)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            http=_http_protocol(),
+            access_log=False,
+            timeout_graceful_shutdown=SEND_GRACE,
+        )
+    )
+    app.state.request_exit = lambda: setattr(server, "should_exit", True)
+    server.run()
+    if app.state.failure:
+        raise ServeError(app.state.failure)
+    if not server.started:
+        raise ServeError("HTTP server failed to start")
