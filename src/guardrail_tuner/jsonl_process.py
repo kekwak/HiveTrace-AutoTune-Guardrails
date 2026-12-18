@@ -70,10 +70,15 @@ class PersistentJSONLRunner:
         except OSError as exc:
             raise ValueError(f"Runner failed: {type(exc).__name__}") from exc
         self.thread = threading.Thread(target=self._worker, daemon=True)
-        self.thread.start()
-        if diagnostic_sink is not None:
-            self.stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
-            self.stderr_thread.start()
+        try:
+            self.thread.start()
+            if diagnostic_sink is not None:
+                self.stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+                self.stderr_thread.start()
+        except RuntimeError:
+            # The caller cannot supervise the process until construction returns.
+            self.close()
+            raise
 
     def _diagnostic(self, code: str) -> None:
         if self.diagnostic_sink is not None:
@@ -172,11 +177,13 @@ class PersistentJSONLRunner:
             self.requests.put_nowait(None)
         except queue.Full:
             pass
-        self.thread.join(timeout=1)
+        if self.thread.ident is not None:
+            self.thread.join(timeout=1)
         stderr_thread = getattr(self, "stderr_thread", None)
-        if stderr_thread is not None:
+        if stderr_thread is not None and stderr_thread.ident is not None:
             stderr_thread.join(timeout=1)
-            if not stderr_thread.is_alive() and self.process.stderr is not None:
+        if stderr_thread is None or not stderr_thread.is_alive():
+            if self.process.stderr is not None:
                 self.process.stderr.close()
         if not self.thread.is_alive():
             for pipe in (self.process.stdin, self.process.stdout):

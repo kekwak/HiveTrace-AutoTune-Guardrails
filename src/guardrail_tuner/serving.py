@@ -229,9 +229,11 @@ def create_app(
                     if not future.done():
                         future.set_result((504, {"error": "Inference deadline exceeded"}))
                     # A cancelled/expired HTTP future does not cancel model supervision.
-                    stop()
                     app.state.failure = "Inference deadline exceeded"
-                    app.state.request_exit()
+                    try:
+                        stop()
+                    finally:
+                        app.state.request_exit()
                     return
                 except Exception:
                     ready = False
@@ -245,14 +247,24 @@ def create_app(
 
         worker = None
         try:
+            startup = asyncio.create_task(control.call(initialize, time.monotonic() + load_timeout))
+            app.state.startup = startup
             try:
-                rules = await control.call(initialize, time.monotonic() + load_timeout)
+                if app.state.exit_requested:
+                    startup.cancel()
+                rules = await startup
+            except asyncio.CancelledError:
+                if not app.state.exit_requested:
+                    raise
+                raise RuntimeError("Model startup interrupted by shutdown") from None
             except WorkerDeadlineExceeded:
                 app.state.failure = "Model startup deadline exceeded"
                 raise RuntimeError(app.state.failure) from None
             except Exception:
                 app.state.failure = "Inference runtime failed to initialize"
                 raise RuntimeError(app.state.failure) from None
+            finally:
+                app.state.startup = None
             ready = True
             failed = False
             stopping = False
@@ -272,6 +284,8 @@ def create_app(
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(_BoundedSend)
     app.state.failure = None
+    app.state.startup = None
+    app.state.exit_requested = False
     app.state.request_exit = lambda: None
     app.state.refresh_health = lambda: None
 
@@ -383,7 +397,18 @@ def serve_http(
         load_timeout=load_timeout,
         warmup_text=warmup_text,
     )
-    server = uvicorn.Server(
+
+    class InferenceServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            super().handle_exit(sig, frame)
+            # Uvicorn checks should_exit only after lifespan startup returns.
+            # Cancel the load task, never the lifespan that reaps its process.
+            app.state.exit_requested = True
+            startup = app.state.startup
+            if startup is not None:
+                startup.get_loop().call_soon_threadsafe(startup.cancel)
+
+    server = InferenceServer(
         uvicorn.Config(
             app,
             host=host,

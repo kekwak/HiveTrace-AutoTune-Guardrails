@@ -37,7 +37,7 @@ def record(kind, **fields):
         stream.write(json.dumps(event) + "\n")
 
 def hang():
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, lambda *_: record("term"))
     child = subprocess.Popen([sys.executable, "-S", "-c", """
     + repr("""
 import json
@@ -88,6 +88,15 @@ import guardrail_tuner.execution as execution
 import guardrail_tuner.exported_classifier as exported
 execution.load_inference = load
 exported.ExportedClassifier = load
+
+if os.environ["GT_PROCESS_MODE"] == "no_threads":
+    import threading
+    start = threading.Thread.start
+    def guarded_start(self):
+        if (root / "exhausted").exists():
+            raise RuntimeError("can't start new thread")
+        return start(self)
+    threading.Thread.start = guarded_start
 """
 )
 
@@ -198,11 +207,10 @@ class Server:
         assert len(loads) == 1, "serve must never reload or retry the model"
         assert loads[0]["pid"] != self.process.pid, "model loaded in the HTTP process"
 
-    def assert_children_stopped(self):
+    def assert_children_stopped(self, deadline):
         pids = {event["pid"] for event in self.events() if event["kind"] in ("load", "descendant")}
-        deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if not any(_running(pid) for pid in pids):
+            if not any(_running(pid) for pid in pids) and time.monotonic() <= deadline:
                 return
             time.sleep(0.02)
         pytest.fail("inference process or TERM-ignoring descendant survived server exit")
@@ -315,9 +323,12 @@ def _serve(
             process.wait(timeout=5)
 
 
-@pytest.mark.parametrize("family", ["legacy", "export", "native"])
-def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, family):
-    with _serve(tmp_path, warmup="warmup", family=family) as server:
+@pytest.mark.parametrize(
+    "family,mode",
+    [("legacy", "normal"), ("export", "normal"), ("native", "normal"), ("legacy", "no_threads")],
+)
+def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, family, mode):
+    with _serve(tmp_path, warmup="warmup", family=family, mode=mode) as server:
         server.wait_for(server.ready)
         assert json.loads(server.request("/readyz")[1])["rules"]["applied"] == ["c8"]
         assert server.request("/livez")[0] == 200
@@ -329,6 +340,8 @@ def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, 
         with ThreadPoolExecutor(max_workers=2) as clients:
             active = clients.submit(server.request, "/infer", ["hang"])
             server.wait_event("descendant")
+            if mode == "no_threads":
+                (server.root / "exhausted").touch()
             dispatched = next(
                 event["at"]
                 for event in server.events()
@@ -351,7 +364,8 @@ def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, 
                 continue  # The listener may already have stopped after sending the errors.
             assert status == 503
             assert json.loads(body)[field] is False
-        server.wait_failed_exit(dispatched + 2 + 10)
+        deadline = dispatched + 2 + 10
+        server.wait_failed_exit(deadline)
         assert "Inference deadline exceeded" in (tmp_path / "serve.log").read_text()
         server.assert_single_load()
         assert [event["inputs"] for event in server.events() if event["kind"] == "predict"] == [
@@ -360,7 +374,7 @@ def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, 
             ["second"],
             ["hang"],
         ]
-        server.assert_children_stopped()
+        server.assert_children_stopped(deadline)
 
 
 @pytest.mark.parametrize("family", ["legacy", "export"])
@@ -371,9 +385,10 @@ def test_packaged_worker_keeps_large_outputs(tmp_path, family):
         assert status == 200
         assert len(json.loads(body)["outputs"][0]["text"]) > 4 * 1024 * 1024
         server.assert_single_load()
+        deadline = time.monotonic() + 10
         server.process.terminate()
         server.process.wait(timeout=10)
-        server.assert_children_stopped()
+        server.assert_children_stopped(deadline)
 
 
 def test_idle_worker_exit_is_visible_on_probes(tmp_path):
@@ -385,14 +400,15 @@ def test_idle_worker_exit_is_visible_on_probes(tmp_path):
         assert server.request("/readyz")[0] == 503
         assert server.request("/infer", ["should not run"])[0] == 503
         server.assert_single_load()
+        deadline = time.monotonic() + 10
         server.process.terminate()
         server.process.wait(timeout=10)
-        server.assert_children_stopped()
+        server.assert_children_stopped(deadline)
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
 def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(tmp_path, disconnect):
-    with _serve(tmp_path, http_timeout=0.5, inference_timeout=3) as server:
+    with _serve(tmp_path, http_timeout=1.5, inference_timeout=3) as server:
         server.wait_for(server.ready)
         if disconnect:
             connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
@@ -410,9 +426,13 @@ def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(tmp_pa
         assert server.process.poll() is None
         assert server.request("/readyz")[0] == 200
         assert server.request("/livez")[0] == 200
-        server.wait_failed_exit(dispatched + 3 + 10)
+        deadline = dispatched + 3 + 10
+        server.wait_failed_exit(deadline)
+        # The first TERM marks timeout detection, independent of the shutdown grace.
+        term = next(event["at"] for event in server.events() if event["kind"] == "term")
+        assert 2.8 <= term - dispatched < 4
         server.assert_single_load()
-        server.assert_children_stopped()
+        server.assert_children_stopped(deadline)
 
 
 @pytest.mark.parametrize("family", ["legacy", "native"])
@@ -424,8 +444,22 @@ def test_serve_startup_deadline_includes_loading_and_warmup(tmp_path, mode, warm
         server.wait_event("descendant")
         loaded = next(event["at"] for event in server.events() if event["kind"] == "load")
         assert not server.ready()
-        server.wait_failed_exit(loaded + 2 + 10)
+        deadline = loaded + 2 + 10
+        server.wait_failed_exit(deadline)
         server.assert_single_load()
-        server.assert_children_stopped()
+        server.assert_children_stopped(deadline)
         predictions = [event["inputs"] for event in server.events() if event["kind"] == "predict"]
         assert predictions == ([] if mode == "load_hang" else [["hang"]])
+
+
+@pytest.mark.parametrize("family", ["legacy", "native"])
+@pytest.mark.parametrize("mode,warmup", [("load_hang", None), ("normal", "hang")])
+def test_sigterm_interrupts_startup(tmp_path, mode, warmup, family):
+    with _serve(tmp_path, mode=mode, warmup=warmup, load_timeout=600, family=family) as server:
+        server.wait_event("descendant")
+        assert not server.ready()
+        deadline = time.monotonic() + 10
+        server.process.terminate()
+        server.process.wait(timeout=10)
+        server.assert_single_load()
+        server.assert_children_stopped(deadline)

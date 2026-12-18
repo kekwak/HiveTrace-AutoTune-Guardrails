@@ -24,6 +24,15 @@ class WorkerControl:
         # ThreadPoolExecutor joins even abandoned calls at interpreter shutdown.
         self._thread = threading.Thread(target=self._work, daemon=True)
         self._thread.start()
+        # Reserve cleanup before spawning the model. A stuck call may exhaust
+        # the process/thread quota and cannot service its own stop request.
+        self._shutdown: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._stopped: Future[None] = Future()
+        try:
+            threading.Thread(target=self._terminate, daemon=True).start()
+        except RuntimeError:
+            self._jobs.put(None)
+            raise
 
     def _work(self) -> None:
         while (job := self._jobs.get()) is not None:
@@ -65,24 +74,23 @@ class WorkerControl:
             completion.cancel()
 
     def stop(self, runtime: Any) -> asyncio.Future[None]:
-        # Never queue termination behind a stuck read, write, or startup call.
-        self._closed = True
-        self._jobs.put(None)
-        done: Future[None] = Future()
+        if not self._closed:
+            self._closed = True
+            self._jobs.put(None)
+            self._shutdown.put(runtime)
+        return asyncio.wrap_future(self._stopped)
 
-        def terminate() -> None:
-            try:
-                if self.runner is not None:
-                    self.runner.close()
-                close = getattr(runtime, "close", None)
-                if callable(close):
-                    close()
-                self._thread.join(timeout=1)
-            finally:
-                done.set_result(None)
-
-        threading.Thread(target=terminate, daemon=True).start()
-        return asyncio.wrap_future(done)
+    def _terminate(self) -> None:
+        runtime = self._shutdown.get()
+        try:
+            if self.runner is not None:
+                self.runner.close()
+            close = getattr(runtime, "close", None)
+            if callable(close):
+                close()
+            self._thread.join(timeout=1)
+        finally:
+            self._stopped.set_result(None)
 
 
 class LocalInference:
