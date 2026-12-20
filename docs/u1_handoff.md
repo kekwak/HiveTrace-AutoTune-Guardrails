@@ -28,7 +28,7 @@ uv run --locked --no-sync guardrail-tuner plan --config configs/v4/protectai.jso
 uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval
 uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
-uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
+uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 ```
 
 AccuKnox:
@@ -134,7 +134,22 @@ eval отказывается от фиктивного сравнения. `nee
 `run/serve` выбирают candidate; `--variant baseline` выбирает исходную модель.
 `run --messages conversation.json` принимает один массив role/content сообщений.
 HTTP `POST /infer`: `{"inputs":["text"]}` либо `{"messages":[...]}`.
-Сервис держит одну модель, без baseline-прогонов на каждом запросе.
+Сервис держит одну модель в отдельном процессе, без baseline-прогонов на каждом
+запросе, повторов или перезагрузки модели. Запросы исполняются последовательно.
+
+Только для `serve`: `--timeout` (30 секунд) ограничивает чтение тела HTTP-запроса,
+очередь и ожидание результата от входа в ASGI. Истечение даёт 504, но не отменяет
+уже переданное вычисление и не останавливает сервис; ожидающее задание удаляется.
+`--inference-timeout` (30 секунд) независимо отсчитывается от передачи задания
+процессу, без очереди. Его истечение фатально: активному запросу 504, ожидающим
+503, readiness/liveness false, затем ненулевой выход сервера не позднее 10 секунд
+после обнаружения. `--load-timeout` (600 секунд) ограничивает запуск процесса
+модели, загрузку и прогрев, но не DNS и открытие порта. Истечение этого
+таймаута завершает запуск ненулевым кодом без готовности.
+Все три значения — положительные конечные числа секунд. `run/eval` не меняются.
+ASGI send grace — 5 секунд; получение заголовков до ASGI и сетевые ограничения
+остаются ответственностью proxy/клиента, доставка 504 отключившемуся клиенту
+не гарантируется. [Границы и health budgets](../deploy/README.md).
 
 Результат `eval`: `report.json`, `report.md`, архивы и стадии `baseline/`,
 `candidate/`, при разметке `quality/`. Исходный план не переписывается.
