@@ -66,7 +66,8 @@ class TensorPath:
                 self.clear_graphs()
             started = time.monotonic()
             static = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in values.items()}
-            # One pool for all graphs; its free blocks are reused only on the same capture stream.
+            # PyTorch permits out-of-order independent inference captures when
+            # replays are serialized and outputs are cloned out of the pool.
             pool, stream = self.pool, self.stream
             if pool is None:
                 pool, stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
@@ -82,12 +83,24 @@ class TensorPath:
             self.pool, self.stream = pool, stream
             self.capture_count += 1
             self.capture_seconds += time.monotonic() - started
-        static, graph, output, _pool = self.graphs[key]
-        for name, value in values.items():
-            if isinstance(value, torch.Tensor):
-                static[name].copy_(value)
-        graph.replay()
-        return tree_map(lambda x: x.clone() if isinstance(x, torch.Tensor) else x, output)
+        caller = torch.cuda.current_stream()
+        self.stream.wait_stream(caller)
+        with torch.cuda.stream(self.stream):
+            static, graph, output, _pool = self.graphs[key]
+            for name, value in values.items():
+                if isinstance(value, torch.Tensor):
+                    static[name].copy_(value)
+                    value.record_stream(self.stream)
+            graph.replay()
+            # Copy outputs out of the shared pool before any subsequent replay.
+            result = tree_map(lambda x: x.clone() if isinstance(x, torch.Tensor) else x, output)
+            # Clones are allocated on this stream but consumed on the caller's.
+            tree_map(
+                lambda x: x.record_stream(caller) if isinstance(x, torch.Tensor) else None,
+                result,
+            )
+        caller.wait_stream(self.stream)
+        return result
 
     def clear_graphs(self):
         if self.graphs:

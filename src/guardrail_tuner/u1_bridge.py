@@ -10,11 +10,12 @@ import tempfile
 import threading
 import zipfile
 from copy import deepcopy
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-from .jsonl_process import PersistentJSONLRunner, drain_diagnostics
+from .jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded, drain_diagnostics
+from .serve_process import LocalInference, WorkerControl
+from .serving import serve_http
 
 
 class CheckoutRequired(ValueError):
@@ -110,19 +111,35 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_plan(document: dict[str, Any], *, for_eval: bool = True) -> dict[str, Any]:
+def validate_plan(
+    document: dict[str, Any], *, execution_variant: str | None = None
+) -> dict[str, Any]:
     if document.get("plan_version") != 2 or not isinstance(document.get("config"), dict):
         raise ValueError("eval requires a version 2 plan from plan --config")
     if document.get("status") == "needs_inference_contract":
         raise ValueError("Complete the native inference contract before eval")
-    if for_eval and document.get("status") == "no_applicable_rules":
+    if execution_variant is None and document.get("status") == "no_applicable_rules":
         raise ValueError("No applicable rules; eval would compare unchanged configurations")
     config = deepcopy(document["config"])
-    if "candidate" not in config:
+    candidate = config.get("candidate")
+    if not isinstance(candidate, dict):
         raise ValueError("Plan must contain a complete candidate")
     config.pop("baseline_ref", None)
     config["mode"] = "smoke"
     config["pilot"] = False
+    # Historical Nandi plans predate the C12 exclusion. Check their original
+    # scope below, but never validate the retired rule as executable for baseline.
+    runtime = candidate.get("execution", {})
+    if not isinstance(runtime, dict):
+        raise ValueError("Invalid candidate execution")
+    saved_rules = runtime.get("rules", [])
+    if (
+        execution_variant == "baseline"
+        and candidate.get("adapter") == "nandi_generation"
+        and runtime.get("runtime") == "eager"
+        and saved_rules == ["c12"]
+    ):
+        runtime.pop("rules")
     checked = module("v4_config").validate_config(config)
     declared = document.get("rules", {}).get("applicability")
     if declared is not None:
@@ -151,12 +168,14 @@ def validate_plan(document: dict[str, Any], *, for_eval: bool = True) -> dict[st
                 raise ValueError("Saved rule scope differs from configured grid")
             active, _ = caps.scope(
                 spec["adapter"],
-                spec["execution"].get("rules", []),
+                saved_rules,
                 int(size),
                 checked["buckets"][bucket]["max"],
             )
             if active != cell["eligible"]:
                 raise ValueError("Saved rule scope differs from requested rules")
+    if execution_variant == "baseline":
+        del checked["candidate"]
     return checked
 
 
@@ -177,7 +196,7 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
     if document.get("execution", {}).get("version") == 2:
         result = deepcopy(document["execution"])
     else:
-        config = validate_plan(document, for_eval=False)
+        config = validate_plan(document, execution_variant=variant)
         result = {
             "version": 2,
             "variant": config[variant],
@@ -211,10 +230,15 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
         raise ValueError("The saved configuration failed output agreement")
     if type(result.get("batch_size")) is not int or result["batch_size"] < 1:
         raise ValueError("Execution batch_size must be positive")
-    module("v4_config").validate_rule_comparison(
-        result["variant"], result.get("comparison", "engineering")
-    )
     if result.get("variant", {}).get("adapter") == "exported_sequence_classification":
+        if result.get("comparison", "engineering") not in {
+            "engineering",
+            "parameter",
+            "quantization",
+        }:
+            raise ValueError("Unknown comparison class")
+        if result["variant"]["execution"].get("rules"):
+            raise ValueError("Exported classifiers execute the saved artifact without native rules")
         if base is None:
             raise ValueError("Artifact document location is required")
         for field in ("weights", "tokenizer"):
@@ -224,6 +248,9 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
                 raise ValueError("Export artifact must stay inside its output directory")
             source["path"] = str(path)
         return result
+    module("v4_config").validate_rule_comparison(
+        result["variant"], result.get("comparison", "engineering")
+    )
     module("v4_config").variant(result["variant"])
     return result
 
@@ -382,7 +409,7 @@ def evaluate(path: str, output: str, baseline_ref: str | None) -> dict[str, Any]
 
 
 class NativeInference:
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], control: WorkerControl | None = None) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-")
         self.runner: PersistentJSONLRunner | None = None
         self.diagnostics: list[dict[str, Any]] = []
@@ -398,14 +425,19 @@ class NativeInference:
                     "--config",
                     str(path),
                 ],
-                config["timeout_seconds"],
+                config["timeout_seconds"] if control is None else 0,
                 env=module("process").child_environment(),
                 diagnostic_sink=self.diagnostics.append,
             )
+            if control is not None:
+                control.attach(self.runner)
             ready = self.runner.run({"operation": "load"})
             if ready.get("status") != "ready":
                 raise module("cli_events").NativeFailure(ready.get("diagnostic", {}))
             self.metadata = ready.get("metadata", {})
+        except WorkerDeadlineExceeded:
+            # The HTTP supervisor must be notified before transport cleanup.
+            raise
         except BaseException as error:
             try:
                 self.close()
@@ -450,6 +482,16 @@ class NativeInference:
         self.metadata = result.get("metadata", self.metadata)
         return values
 
+    def rule_report(self) -> dict[str, Any] | None:
+        evidence = self.metadata.get("team_rules")
+        if not isinstance(evidence, dict):
+            return None
+        return {
+            key: deepcopy(evidence[key])
+            for key in ("applied", "skipped", "already_active")
+            if key in evidence
+        }
+
     def close(self) -> None:
         if self.runner is not None:
             self.runner.close()
@@ -475,52 +517,35 @@ def run_native(config: dict[str, Any], inputs: list[Any]) -> dict[str, Any]:
         return result
 
 
-def serve_native(config: dict[str, Any], port: int) -> None:
-    runtime = load_native(config)
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if self.path != "/infer" or not 0 < length <= 1_000_000:
-                    raise ValueError
-                body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict) or set(body) not in ({"inputs"}, {"messages"}):
-                    raise ValueError
-                inputs = body.get("inputs", [body.get("messages")])
-                if not isinstance(inputs, list) or not inputs:
-                    raise ValueError
-                answer = {"outputs": runtime.predict(inputs)}
-                status = 200
-            except (ValueError, OSError, TypeError) as error:
-                events = module("cli_events")
-                diagnostic = events.error_record(error, phase="inference")
-                diagnostic["diagnostic_path"] = events.persist(diagnostic)
-                print(json.dumps(diagnostic), file=sys.stderr)
-                status, answer = 400, {"error": "Invalid input or native inference failed"}
-            payload = json.dumps(answer, allow_nan=False).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-    try:
-        with HTTPServer(("127.0.0.1", port), Handler) as server:
-            print(f"Listening on http://127.0.0.1:{server.server_port}/infer", flush=True)
-            server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        runtime.close()
+def serve_native(
+    config: dict[str, Any],
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    queue_size: int = 8,
+    timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
+    warmup_text: str | None = None,
+) -> None:
+    serve_http(
+        lambda control: load_native(config, control),
+        port,
+        allow_messages=config["variant"]["adapter"] != "exported_sequence_classification",
+        host=host,
+        queue_size=queue_size,
+        timeout=timeout,
+        inference_timeout=inference_timeout,
+        load_timeout=load_timeout,
+        warmup_text=warmup_text,
+    )
 
 
-def load_native(config: dict[str, Any]) -> Any:
+def load_native(config: dict[str, Any], control: WorkerControl | None = None) -> Any:
     if config["variant"]["adapter"] == "exported_sequence_classification":
+        if control is not None:
+            return LocalInference(config, control)
         from .exported_classifier import ExportedClassifier
 
         return ExportedClassifier(config)
-    return NativeInference(config)
+    return NativeInference(config, control)

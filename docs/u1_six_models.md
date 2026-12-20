@@ -68,6 +68,18 @@ coordinator inherited an ignored SIGINT (for example, under `nohup`). After a
 workers, are killed with PID-reuse checks. Teardown can outlast the measurement
 budget; no new stage starts after exhaustion.
 
+For Nandi, C12 is now excluded: the [v6 run](../results/u1_handoff/2026-12-15-v6/README.md)
+exceeded the verdict tolerance in all four cells. With no remaining rules,
+planning reports `no_applicable_rules`. A historical plan still permits
+`run` or `serve --variant baseline`, but not execution of the excluded candidate.
+The historical results are unchanged.
+
+Prepared CUDA graphs share a pool and a stream within one tensor path. Each call
+replays only its own graph and copies outputs before the next replay, as required
+for [independent inference graphs](https://docs.pytorch.org/docs/2.11/notes/cuda.html#sharing-memory-across-captures).
+Preparation prioritizes larger shapes; the measurement order remains unchanged.
+A CUDA regression test alone does not establish that all model shapes fit on a 5090.
+
 An empty rule plan bypasses candidate evaluation and uses the existing
 `tools/benchmark.py run --mode baseline` behavior through a baseline-only config.
 A complete smoke proving every requested rule is skipped/already active in every
