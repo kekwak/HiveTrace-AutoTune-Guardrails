@@ -539,6 +539,7 @@ def fake_cuda_graphs(monkeypatch):
     monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: None))
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
     return synchronizations
 
 
@@ -571,6 +572,222 @@ def test_graph_cache_policy_without_cuda(fake_cuda_graphs):
     with pytest.raises(ValueError, match="outside preparation"):
         prepared({"input_ids": torch.ones(1, 3)})
     prepared.close()
+
+
+def test_graphs_share_pool_and_replay_only_selected_graph_until_cleared(
+    fake_cuda_graphs, monkeypatch
+):
+    import weakref
+    from contextlib import contextmanager
+
+    import torch
+
+    from u1_benchmark.team_tensor import TensorPath
+
+    captures = []
+    replays = []
+    capturing = []
+    waits = []
+    recorded = []
+    caller = SimpleNamespace(wait_stream=lambda stream: waits.append((caller, stream)))
+    active_stream = [caller]
+    shared_output = torch.empty(1, 5)
+    clone = torch.Tensor.clone
+
+    def checked_clone(tensor, *args, **kwargs):
+        if tensor.untyped_storage().data_ptr() == shared_output.untyped_storage().data_ptr():
+            assert active_stream[0] is not caller
+        return clone(tensor, *args, **kwargs)
+
+    def new_stream():
+        stream = SimpleNamespace(wait_stream=lambda other: waits.append((stream, other)))
+        return stream
+
+    @contextmanager
+    def stream_context(stream):
+        previous = active_stream[0]
+        active_stream[0] = stream
+        try:
+            yield
+        finally:
+            active_stream[0] = previous
+
+    class Graph:
+        def __init__(self):
+            self.number = len(captures)
+
+        def replay(self):
+            assert active_stream[0] is captures[self.number][1]
+            replays.append(self.number)
+            self.output.copy_(self.static + 1)
+
+    @contextmanager
+    def graph(graph, *, pool, stream):
+        captures.append((pool, stream))
+        capturing.append(graph)
+        try:
+            yield
+        finally:
+            capturing.pop()
+
+    def forward(values):
+        if not capturing:
+            return values["input_ids"] + 1
+        graph = capturing[-1]
+        graph.static = values["input_ids"]
+        graph.output = shared_output[:, : graph.static.shape[1]]
+        return graph.output
+
+    monkeypatch.setattr(torch.cuda, "Stream", new_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream[0])
+    monkeypatch.setattr(torch.cuda, "stream", stream_context)
+    monkeypatch.setattr(torch.cuda, "graph", graph)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.Tensor, "clone", checked_clone)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: recorded.append(stream))
+
+    def fresh(policy):
+        path = TensorPath(forward, compile_enabled=False, graph_enabled=False, policy=policy)
+        path.graph_enabled = True
+        return path
+
+    prepared = fresh("prepared")
+    retained = []
+    for length, selected in ((4, 0), (3, 1), (2, 2), (3, 1)):
+        replays.clear()
+        result = prepared({"input_ids": torch.ones(1, length)})
+        retained.append((result, 2))
+        assert replays == [selected]
+    assert len(captures) == 3
+    assert all(c[0] is captures[0][0] and c[1] is captures[0][1] for c in captures)
+    prepared.preparing = False
+    for length, selected in ((2, 2), (4, 0), (3, 1), (4, 0), (2, 2)):
+        replays.clear()
+        waits.clear()
+        recorded.clear()
+        result = prepared({"input_ids": torch.full((1, length), 7.0)})
+        retained.append((result, 8))
+        assert replays == [selected]
+        assert waits == [(prepared.stream, caller), (caller, prepared.stream)]
+        assert recorded == [prepared.stream, caller]
+    assert prepared.capture_count == 3
+    for result, expected in retained:
+        assert torch.all(result == expected)
+    graph_refs = [weakref.ref(entry[1]) for entry in prepared.graphs.values()]
+    prepared.clear_graphs()
+    assert not prepared.graphs and prepared.pool is None and prepared.stream is None
+    assert all(ref() is None for ref in graph_refs)
+    prepared.preparing = True
+    prepared({"input_ids": torch.ones(1, 2)})
+    assert captures[3][0] is not captures[0][0] and captures[3][1] is not captures[0][1]
+    prepared({"input_ids": torch.ones(1, 5)})
+    assert captures[4][0] is captures[3][0] and captures[4][1] is captures[3][1]
+    prepared.close()
+    assert prepared.pool is None and prepared.stream is None
+    single = fresh("single")
+    for length in (2, 3):
+        replays.clear()
+        single({"input_ids": torch.ones(1, length)})
+        assert replays == [len(captures) - 1]
+    assert captures[6][0] is not captures[5][0] and captures[6][1] is not captures[5][1]
+    single.close()
+    for result, expected in retained:
+        assert torch.all(result == expected)
+
+
+def test_preparation_captures_largest_shape_first_and_keeps_recorded_order():
+    requested = []
+    adapter = RuleAdapter.__new__(RuleAdapter)
+    adapter.native = SimpleNamespace(
+        prepare_batch_backend=lambda batches: None,
+        index=lambda row: {"total_tokens": len(row)},
+        compile_count=0,
+        backend="eager",
+    )
+    adapter.closed, adapter.installed, adapter.graph_policy = False, True, "prepared"
+    adapter.observed, adapter.paths, adapter.metadata = {}, {}, {"team_rules": {}}
+    adapter.request_batch = lambda batch: requested.append([len(batch), max(map(len, batch))])
+    adapter.prepare_batch_backend([["ab"], ["abcd"], ["ab", "a"], ["abc"], ["abcd"]])
+    assert adapter.metadata["team_rules"]["prepared_shapes"] == [[1, 2], [1, 4], [2, 2], [1, 3]]
+    assert requested == [[1, 4], [2, 2], [1, 3], [1, 2]]
+
+
+def test_prepared_cuda_graph_memory_stays_bounded():
+    import torch
+
+    from u1_benchmark.team_tensor import TensorPath
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA graph memory needs CUDA")
+    torch.manual_seed(0)
+    table = torch.randn(64, 1024, device="cuda")
+    weight = torch.randn(1024, 1024, device="cuda") / 32
+
+    def forward(values):
+        hidden = table[values["input_ids"]]
+        for _ in range(4):
+            hidden = torch.relu(hidden @ weight)
+        return {"scores": hidden.sum(-1), "logits": hidden[:, 0, :8].clone()}
+
+    def check(actual, expected):
+        assert actual.keys() == expected.keys()
+        for name in expected:
+            assert actual[name].shape == expected[name].shape
+            assert torch.isfinite(actual[name]).all()
+            torch.testing.assert_close(actual[name], expected[name], rtol=1e-5, atol=1e-5)
+
+    path = TensorPath(forward, compile_enabled=False, graph_enabled=False, policy="prepared")
+    path.graph_enabled = True
+    lengths = range(1024, 1072)
+    retained = []
+    try:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        base = torch.cuda.memory_reserved()
+        path({"input_ids": torch.zeros(1, lengths[0], dtype=torch.long, device="cuda")})
+        first = torch.cuda.memory_reserved() - base
+        for length in lengths[1:]:
+            ids = torch.randint(0, 64, (1, length), device="cuda")
+            check(path({"input_ids": ids}), forward({"input_ids": ids}))
+        assert path.capture_count == len(lengths)
+        # Private per-graph pools grow with every shape (about len(lengths) times the first).
+        assert torch.cuda.memory_reserved() - base < 6 * first
+        path.preparing = False
+        for length in (lengths[0], lengths[-1], lengths[0], *reversed(lengths)):
+            ids = torch.randint(0, 64, (1, length), device="cuda")
+            values = {"input_ids": ids}
+            expected = forward(values)
+            actual = path(values)
+            check(actual, expected)
+            retained.append((actual, expected))
+        assert path.capture_count == len(lengths)
+        for actual, expected in retained:
+            check(actual, expected)
+        # Drop caller-owned tensors before checking graph-owned allocation release.
+        retained.clear()
+        del actual, expected, ids, values
+        before_clear = torch.cuda.memory_allocated()
+        static_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for static, *_ in path.graphs.values()
+            for tensor in static.values()
+            if isinstance(tensor, torch.Tensor)
+        )
+        path.clear_graphs()
+        torch.cuda.synchronize()
+        assert not path.graphs and path.pool is None and path.stream is None
+        assert torch.cuda.memory_allocated() <= before_clear - static_bytes
+        path.preparing = True
+        ids = torch.ones(1, lengths[0], dtype=torch.long, device="cuda")
+        check(path({"input_ids": ids}), forward({"input_ids": ids}))
+        assert path.capture_count == len(lengths) + 1
+        before_close = torch.cuda.memory_allocated()
+        static_bytes = ids.numel() * ids.element_size()
+    finally:
+        path.close()
+    assert not path.graphs and path.pool is None and path.stream is None
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() <= before_close - static_bytes
 
 
 def test_infer_session_prepares_single_graph_immediately_before_proof(
