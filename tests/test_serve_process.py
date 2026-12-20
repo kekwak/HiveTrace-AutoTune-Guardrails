@@ -62,12 +62,14 @@ def hang():
 class Runtime:
     def predict(self, inputs):
         record("predict", inputs=inputs)
-        if inputs == ["hang"]:
+        if inputs == ["hang"] or inputs == [[{"role": "user", "content": "hang"}]]:
             hang()
         if inputs == ["slow"]:
             time.sleep(7)
         if inputs == ["large"]:
             return [{"text": "a" * (4 * 1024 * 1024 + 1)}]
+        if isinstance(inputs[0], list):
+            return [{"label": "OK"}]
         return [{"label": "OK", "logits": [1.0, 0.0]} for _ in inputs]
 
     def rule_report(self):
@@ -169,7 +171,10 @@ class Server:
     def request(self, path, inputs=None, timeout=12):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
-            body = json.dumps({"inputs": inputs}) if inputs is not None else None
+            if path == "/v1/chat/completions":
+                body = json.dumps(inputs)
+            else:
+                body = json.dumps({"inputs": inputs}) if inputs is not None else None
             connection.request(
                 "POST" if inputs is not None else "GET",
                 path,
@@ -382,6 +387,48 @@ def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, 
             ["hang"],
         ]
         server.assert_children_stopped(deadline)
+
+
+@pytest.mark.parametrize("path", ["/infer", "/v1/chat/completions"])
+def test_native_slow_upload_never_dispatches_and_worker_recovers(tmp_path, path):
+    with _serve(tmp_path, family="native", http_timeout=0.75) as server:
+        server.wait_for(server.ready)
+        model = json.loads(server.request("/v1/models")[1])["data"][0]["id"]
+        with socket.create_connection(("127.0.0.1", server.port), timeout=4) as upload:
+            upload.sendall(
+                f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\n{{".encode()
+            )
+            with upload.makefile("rb") as response:
+                assert response.readline().startswith(b"HTTP/1.1 504 ")
+        assert not any(e["kind"] == "predict" for e in server.events())
+        messages = [{"role": "user", "content": "hello"}]
+        payload = {"model": model, "messages": messages} if path != "/infer" else [messages]
+        assert server.request(path, payload)[0] == 200
+        server.assert_single_load()
+        assert [e["inputs"] for e in server.events() if e["kind"] == "predict"] == [[messages]]
+
+
+def test_chat_timeout_drains_shared_infer_queue_and_reaps_worker(tmp_path):
+    with _serve(tmp_path, family="native") as server:
+        server.wait_for(server.ready)
+        model = json.loads(server.request("/v1/models")[1])["data"][0]["id"]
+        body = {"model": model, "messages": [{"role": "user", "content": "hang"}]}
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            active = clients.submit(server.request, "/v1/chat/completions", body)
+            server.wait_event("descendant")
+            dispatched = next(e["at"] for e in server.events() if e["kind"] == "predict")
+            queued = clients.submit(server.request, "/infer", ["queued"])
+            server.wait_for(
+                lambda: "guardrail_inference_queue_depth 1" in server.request("/metrics")[1],
+                seconds=1,
+            )
+            status, result = active.result(timeout=5)
+            assert status == 504 and json.loads(result)["error"]["code"] == "timeout"
+            assert queued.result(timeout=5)[0] == 503
+        server.wait_failed_exit(dispatched + 2 + 10)
+        server.assert_children_stopped(dispatched + 2 + 10)
+        server.assert_single_load()
+        assert sum(e["kind"] == "predict" for e in server.events()) == 1
 
 
 @pytest.mark.parametrize("family", ["legacy", "export"])

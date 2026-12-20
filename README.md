@@ -36,6 +36,10 @@ uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 ```
 
 `run/serve` исполняют выбранный вариант через тот же нативный адаптер.
+Нативные plan/execution v2 в `serve` предоставляют `POST /infer`,
+`POST /v1/chat/completions` и `GET /v1/models` через одну загруженную модель
+и общую очередь. Для v1 и экспортированных classifier остаётся `/infer`;
+[curl/SDK, поддерживаемые роли и ошибки](docs/u1_handoff.md#chat-completions-api).
 `--variant baseline` выбирает исходную модель. Разметка качества подключается
 отдельно; отсутствие flips не означает сохранённое safety-качество.
 

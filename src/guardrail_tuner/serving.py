@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
+from .chat_api import APIError, ChatAPI, InputRejected, invalid_request
 from .jsonl_process import WorkerDeadlineExceeded
 from .serve_process import WorkerControl
 
@@ -126,6 +127,7 @@ def create_app(
     load: Callable[[WorkerControl], Any],
     *,
     allow_messages: bool = False,
+    chat: ChatAPI | None = None,
     queue_size: int = 8,
     timeout: float = 30,
     inference_timeout: float = 30,
@@ -151,7 +153,9 @@ def create_app(
     if warmup_text is not None and not warmup_text.strip():
         raise ValueError("Warm-up text must not be empty")
 
-    pending: OrderedDict[asyncio.Future[Any], tuple[list[Any], float, float]] = OrderedDict()
+    pending: OrderedDict[asyncio.Future[Any], tuple[list[Any], float, float, ChatAPI | None]] = (
+        OrderedDict()
+    )
     readers: set[asyncio.Task[list[Any]]] = set()
     wake_worker = asyncio.Event()
     stopping = False
@@ -225,7 +229,7 @@ def create_app(
                     except asyncio.TimeoutError:
                         refresh_health()
                     continue
-                future, (inputs, enqueued, deadline) = pending.popitem(last=False)
+                future, (inputs, enqueued, deadline, api) = pending.popitem(last=False)
                 if future.done():
                     continue
                 start = time.monotonic()
@@ -239,10 +243,19 @@ def create_app(
                 model_deadline = start + inference_timeout
                 app.state.active = (future, min(deadline, model_deadline))
                 try:
-                    outputs, rules = await control.call(
-                        lambda: (runtime.predict(inputs), rule_report()), model_deadline
+
+                    def predict() -> tuple[dict[str, Any], Any]:
+                        outputs = runtime.predict(inputs)
+                        payload = api.completion(outputs) if api else {"outputs": outputs}
+                        return payload, rule_report()
+
+                    payload, rules = await control.call(predict, model_deadline)
+                    result = (200, payload)
+                except InputRejected as error:
+                    result = (
+                        error.status,
+                        error.body if api else {"error": "Invalid inference request"},
                     )
-                    result = (200, {"outputs": outputs})
                 except WorkerDeadlineExceeded:
                     failed = True
                     if not future.done():
@@ -311,33 +324,51 @@ def create_app(
     app.state.request_exit = lambda: None
     app.state.refresh_health = lambda: None
 
-    async def read_inputs(request: Request) -> list[Any]:
+    async def read_inputs(request: Request, api: ChatAPI | None) -> list[Any]:
         content = bytearray()
         try:
+            if api and int(request.headers.get("content-length", "0")) > MAX_BODY_BYTES:
+                raise APIError(413, "request_too_large", "Request body exceeds 1 MB.")
             async for chunk in request.stream():
                 if len(content) + len(chunk) > MAX_BODY_BYTES:
+                    if api:
+                        raise APIError(413, "request_too_large", "Request body exceeds 1 MB.")
                     raise InvalidInput
                 content.extend(chunk)
-            return parse_inputs(json.loads(content), allow_messages)
+            body = json.loads(content)
+            inputs = api.parse(body) if api else parse_inputs(body, allow_messages)
+            # Reject isolated surrogate escapes before sending JSON to the native worker.
+            for item in inputs:
+                if isinstance(item, str):
+                    item.encode("utf-8")
+                else:
+                    for message in item:
+                        message["content"].encode("utf-8")
+            return inputs
+        except APIError:
+            raise
         except (ValueError, RecursionError, ClientDisconnect):
             raise InvalidInput from None
 
-    def respond(
-        status: int, payload: dict[str, Any], deadline: float | None = None
-    ) -> JSONResponse:
-        response = JSONResponse(payload, status_code=status)
-        if deadline is not None and time.monotonic() >= deadline:
-            return respond(504, {"error": "Request deadline exceeded"})
-        status_counts[status] += 1
-        return response
+    async def dispatch(request: Request, api: ChatAPI | None) -> JSONResponse:
+        deadline = time.monotonic() + timeout
 
-    @app.post("/infer")
-    async def infer(request: Request) -> JSONResponse:
+        def respond(
+            status: int, payload: dict[str, Any], deadline: float | None = None
+        ) -> JSONResponse:
+            if api and status >= 400 and isinstance(payload.get("error"), str):
+                codes = {500: "inference_failed", 503: "runtime_unavailable", 504: "timeout"}
+                payload = APIError(status, codes[status], payload["error"]).body
+            response = JSONResponse(payload, status_code=status)
+            if deadline is not None and time.monotonic() >= deadline:
+                return respond(504, {"error": "Request deadline exceeded"})
+            status_counts[status] += 1
+            return response
+
         if not ready or app.state.exit_requested:
             return respond(503, {"error": "Inference unavailable"})
         loop = asyncio.get_running_loop()
-        deadline = time.monotonic() + timeout
-        reader = asyncio.create_task(read_inputs(request))
+        reader = asyncio.create_task(read_inputs(request, api))
         readers.add(reader)
         try:
             done, _ = await asyncio.wait([reader], timeout=deadline - time.monotonic())
@@ -346,7 +377,11 @@ def create_app(
             if stopping and reader.cancelled():
                 return respond(503, {"error": "Inference unavailable"}, deadline)
             inputs = reader.result()
+        except APIError as error:
+            return respond(error.status, error.body, deadline)
         except InvalidInput:
+            if api:
+                return respond(400, invalid_request().body, deadline)
             return respond(400, {"error": "Invalid inference request"}, deadline)
         finally:
             readers.discard(reader)
@@ -361,7 +396,7 @@ def create_app(
         if len(pending) >= queue_size:
             return respond(503, {"error": "Inference queue is full"})
         future = loop.create_future()
-        pending[future] = (inputs, time.monotonic(), deadline)
+        pending[future] = (inputs, time.monotonic(), deadline, api)
         wake_worker.set()
         try:
             status, result = await asyncio.wait_for(future, timeout=deadline - time.monotonic())
@@ -370,6 +405,34 @@ def create_app(
         finally:
             pending.pop(future, None)
         return respond(status, result, deadline)
+
+    @app.post("/infer")
+    async def infer(request: Request) -> JSONResponse:
+        return await dispatch(request, None)
+
+    if chat is not None:
+        from starlette.exceptions import HTTPException
+
+        @app.exception_handler(HTTPException)
+        async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+            if exc.status_code == 404 or request.url.path.startswith("/v1/"):
+                if exc.status_code == 405:
+                    error = APIError(405, "method_not_allowed", "HTTP method is not supported.")
+                else:
+                    error = APIError(exc.status_code, "not_found", "Endpoint is not available.")
+                return JSONResponse(error.body, status_code=exc.status_code, headers=exc.headers)
+            return JSONResponse(
+                {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+            )
+
+        @app.get("/v1/models")
+        async def models() -> JSONResponse:
+            assert chat is not None
+            return JSONResponse(chat.models())
+
+        @app.post("/v1/chat/completions")
+        async def completions(request: Request) -> JSONResponse:
+            return await dispatch(request, chat)
 
     @app.get("/livez")
     async def live() -> JSONResponse:
@@ -409,6 +472,7 @@ def serve_http(
     port: int,
     *,
     allow_messages: bool = False,
+    chat: ChatAPI | None = None,
     host: str = "127.0.0.1",
     queue_size: int = 8,
     timeout: float = 30,
@@ -424,6 +488,7 @@ def serve_http(
     app = create_app(
         load,
         allow_messages=allow_messages,
+        chat=chat,
         queue_size=queue_size,
         timeout=timeout,
         inference_timeout=inference_timeout,

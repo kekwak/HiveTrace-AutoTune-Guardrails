@@ -186,7 +186,13 @@ def main() -> int:
     run.add_argument("--text", action="append", help="Input text; repeat for multiple inputs")
     run.add_argument("--messages", help="JSON file containing one ordered conversation")
     run.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
-    api = commands.add_parser("serve", help="Serve optimized inference over HTTP")
+    api = commands.add_parser(
+        "serve",
+        help="Serve native inference via /infer and /v1/chat/completions",
+        description="Native v2 configurations expose Chat Completions and /infer. "
+        "Historical text-only/exported configurations retain /infer only. "
+        "Execution settings come from --config; HTTP requests cannot override them.",
+    )
     api.add_argument("--config", required=True)
     api.add_argument("--port", type=int, default=8000)
     api.add_argument("--host", default="127.0.0.1", help="HTTP bind address")

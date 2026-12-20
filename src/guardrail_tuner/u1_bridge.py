@@ -13,6 +13,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .chat_api import ChatAPI, InputRejected
 from .jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded, drain_diagnostics
 from .serve_process import LocalInference, WorkerControl
 from .serving import serve_http
@@ -454,6 +455,8 @@ class NativeInference:
             if self.diagnostics:
                 raise self.worker_failure() from error
             raise
+        if result.get("status") == "invalid_input":
+            raise InputRejected()
         if result.get("status") != "passed":
             raise module("cli_events").NativeFailure(result.get("diagnostic", {}))
         values = result.get("outputs")
@@ -510,10 +513,19 @@ def serve_native(
     load_timeout: float = 600,
     warmup_text: str | None = None,
 ) -> None:
+    spec = config["variant"]
+    chat = None
+    if spec["adapter"] != "exported_sequence_classification":
+        chat = ChatAPI(
+            model_id=spec.get("weights", {}).get("repo", "guardrail"),
+            messages=module("messages").messages,
+            response=module("contracts").validate_response,
+        )
     serve_http(
         lambda control: load_native(config, control),
         port,
-        allow_messages=config["variant"]["adapter"] != "exported_sequence_classification",
+        allow_messages=chat is not None,
+        chat=chat,
         host=host,
         queue_size=queue_size,
         timeout=timeout,
