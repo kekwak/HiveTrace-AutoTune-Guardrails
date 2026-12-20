@@ -1,8 +1,10 @@
 """Real local HTTP and worker-protocol tests, without model downloads or CUDA."""
 
+import asyncio
 import json
-import queue
+import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -12,7 +14,8 @@ from unittest.mock import Mock
 import pytest
 
 from guardrail_tuner import u1_bridge
-from guardrail_tuner.chat_api import MAX_BODY_BYTES, APIError, ChatAPI, InputRejected
+from guardrail_tuner.chat_api import APIError, ChatAPI, InputRejected
+from guardrail_tuner.serving import MAX_BODY_BYTES, create_app
 from u1_benchmark import cli_integration
 from u1_benchmark.contracts import validate_response
 from u1_benchmark.messages import UnsupportedInput, messages
@@ -23,27 +26,39 @@ ASSISTANT = [{"role": "assistant", "content": "Nine oclock."}]
 
 @contextmanager
 def serving(monkeypatch, runtime, *, spec=None):
-    servers = queue.Queue()
-    factory = u1_bridge.HTTPServer
+    import uvicorn
+
     load = Mock(return_value=runtime)
-
-    def create(address, handler):
-        server = factory(address, handler)
-        servers.put(server)
-        return server
-
-    with monkeypatch.context() as patch:
-        patch.setattr("socket.getfqdn", lambda address: "localhost")
-        patch.setattr(u1_bridge, "HTTPServer", create)
-        patch.setattr(u1_bridge, "load_native", load)
-        config = {"variant": spec or {"adapter": "fixture", "weights": {"repo": "test/guard"}}}
-        thread = threading.Thread(target=u1_bridge.serve_native, args=(config, 0), daemon=True)
+    spec = spec or {"adapter": "fixture", "weights": {"repo": "test/guard"}}
+    enabled = spec["adapter"] != "exported_sequence_classification"
+    app = create_app(
+        load,
+        allow_messages=enabled,
+        chat=(
+            ChatAPI(
+                model_id=spec.get("weights", {}).get("repo", "guardrail"),
+                messages=messages,
+                response=validate_response,
+            )
+            if enabled
+            else None
+        ),
+    )
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
-        server = servers.get(timeout=5)
         try:
-            yield f"http://127.0.0.1:{server.server_port}", load
+            until = time.monotonic() + 5
+            while not server.started:
+                assert thread.is_alive(), "HTTP server failed during startup"
+                assert time.monotonic() < until, "HTTP server startup timed out"
+                time.sleep(0.005)
+            yield f"http://127.0.0.1:{listener.getsockname()[1]}", load
         finally:
-            server.shutdown()
+            server.should_exit = True
             thread.join(timeout=5)
         assert not thread.is_alive()
 
@@ -64,14 +79,11 @@ def request(url, path, body=None, *, method=None, raw=None, headers=None):
         return response.status, json.load(response)
 
 
-def api_for(predict):
+def api_for():
     return ChatAPI(
-        predict=predict,
         model_id="test/guard",
-        enabled=True,
         messages=messages,
         response=validate_response,
-        failure=Mock(),
     )
 
 
@@ -89,7 +101,7 @@ def api_for(predict):
     ],
 )
 def test_http_native_result_and_legacy_infer(monkeypatch, inputs, native):
-    runtime = Mock()
+    runtime = Mock(spec=["predict", "close"])
     runtime.predict.side_effect = lambda rows: [native for _ in rows]
     with serving(monkeypatch, runtime) as (url, load):
         status, listing = request(url, "/v1/models")
@@ -140,20 +152,15 @@ def test_http_native_result_and_legacy_infer(monkeypatch, inputs, native):
     ],
 )
 def test_invalid_chat_never_calls_model(change):
-    predict = Mock()
-    api = api_for(predict)
+    api = api_for()
     with pytest.raises(APIError) as caught:
-        api.dispatch(
-            "POST", "/v1/chat/completions", {"model": "test/guard", "messages": USER, **change}
-        )
+        api.parse({"model": "test/guard", "messages": USER, **change})
     assert caught.value.status == 400
     assert "secret" not in json.dumps(caught.value.body) and "private" not in str(caught.value)
-    predict.assert_not_called()
-    assert not api.unavailable
 
 
 def test_http_rejections_keep_runtime_alive(monkeypatch, capsys):
-    runtime = Mock()
+    runtime = Mock(spec=["predict", "close"])
     runtime.predict.side_effect = [InputRejected(), [{"label": "safe"}]]
     with serving(monkeypatch, runtime) as (url, _):
         for path, method, raw, expected in [
@@ -190,7 +197,7 @@ def test_http_rejections_keep_runtime_alive(monkeypatch, capsys):
 
 @pytest.mark.parametrize("failure", [RuntimeError("HF_TOKEN=private"), ValueError("private bug")])
 def test_runtime_failure_is_fatal_and_safe(monkeypatch, capsys, failure):
-    runtime = Mock()
+    runtime = Mock(spec=["predict", "close"])
     runtime.predict.side_effect = failure
     with serving(monkeypatch, runtime) as (url, load):
         body = {"model": "test/guard", "messages": USER}
@@ -206,7 +213,7 @@ def test_runtime_failure_is_fatal_and_safe(monkeypatch, capsys, failure):
 
 def test_local_model_alias_and_exported_runtime(monkeypatch):
     for adapter, expected in [("fixture", 200), ("exported_sequence_classification", 404)]:
-        runtime = Mock()
+        runtime = Mock(spec=["predict", "close"])
         runtime.predict.return_value = [{"label": "safe"}]
         with serving(
             monkeypatch, runtime, spec={"adapter": adapter, "weights": {"path": "/private"}}
@@ -314,11 +321,9 @@ def test_bridge_invalid_input_does_not_close_runner():
 
 @pytest.mark.parametrize("body", [None, [], {}, {"model": "test/guard"}, {"messages": USER}])
 def test_missing_chat_fields(body):
-    predict = Mock()
     with pytest.raises(APIError) as caught:
-        api_for(predict).dispatch("POST", "/v1/chat/completions", body)
+        api_for().parse(body)
     assert caught.value.status == 400
-    predict.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -329,50 +334,129 @@ def test_missing_chat_fields(body):
         [{"label": "safe", "scores": {"safe": float("nan")}, "score_type": "logits"}],
     ],
 )
-def test_invalid_native_output_is_runtime_failure(output):
-    api = api_for(Mock(return_value=output))
-    with pytest.raises(APIError) as caught:
-        api.dispatch("POST", "/v1/chat/completions", {"model": "test/guard", "messages": USER})
-    assert caught.value.status == 500 and "private" not in json.dumps(caught.value.body)
-    api.failure.assert_called_once()
-    assert api.unavailable
+def test_invalid_native_output_is_runtime_failure(monkeypatch, output):
+    runtime = Mock(spec=["predict", "close"])
+    runtime.predict.return_value = output
+    with serving(monkeypatch, runtime) as (url, _):
+        body = {"model": "test/guard", "messages": USER}
+        status, result = request(url, "/v1/chat/completions", body)
+        assert status == 500 and "private" not in json.dumps(result)
+        assert request(url, "/v1/chat/completions", body)[0] == 503
+        assert request(url, "/readyz")[0] == 503
+        runtime.predict.assert_called_once()
+    runtime.close.assert_called_once()
 
 
 def test_historical_runtime_retains_infer_only(monkeypatch):
-    from guardrail_tuner import execution
+    from fastapi.testclient import TestClient
 
-    runtime = Mock()
+    runtime = Mock(spec=["predict", "close"])
     runtime.predict.return_value = [{"label": "historical"}]
-    server = None
+    with TestClient(create_app(lambda control: runtime)) as client:
+        assert client.get("/v1/models").status_code == 404
+        assert (
+            client.post("/v1/chat/completions", json={"model": "x", "messages": USER}).status_code
+            == 404
+        )
+        result = client.post("/infer", json={"inputs": ["text"]})
+        assert result.status_code == 200
+        assert result.json() == {"outputs": [{"label": "historical"}]}
+    runtime.predict.assert_called_once_with(["text"])
+    runtime.close.assert_called_once()
 
-    def check(address, handler):
-        nonlocal server
-        server = u1_bridge.HTTPServer(address, handler)
-        original = server.serve_forever
 
-        def exercise():
-            thread = threading.Thread(target=original, daemon=True)
-            thread.start()
-            url = f"http://127.0.0.1:{server.server_port}"
+@pytest.mark.parametrize("first_path", ["/infer", "/v1/chat/completions"])
+def test_infer_and_chat_share_serial_worker_queue_and_overflow(first_path):
+    from httpx import ASGITransport, AsyncClient
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def predict(inputs):
+        calls.append(inputs)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+        return [{"label": "safe"}]
+
+    runtime = Mock(spec=["predict", "close"])
+    runtime.predict.side_effect = predict
+    load = Mock(return_value=runtime)
+    app = create_app(load, allow_messages=True, chat=api_for(), queue_size=1, timeout=5)
+
+    def body(path, inputs):
+        return {"messages": inputs, **({"model": "test/guard"} if path != "/infer" else {})}
+
+    async def exercise():
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            other = "/v1/chat/completions" if first_path == "/infer" else "/infer"
+            active = asyncio.create_task(client.post(first_path, json=body(first_path, USER)))
+            queued = None
             try:
-                assert request(url, "/v1/models")[0] == 404
+                assert await asyncio.to_thread(entered.wait, 2)
+                queued = asyncio.create_task(client.post(other, json=body(other, ASSISTANT)))
+                for _ in range(200):
+                    metrics = (await client.get("/metrics")).text
+                    if "guardrail_inference_queue_depth 1" in metrics:
+                        break
+                    await asyncio.sleep(0.005)
+                else:
+                    pytest.fail("request did not enter the shared queue")
+                overflow = await client.post(first_path, json=body(first_path, USER + ASSISTANT))
+                assert overflow.status_code == 503
+                assert calls == [[USER]]
+                release.set()
+                first, second = await asyncio.gather(active, queued)
+                assert first.status_code == second.status_code == 200
+                assert calls == [[USER], [ASSISTANT]]
+                assert (await client.get("/readyz")).status_code == 200
                 assert (
-                    request(url, "/v1/chat/completions", {"model": "x", "messages": USER})[0] == 404
-                )
-                assert request(url, "/infer", {"inputs": ["text"]}) == (
-                    200,
-                    {"outputs": [{"label": "historical"}]},
+                    "guardrail_inference_executions_total 2" in (await client.get("/metrics")).text
                 )
             finally:
-                server.shutdown()
-                thread.join(timeout=5)
-            assert not thread.is_alive()
+                release.set()
+                await asyncio.gather(
+                    active, *([queued] if queued is not None else []), return_exceptions=True
+                )
 
-        server.serve_forever = exercise
-        return server
+    asyncio.run(exercise())
+    load.assert_called_once()
+    runtime.close.assert_called_once()
 
-    monkeypatch.setattr("socket.getfqdn", lambda address: "localhost")
-    monkeypatch.setattr(execution, "Inference", Mock(return_value=runtime))
-    monkeypatch.setattr(execution, "HTTPServer", check)
-    execution.serve({"rules": []}, 0)
-    runtime.predict.assert_called_once_with(["text"])
+
+@pytest.mark.parametrize("exported", [False, True])
+def test_native_entrypoint_uses_shared_server(monkeypatch, exported):
+    serve = Mock()
+    load = Mock()
+    monkeypatch.setattr(u1_bridge, "serve_http", serve)
+    monkeypatch.setattr(u1_bridge, "load_native", load)
+    config = {
+        "variant": {
+            "adapter": "exported_sequence_classification" if exported else "fixture",
+            "weights": {"repo": "test/guard"},
+        }
+    }
+    options = {
+        "host": "127.0.0.1",
+        "queue_size": 2,
+        "timeout": 3,
+        "inference_timeout": 4,
+        "load_timeout": 5,
+        "warmup_text": "warmup",
+    }
+    u1_bridge.serve_native(config, 1234, **options)
+    serve.assert_called_once()
+    args, kwargs = serve.call_args
+    assert args[1] == 1234
+    assert {key: kwargs[key] for key in options} == options
+    assert kwargs["allow_messages"] is not exported
+    if exported:
+        assert kwargs.get("chat") is None
+    else:
+        assert kwargs["chat"].models()["data"][0]["id"] == "test/guard"
+    control = object()
+    args[0](control)
+    load.assert_called_once_with(config, control)

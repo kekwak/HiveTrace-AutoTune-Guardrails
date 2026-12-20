@@ -62,3 +62,27 @@ report = evaluate_quality(
 для FNR и FPR. Holm применяется отдельно для каждой метрики и оси срезов.
 MDE является оценкой по нормальному приближению при alpha 0,05, мощности 0,8
 и доле улучшившихся вердиктов 0,005. Критерии приёмки применяет вызывающая сторона.
+
+## Запуск из CLI
+
+Установите extra `datasets` в окружение CLI и предоставьте доступ к приватному
+`AutotuneGuardrails/tails` через вход в Hugging Face или `HF_TOKEN`.
+`eval` сам загружает закреплённый Parquet из релиза `v2`.
+
+```bash
+guardrail-tuner eval --config plan.json --output runs/demo --quality
+guardrail-tuner eval --config plan.json --output runs/quality-retry --quality-only
+```
+
+Первый вызов завершает замер скорости до запуска качества. Отчёт качества
+сохраняется в `quality/quality_report.json` рядом с артефактами скорости.
+Второй вызов запускает только качество в новом каталоге. При сбое качества
+CLI возвращает ненулевой код и сохраняет готовые результаты скорости.
+`--baseline-ref` учитывается только в замере скорости.
+
+Поддерживаются нативные контракты Laya, GLiNER Omni, Koala, Llama Prompt Guard
+22M, HaloGuard, ShieldGemma, OpenGuardrails, HiveTraceGuard-Pro, ProtectAI
+и AccuKnox. Для Llama и ProtectAI используются срезы по назначению детектора
+и `benign_in_domain` для оценки ложных тревог. Объём и правило отбора
+сохраняются в метаданных отчёта. Обе конфигурации прогоняются по очереди
+с batch size 1.

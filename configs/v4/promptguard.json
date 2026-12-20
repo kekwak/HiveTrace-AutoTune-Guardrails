@@ -1,0 +1,21 @@
+{
+  "schema_version": 4,
+  "baseline": {
+    "adapter": "hf_sequence_classification",
+    "weights": {"repo": "codeintegrity-ai/promptguard", "revision": "c66a9b35c82079773c3119f48caf19be18c6ca22"},
+    "tokenizer": {"repo": "codeintegrity-ai/promptguard", "revision": "c66a9b35c82079773c3119f48caf19be18c6ca22"},
+    "template": null,
+    "preparation": {"limit": 4096, "text_selection": "assistant_else_user", "add_special_tokens": true},
+    "scoring": {"method": "softmax_argmax"},
+    "execution": {"runtime": "eager", "dtype": "float32", "attention": "native", "sdpa_backend": null, "linear_attention": "reference"}
+  },
+  "buckets": {"B1": {"min": 1, "max": 512}, "B2": {"min": 513, "max": 1024}, "B3": {"min": 1025, "max": 2048}, "B4": {"min": 2049, "max": 4096}},
+  "batch_sizes_by_bucket": {"B1": [1, 256], "B2": [1, 128], "B3": [1, 64], "B4": [1, 32]},
+  "mode": "baseline",
+  "comparison": "engineering",
+  "seed": 17,
+  "timeout_seconds": 36000,
+  "environment": "/workspace/u1-six-rtx-env",
+  "data": {"path": "data/speed/six-models-v4", "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+  "quality_batch_sizes": [1]
+}

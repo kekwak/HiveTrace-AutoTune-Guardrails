@@ -10,12 +10,13 @@ import tempfile
 import threading
 import zipfile
 from copy import deepcopy
-from http.server import HTTPServer
 from pathlib import Path
 from typing import Any
 
-from .chat_api import ChatAPI, InputRejected, handler_for
-from .jsonl_process import PersistentJSONLRunner, drain_diagnostics
+from .chat_api import ChatAPI, InputRejected
+from .jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded, drain_diagnostics
+from .serve_process import LocalInference, WorkerControl
+from .serving import serve_http
 
 
 class CheckoutRequired(ValueError):
@@ -46,18 +47,28 @@ def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
     """Read the declared SDK config, never instantiate its model or preparer."""
     from .rules import rule_features
 
-    source = spec["sdk_assets"]["config"]
+    adapter = spec["adapter"]
+    if adapter in ("gliclass", "nandi_generation"):
+        source = spec["weights"]
+    elif adapter == "dual_head":
+        source = spec["sdk_assets"]["backbone"]
+    elif adapter == "gliner2_schema":
+        source = spec.get("sdk_assets", {}).get("config", spec["weights"])
+    else:
+        source = spec["sdk_assets"]["config"]
     filename = source.get(
         "file", "rl_agent_config.json" if spec["adapter"] == "laya" else "config.json"
     )
     path = module("v4_preparation").source_path(source, [filename])
     path = path / filename if path.is_dir() else path
     config = read_document(str(path))
-    if spec["adapter"] == "gliner":
+    if spec["adapter"] in ("gliner", "gliner2_schema"):
         source = spec["weights"]
         filename = "encoder_config/config.json"
         path = module("v4_preparation").source_path(source, [filename]) / filename
         config = read_document(str(path))
+    elif adapter == "gliclass":
+        config = config.get("encoder_config", config)
     return {
         "rule_features": rule_features(config),
         "source": {k: source[k] for k in ("repo", "revision", "file") if k in source},
@@ -173,27 +184,44 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
             "version": 2,
             "variant": config[variant],
             "environment": config["environment"],
+            **(
+                {"environment_lock": config["environment_lock"]}
+                if "environment_lock" in config
+                else {}
+            ),
             "batch_size": 1,
             "seed": config["seed"],
             "timeout_seconds": config["timeout_seconds"],
             "comparison": config["comparison"],
         }
     selects_baseline = document.get("plan_version") == 2 and variant == "baseline"
+    evaluation = document.get("evaluation", {})
+    tolerance_unversioned = evaluation.get("verdict_status") == "within_tolerance" and (
+        type(evaluation.get("result_version")) is not int
+        or evaluation["result_version"] != 6
+        or type(evaluation.get("acceptance_version")) is not int
+        or evaluation["acceptance_version"] != 1
+    )
     if not selects_baseline and (
         document.get("status") == "parity_failed"
         or document.get("rules", {}).get("parity", {}).get("passed") is False
         or (
-            document.get("evaluation", {}).get("verdict_status") in ("changed", "unstable")
+            (evaluation.get("verdict_status") in ("changed", "unstable") or tolerance_unversioned)
             and result.get("comparison", "engineering") != "quantization"
         )
     ):
         raise ValueError("The saved configuration failed output agreement")
     if type(result.get("batch_size")) is not int or result["batch_size"] < 1:
         raise ValueError("Execution batch_size must be positive")
-    module("v4_config").validate_rule_comparison(
-        result["variant"], result.get("comparison", "engineering")
-    )
     if result.get("variant", {}).get("adapter") == "exported_sequence_classification":
+        if result.get("comparison", "engineering") not in {
+            "engineering",
+            "parameter",
+            "quantization",
+        }:
+            raise ValueError("Unknown comparison class")
+        if result["variant"]["execution"].get("rules"):
+            raise ValueError("Exported classifiers execute the saved artifact without native rules")
         if base is None:
             raise ValueError("Artifact document location is required")
         for field in ("weights", "tokenizer"):
@@ -203,6 +231,9 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
                 raise ValueError("Export artifact must stay inside its output directory")
             source["path"] = str(path)
         return result
+    module("v4_config").validate_rule_comparison(
+        result["variant"], result.get("comparison", "engineering")
+    )
     module("v4_config").variant(result["variant"])
     return result
 
@@ -361,7 +392,7 @@ def evaluate(path: str, output: str, baseline_ref: str | None) -> dict[str, Any]
 
 
 class NativeInference:
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], control: WorkerControl | None = None) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-")
         self.runner: PersistentJSONLRunner | None = None
         self.diagnostics: list[dict[str, Any]] = []
@@ -377,14 +408,19 @@ class NativeInference:
                     "--config",
                     str(path),
                 ],
-                config["timeout_seconds"],
+                config["timeout_seconds"] if control is None else 0,
                 env=module("process").child_environment(),
                 diagnostic_sink=self.diagnostics.append,
             )
+            if control is not None:
+                control.attach(self.runner)
             ready = self.runner.run({"operation": "load"})
             if ready.get("status") != "ready":
                 raise module("cli_events").NativeFailure(ready.get("diagnostic", {}))
             self.metadata = ready.get("metadata", {})
+        except WorkerDeadlineExceeded:
+            # The HTTP supervisor must be notified before transport cleanup.
+            raise
         except BaseException as error:
             try:
                 self.close()
@@ -405,10 +441,12 @@ class NativeInference:
         )
         return events.NativeFailure(primary)
 
-    def predict(self, inputs: list[Any]) -> list[dict[str, Any]]:
+    def predict(self, inputs: list[Any], *, quality: bool = False) -> list[dict[str, Any]]:
         assert self.runner is not None
         try:
-            result = self.runner.run({"operation": "predict", "inputs": inputs})
+            result = self.runner.run(
+                {"operation": "predict", "inputs": inputs, **({"quality": True} if quality else {})}
+            )
         except ValueError as error:
             try:
                 self.close()
@@ -428,6 +466,16 @@ class NativeInference:
             )
         self.metadata = result.get("metadata", self.metadata)
         return values
+
+    def rule_report(self) -> dict[str, Any] | None:
+        evidence = self.metadata.get("team_rules")
+        if not isinstance(evidence, dict):
+            return None
+        return {
+            key: deepcopy(evidence[key])
+            for key in ("applied", "skipped", "already_active")
+            if key in evidence
+        }
 
     def close(self) -> None:
         if self.runner is not None:
@@ -454,54 +502,44 @@ def run_native(config: dict[str, Any], inputs: list[Any]) -> dict[str, Any]:
         return result
 
 
-def serve_native(config: dict[str, Any], port: int) -> None:
-    runtime = load_native(config)
-    closed = False
-
-    def close() -> None:
-        nonlocal closed
-        if not closed:
-            closed = True
-            runtime.close()
-
-    def failure(error: Exception) -> None:
-        try:
-            events = module("cli_events")
-            diagnostic = events.error_record(error, phase="inference")
-            diagnostic["diagnostic_path"] = events.persist(diagnostic)
-            print(json.dumps(diagnostic), file=sys.stderr)
-        finally:
-            close()
-
-    try:
-        spec = config.get("variant", {})
-        enabled = bool(spec) and spec.get("adapter") != "exported_sequence_classification"
-        api = ChatAPI(
-            predict=runtime.predict,
+def serve_native(
+    config: dict[str, Any],
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    queue_size: int = 8,
+    timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
+    warmup_text: str | None = None,
+) -> None:
+    spec = config["variant"]
+    chat = None
+    if spec["adapter"] != "exported_sequence_classification":
+        chat = ChatAPI(
             model_id=spec.get("weights", {}).get("repo", "guardrail"),
-            enabled=enabled,
             messages=module("messages").messages,
             response=module("contracts").validate_response,
-            failure=failure,
         )
-        with HTTPServer(("127.0.0.1", port), handler_for(api)) as server:
-            print(f"Listening on http://127.0.0.1:{server.server_port}/infer", flush=True)
-            if enabled:
-                print(
-                    f"Chat Completions: http://127.0.0.1:{server.server_port}/v1 "
-                    f"(model={api.model_id})",
-                    flush=True,
-                )
-            server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        close()
+    serve_http(
+        lambda control: load_native(config, control),
+        port,
+        allow_messages=chat is not None,
+        chat=chat,
+        host=host,
+        queue_size=queue_size,
+        timeout=timeout,
+        inference_timeout=inference_timeout,
+        load_timeout=load_timeout,
+        warmup_text=warmup_text,
+    )
 
 
-def load_native(config: dict[str, Any]) -> Any:
+def load_native(config: dict[str, Any], control: WorkerControl | None = None) -> Any:
     if config["variant"]["adapter"] == "exported_sequence_classification":
+        if control is not None:
+            return LocalInference(config, control)
         from .exported_classifier import ExportedClassifier
 
         return ExportedClassifier(config)
-    return NativeInference(config)
+    return NativeInference(config, control)

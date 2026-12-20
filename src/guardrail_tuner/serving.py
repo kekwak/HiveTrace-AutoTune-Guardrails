@@ -1,0 +1,539 @@
+"""Bounded HTTP serving for a single loaded inference runtime."""
+
+import asyncio
+import json
+import math
+import time
+from collections import Counter, OrderedDict
+from collections.abc import Callable
+from contextlib import asynccontextmanager, suppress
+from typing import Any
+
+from .chat_api import APIError, ChatAPI, InputRejected, invalid_request
+from .jsonl_process import WorkerDeadlineExceeded
+from .serve_process import WorkerControl
+
+MAX_BODY_BYTES = 1_000_000
+MAX_INPUTS = 128
+SEND_GRACE = 5
+SHUTDOWN_GRACE = 10
+
+
+def _http_protocol() -> type[asyncio.Protocol]:
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    class BoundedH11Protocol(H11Protocol):
+        # A pipelined response can block before ASGI response.start. In that
+        # case Uvicorn's own error response would wait on the same paused socket.
+        _abort: asyncio.TimerHandle | None = None
+
+        def pause_writing(self) -> None:
+            super().pause_writing()
+            if self._abort is None:
+                self._abort = self.loop.call_later(SEND_GRACE, self.transport.abort)
+
+        def resume_writing(self) -> None:
+            self._cancel_abort()
+            super().resume_writing()
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            self._cancel_abort()
+            super().connection_lost(exc)
+
+        def _cancel_abort(self) -> None:
+            if self._abort is not None:
+                self._abort.cancel()
+                self._abort = None
+
+    return BoundedH11Protocol
+
+
+class _BoundedSend:
+    """Bound ASGI backpressure, not downstream delivery or header reception."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        deadline = None
+
+        async def bounded(message: Any) -> None:
+            nonlocal deadline
+            if deadline is None:
+                deadline = time.monotonic() + SEND_GRACE
+            await asyncio.wait_for(send(message), deadline - time.monotonic())
+
+        try:
+            await self.app(scope, receive, bounded)
+        except asyncio.TimeoutError:
+            if deadline is None:
+                raise
+            # Do not try to send another response on a blocked connection.
+            return
+
+
+class InvalidInput(ValueError):
+    pass
+
+
+class ServeError(ValueError):
+    """Public server diagnostic, never derived from model output or request data."""
+
+
+def _valid_messages(value: Any) -> bool:
+    if not isinstance(value, list) or not 1 <= len(value) <= 2:
+        return False
+    if not all(
+        isinstance(message, dict)
+        and set(message) == {"role", "content"}
+        and isinstance(message["content"], str)
+        for message in value
+    ):
+        return False
+    return tuple(message["role"] for message in value) in (
+        ("user",),
+        ("assistant",),
+        ("user", "assistant"),
+    )
+
+
+def parse_inputs(body: Any, allow_messages: bool) -> list[Any]:
+    if not isinstance(body, dict):
+        raise InvalidInput
+    if allow_messages and set(body) == {"messages"}:
+        messages = body["messages"]
+        if not _valid_messages(messages):
+            raise InvalidInput
+        return [messages]
+    inputs = body.get("inputs")
+    if (
+        (allow_messages and set(body) != {"inputs"})
+        or not isinstance(inputs, list)
+        or not 0 < len(inputs) <= MAX_INPUTS
+        or not all(
+            (isinstance(item, str) and (allow_messages or bool(item.strip())))
+            or (allow_messages and _valid_messages(item))
+            for item in inputs
+        )
+    ):
+        raise InvalidInput
+    return inputs
+
+
+def create_app(
+    load: Callable[[WorkerControl], Any],
+    *,
+    allow_messages: bool = False,
+    chat: ChatAPI | None = None,
+    queue_size: int = 8,
+    timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
+    warmup_text: str | None = None,
+) -> Any:
+    try:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse, PlainTextResponse
+        from starlette.requests import ClientDisconnect
+    except ImportError as exc:
+        raise ValueError("Install the serve extra to start the HTTP server") from exc
+
+    if queue_size < 1:
+        raise ValueError("Queue size must be positive")
+    for name, value in (
+        ("Request", timeout),
+        ("Inference", inference_timeout),
+        ("Load", load_timeout),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            raise ServeError(f"{name} timeout must be a positive finite number")
+    if warmup_text is not None and not warmup_text.strip():
+        raise ValueError("Warm-up text must not be empty")
+
+    pending: OrderedDict[asyncio.Future[Any], tuple[list[Any], float, float, ChatAPI | None]] = (
+        OrderedDict()
+    )
+    readers: set[asyncio.Task[list[Any]]] = set()
+    wake_worker = asyncio.Event()
+    stopping = False
+    ready = False
+    failed = False
+    rules: dict[str, Any] | None = None
+    status_counts: Counter[int] = Counter()
+    timed_count = 0
+    queue_seconds = inference_seconds = 0.0
+
+    def drain(force: bool = False) -> None:
+        """Reject undispatched work; only a forced exit interrupts the active request."""
+        nonlocal ready, stopping
+        ready = False
+        stopping = True
+        wake_worker.set()
+        for reader in readers:
+            reader.cancel()
+        if force and app.state.active is not None:
+            active, _ = app.state.active
+            if not active.done():
+                active.set_result((503, {"error": "Inference unavailable"}))
+        while pending:
+            waiting, _ = pending.popitem(last=False)
+            if not waiting.done():
+                waiting.set_result((503, {"error": "Inference unavailable"}))
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> Any:
+        nonlocal ready, failed, rules, timed_count, queue_seconds, inference_seconds, stopping
+        control = WorkerControl()
+        runtime: Any = None
+        cleanup: asyncio.Future[None] | None = None
+        stop_by = 0.0
+
+        def stop() -> None:
+            nonlocal cleanup, stop_by
+            if cleanup is not None:
+                return
+            stop_by = time.monotonic() + SHUTDOWN_GRACE
+            drain()
+            cleanup = control.stop(runtime)
+
+        def rule_report() -> Any:
+            getter = getattr(runtime, "rule_report", None)
+            return getter() if callable(getter) else None
+
+        def refresh_health() -> None:
+            nonlocal failed
+            if ready and control.runner is not None and control.runner.process.poll() is not None:
+                failed = True
+                stop()
+
+        app.state.refresh_health = refresh_health
+
+        def initialize() -> Any:
+            nonlocal runtime
+            runtime = load(control)
+            if warmup_text is not None:
+                runtime.predict([warmup_text])
+            return rule_report()
+
+        async def consume() -> None:
+            nonlocal failed, rules, timed_count, queue_seconds, inference_seconds
+            while not stopping:
+                if not pending:
+                    wake_worker.clear()
+                    # Reap an idle worker's group even without external health probes.
+                    try:
+                        await asyncio.wait_for(wake_worker.wait(), 1 if control.runner else None)
+                    except asyncio.TimeoutError:
+                        refresh_health()
+                    continue
+                future, (inputs, enqueued, deadline, api) = pending.popitem(last=False)
+                if future.done():
+                    continue
+                start = time.monotonic()
+                if start >= deadline:
+                    future.set_result((504, {"error": "Request deadline exceeded"}))
+                    continue
+                if not ready or app.state.exit_requested:
+                    future.set_result((503, {"error": "Inference unavailable"}))
+                    continue
+                queue_seconds += start - enqueued
+                model_deadline = start + inference_timeout
+                app.state.active = (future, min(deadline, model_deadline))
+                try:
+
+                    def predict() -> tuple[dict[str, Any], Any]:
+                        outputs = runtime.predict(inputs)
+                        payload = api.completion(outputs) if api else {"outputs": outputs}
+                        return payload, rule_report()
+
+                    payload, rules = await control.call(predict, model_deadline)
+                    result = (200, payload)
+                except InputRejected as error:
+                    result = (
+                        error.status,
+                        error.body if api else {"error": "Invalid inference request"},
+                    )
+                except WorkerDeadlineExceeded:
+                    failed = True
+                    if not future.done():
+                        future.set_result((504, {"error": "Inference deadline exceeded"}))
+                    # A cancelled/expired HTTP future does not cancel model supervision.
+                    app.state.failure = "Inference deadline exceeded"
+                    try:
+                        stop()
+                    finally:
+                        app.state.request_exit()
+                    return
+                except Exception:
+                    failed = True
+                    stop()
+                    result = (500, {"error": "Inference failed"})
+                finally:
+                    app.state.active = None
+                    inference_seconds += time.monotonic() - start
+                    timed_count += 1
+                if not future.done():
+                    future.set_result(result)
+
+        worker = None
+        try:
+            startup = asyncio.create_task(control.call(initialize, time.monotonic() + load_timeout))
+            app.state.startup = startup
+            try:
+                if app.state.exit_requested:
+                    startup.cancel()
+                rules = await startup
+            except asyncio.CancelledError:
+                if not app.state.exit_requested:
+                    raise
+                raise RuntimeError("Model startup interrupted by shutdown") from None
+            except WorkerDeadlineExceeded:
+                app.state.failure = "Model startup deadline exceeded"
+                raise RuntimeError(app.state.failure) from None
+            except Exception:
+                app.state.failure = "Inference runtime failed to initialize"
+                raise RuntimeError(app.state.failure) from None
+            finally:
+                app.state.startup = None
+            ready = True
+            failed = False
+            stopping = False
+            worker = asyncio.create_task(consume())
+            yield
+        finally:
+            stop()
+            if worker is not None:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+            assert cleanup is not None
+            done, _ = await asyncio.wait([cleanup], timeout=max(0, stop_by - time.monotonic()))
+            if not done:
+                app.state.failure = "Worker shutdown deadline exceeded"
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(_BoundedSend)
+    app.state.failure = None
+    app.state.active = None
+    app.state.drain = drain
+    app.state.startup = None
+    app.state.exit_requested = False
+    app.state.request_exit = lambda: None
+    app.state.refresh_health = lambda: None
+
+    async def read_inputs(request: Request, api: ChatAPI | None) -> list[Any]:
+        content = bytearray()
+        try:
+            if api and int(request.headers.get("content-length", "0")) > MAX_BODY_BYTES:
+                raise APIError(413, "request_too_large", "Request body exceeds 1 MB.")
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > MAX_BODY_BYTES:
+                    if api:
+                        raise APIError(413, "request_too_large", "Request body exceeds 1 MB.")
+                    raise InvalidInput
+                content.extend(chunk)
+            body = json.loads(content)
+            inputs = api.parse(body) if api else parse_inputs(body, allow_messages)
+            # Reject isolated surrogate escapes before sending JSON to the native worker.
+            for item in inputs:
+                if isinstance(item, str):
+                    item.encode("utf-8")
+                else:
+                    for message in item:
+                        message["content"].encode("utf-8")
+            return inputs
+        except APIError:
+            raise
+        except (ValueError, RecursionError, ClientDisconnect):
+            raise InvalidInput from None
+
+    async def dispatch(request: Request, api: ChatAPI | None) -> JSONResponse:
+        deadline = time.monotonic() + timeout
+
+        def respond(
+            status: int, payload: dict[str, Any], deadline: float | None = None
+        ) -> JSONResponse:
+            if api and status >= 400 and isinstance(payload.get("error"), str):
+                codes = {500: "inference_failed", 503: "runtime_unavailable", 504: "timeout"}
+                payload = APIError(status, codes[status], payload["error"]).body
+            response = JSONResponse(payload, status_code=status)
+            if deadline is not None and time.monotonic() >= deadline:
+                return respond(504, {"error": "Request deadline exceeded"})
+            status_counts[status] += 1
+            return response
+
+        if not ready or app.state.exit_requested:
+            return respond(503, {"error": "Inference unavailable"})
+        loop = asyncio.get_running_loop()
+        reader = asyncio.create_task(read_inputs(request, api))
+        readers.add(reader)
+        try:
+            done, _ = await asyncio.wait([reader], timeout=deadline - time.monotonic())
+            if not done:
+                return respond(504, {"error": "Request deadline exceeded"})
+            if stopping and reader.cancelled():
+                return respond(503, {"error": "Inference unavailable"}, deadline)
+            inputs = reader.result()
+        except APIError as error:
+            return respond(error.status, error.body, deadline)
+        except InvalidInput:
+            if api:
+                return respond(400, invalid_request().body, deadline)
+            return respond(400, {"error": "Invalid inference request"}, deadline)
+        finally:
+            readers.discard(reader)
+            if not reader.done():
+                reader.cancel()
+                with suppress(asyncio.CancelledError):
+                    await reader
+        if time.monotonic() >= deadline:
+            return respond(504, {"error": "Request deadline exceeded"})
+        if not ready or app.state.exit_requested:
+            return respond(503, {"error": "Inference unavailable"})
+        if len(pending) >= queue_size:
+            return respond(503, {"error": "Inference queue is full"})
+        future = loop.create_future()
+        pending[future] = (inputs, time.monotonic(), deadline, api)
+        wake_worker.set()
+        try:
+            status, result = await asyncio.wait_for(future, timeout=deadline - time.monotonic())
+        except asyncio.TimeoutError:
+            return respond(504, {"error": "Request deadline exceeded"})
+        finally:
+            pending.pop(future, None)
+        return respond(status, result, deadline)
+
+    @app.post("/infer")
+    async def infer(request: Request) -> JSONResponse:
+        return await dispatch(request, None)
+
+    if chat is not None:
+        from starlette.exceptions import HTTPException
+
+        @app.exception_handler(HTTPException)
+        async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+            if exc.status_code == 404 or request.url.path.startswith("/v1/"):
+                if exc.status_code == 405:
+                    error = APIError(405, "method_not_allowed", "HTTP method is not supported.")
+                else:
+                    error = APIError(exc.status_code, "not_found", "Endpoint is not available.")
+                return JSONResponse(error.body, status_code=exc.status_code, headers=exc.headers)
+            return JSONResponse(
+                {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+            )
+
+        @app.get("/v1/models")
+        async def models() -> JSONResponse:
+            assert chat is not None
+            return JSONResponse(chat.models())
+
+        @app.post("/v1/chat/completions")
+        async def completions(request: Request) -> JSONResponse:
+            return await dispatch(request, chat)
+
+    @app.get("/livez")
+    async def live() -> JSONResponse:
+        app.state.refresh_health()
+        return JSONResponse({"live": not failed}, status_code=503 if failed else 200)
+
+    @app.get("/readyz")
+    async def readiness() -> JSONResponse:
+        app.state.refresh_health()
+        payload = {"ready": ready, **({"rules": rules} if ready and rules is not None else {})}
+        return JSONResponse(payload, status_code=200 if ready else 503)
+
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        counters = [
+            "# TYPE guardrail_inference_requests_total counter",
+            *(
+                f'guardrail_inference_requests_total{{status="{status}"}} {count}'
+                for status, count in sorted(status_counts.items())
+            ),
+            "# TYPE guardrail_inference_queue_depth gauge",
+            f"guardrail_inference_queue_depth {len(pending)}",
+            "# TYPE guardrail_inference_executions_total counter",
+            f"guardrail_inference_executions_total {timed_count}",
+            "# TYPE guardrail_inference_queue_seconds_total counter",
+            f"guardrail_inference_queue_seconds_total {queue_seconds}",
+            "# TYPE guardrail_inference_seconds_total counter",
+            f"guardrail_inference_seconds_total {inference_seconds}",
+        ]
+        return PlainTextResponse("\n".join(counters) + "\n")
+
+    return app
+
+
+def serve_http(
+    load: Callable[[WorkerControl], Any],
+    port: int,
+    *,
+    allow_messages: bool = False,
+    chat: ChatAPI | None = None,
+    host: str = "127.0.0.1",
+    queue_size: int = 8,
+    timeout: float = 30,
+    inference_timeout: float = 30,
+    load_timeout: float = 600,
+    warmup_text: str | None = None,
+) -> None:
+    try:
+        import uvicorn
+    except ImportError as exc:
+        raise ValueError("Install the serve extra to start the HTTP server") from exc
+
+    app = create_app(
+        load,
+        allow_messages=allow_messages,
+        chat=chat,
+        queue_size=queue_size,
+        timeout=timeout,
+        inference_timeout=inference_timeout,
+        load_timeout=load_timeout,
+        warmup_text=warmup_text,
+    )
+
+    class InferenceServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            super().handle_exit(sig, frame)
+            # A second Ctrl+C must break our wait, but Uvicorn's force_exit
+            # would also skip the lifespan shutdown that reaps the model.
+            force = self.force_exit
+            self.force_exit = False
+            # Uvicorn checks should_exit only after lifespan startup returns.
+            # Cancel the load task, never the lifespan that reaps its process.
+            app.state.exit_requested = True
+            startup = app.state.startup
+            if startup is not None:
+                startup.get_loop().call_soon_threadsafe(startup.cancel)
+            else:
+                asyncio.get_running_loop().call_soon_threadsafe(app.state.drain, force)
+
+        async def shutdown(self, sockets: Any = None) -> None:
+            app.state.drain()
+            # Uvicorn's send grace starts only after the active request settles.
+            # A fatal timeout resolves its future immediately, even during SIGTERM.
+            if app.state.active is not None:
+                future, deadline = app.state.active
+                await asyncio.wait([future], timeout=max(0, deadline - time.monotonic()))
+            await super().shutdown(sockets=sockets)
+
+    server = InferenceServer(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            http=_http_protocol(),
+            access_log=False,
+            timeout_graceful_shutdown=SEND_GRACE,
+        )
+    )
+    app.state.request_exit = lambda: setattr(server, "should_exit", True)
+    server.run()
+    if app.state.failure:
+        raise ServeError(app.state.failure)
+    if not server.started:
+        raise ServeError("HTTP server failed to start")

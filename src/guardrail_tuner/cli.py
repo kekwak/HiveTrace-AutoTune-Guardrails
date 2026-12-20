@@ -16,6 +16,7 @@ from .manifest import Recorder, write_manifest
 from .model_tuning import tune_model
 from .optimize import optimize
 from .rules import rule_features, select_rules
+from .serving import ServeError
 from .workload import DEFAULT_BATCH_SIZES, DEFAULT_BUCKETS, Workload
 
 
@@ -169,6 +170,9 @@ def main() -> int:
     evaluation.add_argument("--config", required=True)
     evaluation.add_argument("--output", required=True)
     evaluation.add_argument("--baseline-ref")
+    quality_mode = evaluation.add_mutually_exclusive_group()
+    quality_mode.add_argument("--quality", action="store_true", help="Also evaluate tails_v2")
+    quality_mode.add_argument("--quality-only", action="store_true", help="Evaluate only tails_v2")
     evaluation.add_argument("--debug", action="store_true", help="Print the full saved report JSON")
     evaluation.add_argument(
         "--quiet", action="store_true", help="Hide progress, not warnings or errors"
@@ -184,13 +188,29 @@ def main() -> int:
     run.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
     api = commands.add_parser(
         "serve",
-        help="Serve native inference via /infer and /v1/chat/completions on localhost",
+        help="Serve native inference via /infer and /v1/chat/completions",
         description="Native v2 configurations expose Chat Completions and /infer. "
         "Historical text-only/exported configurations retain /infer only. "
         "Execution settings come from --config; HTTP requests cannot override them.",
     )
     api.add_argument("--config", required=True)
     api.add_argument("--port", type=int, default=8000)
+    api.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
+    api.add_argument("--queue-size", type=int, default=8, help="Maximum waiting inference requests")
+    api.add_argument("--timeout", type=float, default=30, help="HTTP request deadline in seconds")
+    api.add_argument(
+        "--inference-timeout",
+        type=float,
+        default=30,
+        help="Worker deadline in seconds from dispatch; expiry stops serve",
+    )
+    api.add_argument(
+        "--load-timeout",
+        type=float,
+        default=600,
+        help="Model loading deadline in seconds including warmup, excluding DNS and port binding",
+    )
+    api.add_argument("--warmup-text", help="Run one text input before accepting requests")
     api.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
     datasets_parser = commands.add_parser(
         "datasets", help="Load and inspect quality and performance datasets"
@@ -284,6 +304,7 @@ def main() -> int:
         add_dataset_options(datasets_parser, role)
     args = parser.parse_args()
 
+    diagnostic_phase = "startup"
     recorder = None
     observation = None
     output_dir_was_usable = False
@@ -302,7 +323,8 @@ def main() -> int:
             source = raw["baseline"]["weights"]
             metadata = (
                 sdk_metadata(raw["baseline"])
-                if raw["baseline"].get("adapter") in ("gliner", "laya")
+                if raw["baseline"].get("adapter")
+                in ("gliner", "laya", "gliclass", "gliner2_schema", "dual_head", "nandi_generation")
                 else inspect_model(source.get("repo", source.get("path")), source.get("revision"))
             )
             result = make_plan(raw, metadata)
@@ -314,13 +336,43 @@ def main() -> int:
         if args.command == "eval":
             from .u1_bridge import display_report, evaluate, module
 
+            quality_configs = None
+            if args.quality or args.quality_only:
+                from .eval_quality import quality_plan, run_quality
+
+                if args.quality_only and args.baseline_ref:
+                    raise ValueError("--baseline-ref applies only to speed evaluation")
+                quality_configs = quality_plan(args.config)
+            if args.quality_only and quality_configs is not None:
+                destination = Path(args.output).expanduser().resolve()
+                destination.mkdir(parents=True, exist_ok=False)
+                diagnostic_phase = "quality"
+                run_quality(quality_configs, destination / "quality")
+                print(
+                    json.dumps({"quality_report": str(destination / "quality/quality_report.json")})
+                )
+                return 0
             with module("cli_events").Observation(quiet=args.quiet) as observation:
                 result = evaluate(args.config, args.output, args.baseline_ref)
             for diagnostic in observation.diagnostics():
                 print(json.dumps(diagnostic), file=sys.stderr)
             shown = result if args.debug else display_report(result, args.output)
+            if quality_configs is not None and (
+                result.get("complete") or result.get("status") == "partial_oom"
+            ):
+                quality_dir = Path(args.output).expanduser().resolve() / "quality"
+                diagnostic_phase = "quality"
+                run_quality(quality_configs, quality_dir)
+                shown = {**shown, "quality_report": str(quality_dir / "quality_report.json")}
             print(json.dumps(shown, indent=2, ensure_ascii=False))
-            return 0 if result.get("complete") else 1
+            return (
+                0
+                if (
+                    result.get("complete")
+                    and result.get("status") not in ("partial_oom", "rejected")
+                )
+                else 1
+            )
         if args.command == "report":
             from .u1_bridge import display_report, offline_report
 
@@ -337,9 +389,9 @@ def main() -> int:
             from .u1_bridge import execution, read_document, run_native, serve_native
 
             document = read_document(args.config)
-            native = (
-                document.get("plan_version") == 2
-                or document.get("execution", {}).get("version") == 2
+            execution_config = document.get("execution")
+            native = document.get("plan_version") == 2 or (
+                isinstance(execution_config, dict) and execution_config.get("version") == 2
             )
             if native:
                 native_command = True
@@ -347,7 +399,16 @@ def main() -> int:
                 if args.command == "serve":
                     if not 0 <= args.port <= 65535:
                         raise ValueError("Invalid port")
-                    serve_native(selected, args.port)
+                    serve_native(
+                        selected,
+                        args.port,
+                        queue_size=args.queue_size,
+                        host=args.host,
+                        timeout=args.timeout,
+                        inference_timeout=args.inference_timeout,
+                        load_timeout=args.load_timeout,
+                        warmup_text=args.warmup_text,
+                    )
                 else:
                     if args.messages and args.text:
                         raise ValueError("Use --messages or --text, not both")
@@ -360,12 +421,25 @@ def main() -> int:
                     )
                     _print_run_result(run_native(selected, inputs), args.debug)
                 return 0
+            if not isinstance(execution_config, dict):
+                raise ValueError("No executable plan: expected an execution object")
+            if execution_config.get("version") == 1 and args.variant == "baseline":
+                raise ValueError("--variant baseline requires a version 2 plan")
             if args.command == "run" and args.messages:
                 raise ValueError("Role messages require a native version 2 plan")
         if args.command == "serve":
             if not 0 <= args.port <= 65535:
                 raise ValueError("Invalid port")
-            serve(read_execution(args.config), args.port)
+            serve(
+                read_execution(args.config),
+                args.port,
+                queue_size=args.queue_size,
+                host=args.host,
+                timeout=args.timeout,
+                inference_timeout=args.inference_timeout,
+                load_timeout=args.load_timeout,
+                warmup_text=args.warmup_text,
+            )
             return 0
         if args.command == "run":
             config = read_execution(args.config)
@@ -546,6 +620,8 @@ def main() -> int:
             else:
                 result["run_manifest"] = manifest
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, KeyboardInterrupt) as exc:
+        if isinstance(exc, ServeError):
+            parser.exit(1, f"guardrail-tuner: {exc}\n")
         if native_command:
             from .u1_bridge import module
 
@@ -554,7 +630,7 @@ def main() -> int:
                 diagnostic = (
                     observation.errors[0]
                     if observation and observation.errors
-                    else events.error_record(exc, phase="startup")
+                    else events.error_record(exc, phase=diagnostic_phase)
                 )
                 path = events.persist(diagnostic)
             except (OSError, ValueError, ImportError):

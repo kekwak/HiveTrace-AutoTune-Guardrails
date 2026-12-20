@@ -132,3 +132,41 @@ def test_run_outputs_metadata_only_in_debug(
     assert cli.main() == 0
     assert calls == [["test"]]
     assert json.loads(capsys.readouterr().out) == (result if debug else {"outputs": outputs})
+
+
+@pytest.mark.parametrize("command", ["run", "serve"])
+def test_run_and_serve_reject_plan_without_execution(tmp_path, command):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["D3Model"], "auto_map": {"AutoModel": "modeling_d3.D3Model"}})
+    )
+    plan = run_cli("plan", tmp_path)
+    assert plan.returncode == 0, plan.stderr
+    assert json.loads(plan.stdout)["execution"] is None
+    path = tmp_path / "plan.json"
+    path.write_text(plan.stdout)
+
+    args = ("--text", "test") if command == "run" else ("--port", "0")
+    result = run_cli(command, "--config", path, *args)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert (
+        result.stderr.strip() == "guardrail-tuner: No executable plan: expected an execution object"
+    )
+
+
+@pytest.mark.parametrize("command", ["run", "serve"])
+def test_run_and_serve_reject_baseline_variant_for_v1(tmp_path, command):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["DebertaV2ForSequenceClassification"]})
+    )
+    plan = run_cli("plan", tmp_path)
+    assert plan.returncode == 0, plan.stderr
+    assert json.loads(plan.stdout)["execution"]["version"] == 1
+    path = tmp_path / "plan.json"
+    path.write_text(plan.stdout)
+
+    args = ("--text", "test") if command == "run" else ("--port", "0")
+    result = run_cli(command, "--config", path, "--variant", "baseline", *args)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "guardrail-tuner: --variant baseline requires a version 2 plan"

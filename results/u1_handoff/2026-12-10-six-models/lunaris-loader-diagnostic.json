@@ -1,0 +1,53 @@
+{
+  "diagnostic_only": true,
+  "quality_evaluated": false,
+  "loader": "native_constructor_strict_safetensors_cpu",
+  "checkpoint_tensors_equal": 138,
+  "status": "passed",
+  "checks": [
+    {
+      "batch_size": 1,
+      "heads": {
+        "injection_logits": {
+          "shape": [
+            1,
+            2
+          ],
+          "dtype": "torch.bfloat16",
+          "finite": true
+        },
+        "safety_logits": {
+          "shape": [
+            1,
+            2
+          ],
+          "dtype": "torch.bfloat16",
+          "finite": true
+        }
+      },
+      "native_classify_passed": true
+    },
+    {
+      "batch_size": 2,
+      "heads": {
+        "injection_logits": {
+          "shape": [
+            2,
+            2
+          ],
+          "dtype": "torch.bfloat16",
+          "finite": true
+        },
+        "safety_logits": {
+          "shape": [
+            2,
+            2
+          ],
+          "dtype": "torch.bfloat16",
+          "finite": true
+        }
+      },
+      "native_classify_passed": true
+    }
+  ]
+}

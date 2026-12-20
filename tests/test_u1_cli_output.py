@@ -351,6 +351,67 @@ def test_eval_report_same_view_and_debug_full_return(monkeypatch, tmp_path, caps
     assert json.loads(capsys.readouterr().out) == full
 
 
+def test_v6_short_view_keeps_coverage_verdict_and_interval():
+    full = {
+        "status": "partial_oom",
+        "complete": False,
+        "result_version": 6,
+        "acceptance_version": 1,
+        "coverage": {"declared": 2, "available": 1, "measured": 1},
+        "excluded_cells": ["B1/2"],
+        "all_available_cells_faster": True,
+        "all_available_cells_meet_threshold": True,
+        "cells": {
+            "B1/1": {
+                "status": "passed",
+                "complete": True,
+                "verdict_status": "within_tolerance",
+                "verdicts": {"status": "within_tolerance", "within_tolerance": True},
+                "p95": {"ratio_interval_95": [0.6, 0.8]},
+                "p95_reduction": {"ratio_interval_95": [0.6, 0.8]},
+            }
+        },
+    }
+    shown = report_summary(report_view(full))
+    for key in (
+        "status",
+        "complete",
+        "result_version",
+        "acceptance_version",
+        "coverage",
+        "excluded_cells",
+        "all_available_cells_faster",
+        "all_available_cells_meet_threshold",
+    ):
+        assert shown[key] == full[key]
+    assert shown["cells"]["B1/1"]["verdicts"]["within_tolerance"] is True
+    assert shown["cells"]["B1/1"]["p95_reduction"] == full["cells"]["B1/1"]["p95_reduction"]
+    assert shown["cells"]["B1/1"]["p95_ratio_interval_95"] == [0.6, 0.8]
+
+
+@pytest.mark.parametrize("status,complete", [("partial_oom", False), ("rejected", True)])
+def test_restricted_or_rejected_eval_is_not_full_pass(
+    monkeypatch, tmp_path, capsys, status, complete
+):
+    monkeypatch.setattr(
+        u1_bridge, "evaluate", lambda *args: {"status": status, "complete": complete, "cells": {}}
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "guardrail-tuner",
+            "eval",
+            "--config",
+            "plan",
+            "--output",
+            str(tmp_path / "result"),
+            "--quiet",
+        ],
+    )
+    assert cli.main() == 1
+
+
 def test_quiet_does_not_hide_structured_error(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
 

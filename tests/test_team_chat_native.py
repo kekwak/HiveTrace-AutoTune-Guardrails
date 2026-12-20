@@ -10,11 +10,48 @@ from unittest.mock import Mock
 
 import pytest
 
-from guardrail_tuner.chat_api import APIError, ChatAPI, InputRejected
+from guardrail_tuner.chat_api import InputRejected
 from u1_benchmark import cli_integration, v4_planning, v4_worker
-from u1_benchmark.contracts import validate_response
-from u1_benchmark.messages import UnsupportedInput, messages
+from u1_benchmark.messages import UnsupportedInput
 from u1_benchmark.precision import PrecisionGuard
+
+
+def nandi_fixture(directory):
+    import torch
+    from test_u1_nandi_family import Tokenizer, preparer
+
+    from u1_benchmark.family_adapter import FamilyAdapter
+    from u1_benchmark.nandi_family import NandiAdapter
+
+    class TorchTokenizer(Tokenizer):
+        def pad(self, rows, padding, return_tensors):
+            values = super().pad(rows, padding, return_tensors)
+            return {key: torch.tensor(value.tolist()) for key, value in values.items()}
+
+    class Generator(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1))
+
+        def forward(self, input_ids, attention_mask):
+            return input_ids * self.weight
+
+        def generate(self, input_ids, attention_mask, **kwargs):
+            self(input_ids=input_ids, attention_mask=attention_mask)
+            marker = [10 + ord(c) for c in "|response:"]
+            suffixes = []
+            for row in input_ids.tolist():
+                paired = any(row[i : i + len(marker)] == marker for i in range(len(row)))
+                suffixes.append([42 if paired else 41, 0])
+            return torch.cat((input_ids, torch.tensor(suffixes)), dim=1)
+
+    p = preparer()
+    p.tokenizer = TorchTokenizer()
+    native = NandiAdapter.__new__(NandiAdapter)
+    FamilyAdapter.__init__(native, p.spec, directory, p, Generator().eval(), device="cpu")
+    # Only production GPU/precision enforcement is bypassed, not generation parsing.
+    native.check_device = Mock()
+    return native
 
 
 @pytest.mark.parametrize(
@@ -31,6 +68,12 @@ from u1_benchmark.precision import PrecisionGuard
         "classifier",
         "d3",
         "external",
+        "promptguard",
+        "gliguard",
+        "opir_multilang",
+        "opir_large",
+        "lunaris",
+        "nandi",
     ],
 )
 def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, monkeypatch):
@@ -39,11 +82,42 @@ def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, 
 
     torch.set_num_threads(1)
     with ExitStack() as cleanup:
-        if name == "classifier":
+        if name in ("classifier", "promptguard"):
             from test_u1_classifier_family import adapter
 
             native = adapter(tmp_path, family="deberta")
             cleanup.callback(native.close)
+        elif name in ("gliguard", "lunaris"):
+            from test_u1_schema_families import gliguard_fixture, lunaris_fixture
+
+            native = gliguard_fixture() if name == "gliguard" else lunaris_fixture()
+            cleanup.callback(native.close)
+            native.check_device = Mock()
+            native.metadata["precision"] = dict(PRECISION)
+            if name == "gliguard":
+                native.metadata["labels"] = native.labels
+            else:
+                from u1_benchmark.lunaris_family import HEADS
+
+                native.metadata["labels"] = [
+                    json.dumps(
+                        {"injection": injection, "safety": safety},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    for injection in HEADS["injection"]
+                    for safety in HEADS["safety"]
+                ]
+        elif name in ("opir_multilang", "opir_large"):
+            from test_u1_gliclass_family import adapter
+
+            native = adapter(segment_embeddings=name == "opir_large")
+            cleanup.callback(native.close)
+            native.metadata["labels"] = native.labels
+        elif name == "nandi":
+            native = nandi_fixture(tmp_path)
+            cleanup.callback(native.close)
+            native.metadata["precision"] = dict(PRECISION)
         elif name == "d3":
             from test_d3_family import Fixture
 
@@ -89,6 +163,9 @@ def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, 
             except UnsupportedInput:
                 rejected.append(conversation)
                 continue
+            if index.get("supported") is False:
+                rejected.append(conversation)
+                continue
             answer = native.verify_batch([conversation], [index])[0]
             rows.append(
                 {
@@ -99,6 +176,7 @@ def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, 
                     "slices": {"format": str(number)},
                 }
             )
+        assert rows, "The CPU fixture must accept at least one supported conversation"
         expected = {r["id"]: native.request_batch([r["messages"]])[0] for r in rows}
         indices = [dict(r["index"]) for r in rows]
         guard = PrecisionGuard(native, required=True)
@@ -124,7 +202,7 @@ def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, 
         )
         assert {r["ids"][0]: r["scores"][0] for r in speed["rows"]} == expected
 
-        labels = native.metadata["labels"]
+        labels = native.metadata.setdefault("labels", sorted({row["target"] for row in rows}))
         mapping = {
             "labels": labels,
             "targets": {v: v for v in labels},
@@ -175,35 +253,32 @@ def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, 
             assert result["status"] == "passed", result
             return result["outputs"]
 
-        failure = Mock()
-        api = ChatAPI(
-            predict=predict,
-            model_id="fixture",
-            enabled=True,
-            messages=messages,
-            response=validate_response,
-            failure=failure,
-        )
+        from test_u1_chat_api import request, serving
+
+        runtime = SimpleNamespace(predict=predict, close=lambda: None)
         try:
             assert send({"operation": "load"})["status"] == "ready"
-            for conversation in rejected:
-                with pytest.raises(APIError) as error:
-                    api.dispatch(
-                        "POST",
-                        "/v1/chat/completions",
-                        {
-                            "model": "fixture",
-                            "messages": conversation,
-                        },
+            model_id = native.spec.get("weights", {}).get("repo", "guardrail")
+            with serving(monkeypatch, runtime, spec=native.spec) as (url, load):
+                status, listing = request(url, "/v1/models")
+                assert status == 200
+                assert [model["id"] for model in listing["data"]] == [model_id]
+                for conversation in rejected:
+                    body = {"model": model_id, "messages": conversation}
+                    assert request(url, "/v1/chat/completions", body)[0] == 400
+                for row in rows:
+                    body = {"model": model_id, "messages": row["messages"]}
+                    status, answer = request(url, "/v1/chat/completions", body)
+                    assert status == 200
+                    content = answer["choices"][0]["message"]["content"]
+                    assert json.loads(content) == expected[row["id"]]
+                    assert request(url, "/infer", {"messages": row["messages"]}) == (
+                        200,
+                        {"outputs": [expected[row["id"]]]},
                     )
-                assert error.value.status == 400
-            for row in rows:
-                body = {"model": "fixture", "messages": row["messages"]}
-                answer = api.dispatch("POST", "/v1/chat/completions", body)
-                assert json.loads(answer["choices"][0]["message"]["content"]) == expected[row["id"]]
-                assert predict([row["messages"]]) == [expected[row["id"]]]
+                    assert predict([row["messages"]]) == [expected[row["id"]]]
+                load.assert_called_once()
             assert [native.index(r["messages"]) for r in rows] == indices
-            failure.assert_not_called()
         finally:
             incoming.put(None)
             thread.join(timeout=15)
