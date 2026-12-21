@@ -96,6 +96,15 @@ ProtectAI прошёл обе ячейки. Полный повтор AccuKnox �
 [GLiNER: профилирование](results/profiling/GLiNER-Guard-Omni/README.md) ·
 [GLiNER ONNX/compile](results/comparison/gliner/REPORT.md) ·
 [T4 screening измерителя](docs/benchmark.md)
+
+- [HiveTraceGuard-Pro: профиль на T4](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/2e9d79efb091610c775b569f5a8d9dff1e706c1e/results/profiling/HiveTraceGuard-Pro/README.md).
+  На длинных входах основное время GPU занимал attention в FP32 при весах в FP16.
+  Измеряли генерацию одного токена на уже подготовленном входе, без токенизации.
+- [Laya: vLLM и PyTorch на двух T4](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/281cb91a2d9c9ce6c504c1a3a850353217749395/results/vllm-t4/LAYA-FINAL.md).
+  В режиме FP32 сравнивали только вычисление решения. vLLM не показал устойчивого
+  преимущества по пропускной способности перед PyTorch с группировкой по длине.
+  Штатный SDK с AMP не сравнивали. В проверке вердиктов усекли 547 из 9711 входов.
+
 ## Дополнительные проверки
 
 | Команда | Назначение |
