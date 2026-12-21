@@ -64,7 +64,9 @@ uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 `POST /v1/chat/completions` и `GET /v1/models` через одну загруженную модель
 и общую очередь. Экспортированный `optimize` classifier v2 поддерживает только `/infer`;
 [curl/SDK, поддерживаемые роли и ошибки](docs/u1_handoff.md#chat-completions-api).
-`--variant baseline` выбирает исходную модель. Разметка качества подключается
+`--variant baseline` выбирает исходную модель только в полном плане v2.
+В отдельном `execution.json` сохранён один вариант, запускайте его без этого флага.
+Разметка качества подключается
 отдельно; отсутствие flips не означает сохранённое safety-качество.
 
 ## Измерения и совместимость

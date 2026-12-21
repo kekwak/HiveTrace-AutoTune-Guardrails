@@ -181,6 +181,39 @@ def test_damaged_git_response_does_not_fall_back(tmp_path, monkeypatch, batch):
         u1_bridge._preset_documents(tmp_path)
 
 
+@pytest.mark.parametrize("preset", ["protectai", "laya"])
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        (key, value)
+        for key in ("baseline", "weights", "execution")
+        for value in (None, ["private-input"])
+    ]
+    + [("weights", {}), ("weights", {"repo": " "})],
+)
+def test_malformed_plan_stops_before_metadata(
+    tmp_path, monkeypatch, capsys, preset, field, invalid
+):
+    raw = deepcopy(PRESETS[preset])
+    target = raw if field == "baseline" else raw["baseline"]
+    target[field] = invalid
+    source = tmp_path / "baseline.json"
+    source.write_text(json.dumps(raw))
+    output = tmp_path / "plan.json"
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "inspect_model", lambda *_: pytest.fail("unexpected HF lookup"))
+    monkeypatch.setattr(u1_bridge, "sdk_metadata", lambda *_: pytest.fail("unexpected SDK lookup"))
+    monkeypatch.setattr(
+        sys, "argv", ["gt", "plan", "--config", str(source), "--output", str(output)]
+    )
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    streams = capsys.readouterr()
+    assert error.value.code == 1 and not output.exists()
+    assert json.loads(streams.out)["code"] == "invalid_configuration"
+    assert "private-input" not in streams.out + streams.err and "Traceback" not in streams.err
+
+
 def test_explicit_config_does_not_need_git(tmp_path, monkeypatch, capsys):
     source = tmp_path / "baseline.json"
     source.write_text(json.dumps(PRESETS["protectai"]))

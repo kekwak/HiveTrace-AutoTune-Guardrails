@@ -25,7 +25,9 @@
 | `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; `/infer`, классификация, текст и чат для нативного v2, по умолчанию localhost (extra `serve`) | Да |
 
 Для планов У1 `run/serve` по умолчанию выбирают candidate, а
-`--variant baseline` выбирает baseline. Execution v1 удалён: все старые v1-документы
+`--variant baseline` выбирает baseline только в полном плане v2.
+Для отдельного `execution.json` не указывайте `--variant baseline`: второго варианта в нём нет.
+Execution v1 удалён: все старые v1-документы
 отклоняются до загрузки модели. У `plan` больше нет `--device`. Конвертера нет:
 `gt plan --config <cfg> --output plan.json`. `run` выводит `outputs`, а `--debug` добавляет метаданные.
 `eval/report` выводят краткий пользовательский JSON `view_version=2`; их `--debug`

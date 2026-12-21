@@ -109,11 +109,16 @@ def _plan(args: argparse.Namespace) -> int:
         )
 
     spec = raw["baseline"]
+    if not isinstance(spec, dict):
+        raise ValueError("Expected a baseline object")
     source = spec["weights"]
-    if (
-        spec.get("execution", {}).get("trust_remote_code") is True
-        or spec.get("adapter") == "nandi_generation"
-    ):
+    runtime = spec["execution"]
+    if not isinstance(source, dict) or not isinstance(runtime, dict):
+        raise ValueError("Expected weights and execution objects")
+    model = source.get("repo", source.get("path"))
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Expected a weights repo or path")
+    if runtime.get("trust_remote_code") is True or spec.get("adapter") == "nandi_generation":
         print(
             "guardrail-tuner: inference requires trust_remote_code=true; "
             "review the pinned code before execution.",
@@ -124,7 +129,7 @@ def _plan(args: argparse.Namespace) -> int:
             sdk_metadata(spec)
             if spec.get("adapter")
             in ("gliner", "laya", "gliclass", "gliner2_schema", "dual_head", "nandi_generation")
-            else inspect_model(source.get("repo", source.get("path")), source.get("revision"))
+            else inspect_model(model, source.get("revision"))
         )
     except Exception as error:
         # SDK metadata and plain config.json use different Hub clients across environments.
@@ -224,7 +229,10 @@ def main() -> int:
     run.add_argument("--debug", action="store_true", help="Include inference metadata in JSON")
     run.add_argument("--text", action="append", help="Input text; repeat for multiple inputs")
     run.add_argument("--messages", help="JSON file containing one ordered conversation")
-    run.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
+    variant_help = "Select a plan variant (default: candidate). Baseline requires a full v2 plan."
+    run.add_argument(
+        "--variant", choices=("baseline", "candidate"), default="candidate", help=variant_help
+    )
     api = commands.add_parser(
         "serve",
         help="Serve native inference via /infer, /classify and text or chat completions",
@@ -251,7 +259,9 @@ def main() -> int:
         help="Model loading deadline in seconds including warmup, excluding DNS and port binding",
     )
     api.add_argument("--warmup-text", help="Run one text input before accepting requests")
-    api.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
+    api.add_argument(
+        "--variant", choices=("baseline", "candidate"), default="candidate", help=variant_help
+    )
     datasets_parser = commands.add_parser(
         "datasets", help="Load and inspect quality and performance datasets"
     )
@@ -417,7 +427,13 @@ def main() -> int:
             )
             return 0
         if args.command in ("run", "serve"):
-            from .u1_bridge import execution, read_document, run_native, serve_native
+            from .u1_bridge import (
+                BaselineUnavailable,
+                execution,
+                read_document,
+                run_native,
+                serve_native,
+            )
 
             document = read_document(args.config)
             execution_config = document.get("execution")
@@ -432,7 +448,21 @@ def main() -> int:
             ):
                 raise ValueError("Expected a native v2 plan or execution.version=2")
             native_command = True
-            selected = execution(document, args.variant, Path(args.config).resolve().parent)
+            try:
+                selected = execution(document, args.variant, Path(args.config).resolve().parent)
+            except BaselineUnavailable as error:
+                # Exported classifiers also run from a wheel without checkout diagnostics.
+                print(
+                    json.dumps(
+                        {
+                            "status": "failed",
+                            "code": "invalid_configuration",
+                            "command": args.command,
+                            "action": str(error),
+                        }
+                    )
+                )
+                parser.exit(1, f"guardrail-tuner: {error}\n")
             if args.command == "serve":
                 if not 0 <= args.port <= 65535:
                     raise ValueError("Invalid port")

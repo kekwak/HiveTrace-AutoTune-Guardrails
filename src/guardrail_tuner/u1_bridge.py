@@ -29,6 +29,10 @@ class PinnedEnvironmentMissing(ValueError):
     pass
 
 
+class BaselineUnavailable(ValueError):
+    """A standalone execution has no separate baseline to select."""
+
+
 def checkout() -> Path:
     root = Path(__file__).resolve().parents[2]
     if not (root / "tools/benchmark.py").is_file() or not (root / "u1_benchmark").is_dir():
@@ -326,6 +330,10 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
         )
     ):
         raise ValueError("The saved configuration failed output agreement")
+    if variant == "baseline" and not selects_baseline:
+        raise BaselineUnavailable(
+            "Use a full v2 plan for --variant baseline or omit --variant for a saved execution."
+        )
     if type(result.get("batch_size")) is not int or result["batch_size"] < 1:
         raise ValueError("Execution batch_size must be positive")
     if result.get("variant", {}).get("adapter") == "exported_sequence_classification":

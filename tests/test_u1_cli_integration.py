@@ -116,6 +116,46 @@ def test_eval_rejects_mixed_document_before_runtime(tmp_path, quality, null_exec
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("command", ["run", "serve"])
+@pytest.mark.parametrize("exported", [False, True])
+def test_standalone_has_no_baseline(tmp_path, monkeypatch, capsys, command, exported):
+    from guardrail_tuner import cli, u1_bridge
+
+    native = plan()
+    saved = execution(native, "candidate")
+    if exported:
+        saved["variant"] = {
+            "adapter": "exported_sequence_classification",
+            "weights": {"path": "model"},
+            "tokenizer": {"path": "model"},
+            "execution": {"runtime": "pytorch", "device": "cpu"},
+        }
+        monkeypatch.setattr(u1_bridge, "module", lambda *_: pytest.fail("unexpected checkout"))
+    document = {"execution": saved}
+    assert (
+        execution(document, "candidate", tmp_path)["variant"]["adapter"]
+        == saved["variant"]["adapter"]
+    )
+    with pytest.raises(u1_bridge.BaselineUnavailable, match="--variant baseline"):
+        execution(document, "baseline", tmp_path)
+    path = tmp_path / "execution.json"
+    write(path, document)
+    monkeypatch.setattr(u1_bridge, "run_native", lambda *_: pytest.fail("unexpected inference"))
+    monkeypatch.setattr(
+        u1_bridge, "serve_native", lambda *a, **kw: pytest.fail("unexpected listener")
+    )
+    args = ["gt", command, "--config", str(path), "--variant", "baseline"]
+    if command == "run":
+        args += ["--text", "test"]
+    monkeypatch.setattr("sys.argv", args)
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    streams = capsys.readouterr()
+    assert error.value.code == 1 and "--variant baseline" in streams.err
+    diagnostic = json.loads(streams.out)
+    assert diagnostic["code"] == "invalid_configuration" and "full v2 plan" in diagnostic["action"]
+
+
 def test_saved_parity_failure_blocks_inference_but_speed_does_not():
     value = plan()
     value["evaluation"] = {"verdict_status": "changed", "status": "rejected"}

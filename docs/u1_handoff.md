@@ -169,7 +169,9 @@ eval отказывается от фиктивного сравнения. `nee
 имеют разный lifecycle и не дают обещания одинаковой latency динамического serve.
 Освобождение графа не означает обнуление reserved-пула PyTorch.
 
-`run/serve` выбирают candidate; `--variant baseline` выбирает исходную модель.
+Для полного плана v2 `run/serve` выбирают candidate; `--variant baseline` выбирает исходную модель.
+Отдельный `execution.json` содержит только сохранённый вариант. Запускайте его без
+`--variant baseline`, иначе CLI завершится до загрузки модели.
 `run --messages conversation.json` принимает один массив role/content сообщений.
 HTTP `POST /infer`: `{"inputs":["text"]}` либо `{"messages":[...]}`.
 Сервис держит одну модель в отдельном процессе, без baseline-прогонов на каждом
