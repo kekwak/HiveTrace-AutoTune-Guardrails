@@ -171,7 +171,7 @@ class Server:
     def request(self, path, inputs=None, timeout=12):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
-            if path == "/v1/chat/completions":
+            if path in ("/v1/chat/completions", "/v1/completions", "/classify"):
                 body = json.dumps(inputs)
             else:
                 body = json.dumps({"inputs": inputs}) if inputs is not None else None
@@ -408,13 +408,21 @@ def test_native_slow_upload_never_dispatches_and_worker_recovers(tmp_path, path)
         assert [e["inputs"] for e in server.events() if e["kind"] == "predict"] == [[messages]]
 
 
-def test_chat_timeout_drains_shared_infer_queue_and_reaps_worker(tmp_path):
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions", "/classify"])
+def test_api_timeout_drains_shared_infer_queue_and_reaps_worker(tmp_path, path):
     with _serve(tmp_path, family="native") as server:
         server.wait_for(server.ready)
         model = json.loads(server.request("/v1/models")[1])["data"][0]["id"]
-        body = {"model": model, "messages": [{"role": "user", "content": "hang"}]}
+        body = {
+            "/v1/chat/completions": {
+                "model": model,
+                "messages": [{"role": "user", "content": "hang"}],
+            },
+            "/v1/completions": {"model": model, "prompt": "hang"},
+            "/classify": {"input": "hang"},
+        }[path]
         with ThreadPoolExecutor(max_workers=2) as clients:
-            active = clients.submit(server.request, "/v1/chat/completions", body)
+            active = clients.submit(server.request, path, body)
             server.wait_event("descendant")
             dispatched = next(e["at"] for e in server.events() if e["kind"] == "predict")
             queued = clients.submit(server.request, "/infer", ["queued"])

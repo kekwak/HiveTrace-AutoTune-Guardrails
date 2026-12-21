@@ -7,14 +7,14 @@ import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from typing import Any
 
-from .chat_api import APIError, ChatAPI, InputRejected, invalid_request
+from .chat_api import MAX_INPUTS, APIError, ChatAPI, InputRejected, invalid_request
 from .jsonl_process import WorkerDeadlineExceeded
 from .serve_process import WorkerControl
 
 MAX_BODY_BYTES = 1_000_000
-MAX_INPUTS = 128
 SEND_GRACE = 5
 SHUTDOWN_GRACE = 10
 
@@ -246,6 +246,8 @@ def create_app(
 
                     def predict() -> tuple[dict[str, Any], Any]:
                         outputs = runtime.predict(inputs)
+                        if api and (not isinstance(outputs, list) or len(outputs) != len(inputs)):
+                            raise ValueError("Native response count differs from input count")
                         payload = api.completion(outputs) if api else {"outputs": outputs}
                         return payload, rule_report()
 
@@ -413,9 +415,13 @@ def create_app(
     if chat is not None:
         from starlette.exceptions import HTTPException
 
+        text_api = replace(chat, kind="text")
+        classify_api = replace(chat, kind="classify")
+
         @app.exception_handler(HTTPException)
         async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
-            if exc.status_code == 404 or request.url.path.startswith("/v1/"):
+            path = request.url.path
+            if exc.status_code == 404 or path.startswith("/v1/") or path == "/classify":
                 if exc.status_code == 405:
                     error = APIError(405, "method_not_allowed", "HTTP method is not supported.")
                 else:
@@ -433,6 +439,14 @@ def create_app(
         @app.post("/v1/chat/completions")
         async def completions(request: Request) -> JSONResponse:
             return await dispatch(request, chat)
+
+        @app.post("/v1/completions")
+        async def text_completions(request: Request) -> JSONResponse:
+            return await dispatch(request, text_api)
+
+        @app.post("/classify")
+        async def classify(request: Request) -> JSONResponse:
+            return await dispatch(request, classify_api)
 
     @app.get("/livez")
     async def live() -> JSONResponse:

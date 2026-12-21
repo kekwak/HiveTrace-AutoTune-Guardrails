@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from dataclasses import replace
 from io import StringIO
 from unittest.mock import Mock
 
@@ -22,6 +23,34 @@ from u1_benchmark.messages import UnsupportedInput, messages
 
 USER = [{"role": "user", "content": "Library hours?"}]
 ASSISTANT = [{"role": "assistant", "content": "Nine oclock."}]
+NATIVE_ROUTES = ("/classify", "/v1/completions", "/v1/chat/completions")
+
+
+def route_body(path, text="Library hours?", *, model="test/guard"):
+    if path == "/infer":
+        return {"inputs": [text] if isinstance(text, str) else text}
+    key = {"/classify": "input", "/v1/completions": "prompt"}.get(path, "messages")
+    if key == "messages":
+        text = [{"role": "user", "content": text}]
+    return {"model": model, key: text}
+
+
+def native_results(path, result):
+    if path == "/infer":
+        return result["outputs"]
+    if path == "/classify":
+        assert [row["index"] for row in result["data"]] == list(range(len(result["data"])))
+        return [
+            {key: value for key, value in row.items() if key != "index"} for row in result["data"]
+        ]
+    choices = result["choices"]
+    assert [choice["index"] for choice in choices] == list(range(len(choices)))
+    for choice in choices:
+        assert choice["finish_reason"] == "stop" and choice["logprobs"] is None
+    return [
+        json.loads(choice["text"] if path == "/v1/completions" else choice["message"]["content"])
+        for choice in choices
+    ]
 
 
 @contextmanager
@@ -85,6 +114,263 @@ def api_for():
         messages=messages,
         response=validate_response,
     )
+
+
+@pytest.mark.parametrize("kind,path", [("classify", "/classify"), ("text", "/v1/completions")])
+def test_text_api_helpers_preserve_inputs_outputs_and_configuration(kind, path):
+    chat = api_for()
+    api = replace(chat, kind=kind)
+    texts = [" first ", "second"]
+    body = route_body(path, texts)
+    assert api.parse(body) == texts
+    assert body == route_body(path, texts)
+    assert api.models() == chat.models() and chat.kind == "chat"
+    outputs = [{"label": "safe"}, {"label": "unsafe", "generated_tokens": 1}]
+    result = api.completion(outputs)
+    assert native_results(path, result) == outputs
+    assert outputs == [{"label": "safe"}, {"label": "unsafe", "generated_tokens": 1}]
+    assert api.completion(outputs)["id"] != result["id"]
+
+
+@pytest.mark.parametrize("kind", ["classify", "text", "chat"])
+@pytest.mark.parametrize(
+    "outputs",
+    [None, {}, [], [{"label": "safe"}, {"label": ""}], [{"label": "safe", "metadata": "private"}]],
+)
+def test_api_completion_helpers_reject_invalid_native_outputs(kind, outputs):
+    with pytest.raises(ValueError):
+        replace(api_for(), kind=kind).completion(outputs)
+
+
+@pytest.mark.parametrize("path", NATIVE_ROUTES[:2])
+@pytest.mark.parametrize(
+    "texts", ["  Library hours?  ", ["first"], ["first", "second"], ["x"] * 128]
+)
+def test_text_routes_batch_contract_and_native_parity(path, texts):
+    from fastapi.testclient import TestClient
+
+    natives = [
+        {"label": "safe"},
+        {
+            "label": '{"injection":"safe","safety":"unsafe"}',
+            "scores": {"injection:safe": 0.8, "safety:unsafe": 0.7},
+            "score_type": "independent_probabilities",
+        },
+        {"label": "unsafe", "category": "S1", "generated_tokens": 4},
+    ]
+    inputs = [texts] if isinstance(texts, str) else texts
+    expected = [natives[i % len(natives)] for i in range(len(inputs))]
+    runtime = Mock(spec=["predict", "close"])
+    runtime.predict.return_value = expected
+    with TestClient(
+        create_app(lambda control: runtime, allow_messages=True, chat=api_for())
+    ) as client:
+        body = route_body(path, texts)
+        if path == "/classify":
+            del body["model"]
+        else:
+            body.update(n=1, stream=False)
+        response = client.post(path, json=body)
+        assert response.status_code == 200
+        result = response.json()
+        assert set(result) == {
+            "id",
+            "object",
+            "model",
+            "created",
+            "data" if path == "/classify" else "choices",
+        }
+        assert isinstance(result["id"], str) and result["id"]
+        assert type(result["created"]) is int and result["model"] == "test/guard"
+        assert result["object"] == ("list" if path == "/classify" else "text_completion")
+        assert native_results(path, result) == expected
+        runtime.predict.assert_called_once_with(inputs)
+        assert client.post("/infer", json={"inputs": inputs}).json() == {"outputs": expected}
+        for text, native in zip(inputs[:3], expected[:3]):
+            runtime.predict.return_value = [native]
+            chat = client.post(
+                "/v1/chat/completions", json=route_body("/v1/chat/completions", text)
+            )
+            assert chat.status_code == 200
+            assert native_results("/v1/chat/completions", chat.json()) == [native]
+    runtime.close.assert_called_once()
+
+
+@pytest.mark.parametrize("path", NATIVE_ROUTES[:2])
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        " \t\n",
+        [],
+        [""],
+        ["valid", " "],
+        ["valid", 1],
+        [True],
+        [["text"]],
+        USER,
+        1,
+        {},
+        ["x"] * 129,
+    ],
+)
+def test_text_routes_reject_invalid_inputs_atomically(path, value):
+    from fastapi.testclient import TestClient
+
+    runtime = Mock(spec=["predict", "close"])
+    with TestClient(create_app(lambda control: runtime, chat=api_for())) as client:
+        response = client.post(path, json=route_body(path, value))
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_request"
+        runtime.predict.assert_not_called()
+        assert client.get("/readyz").status_code == 200
+
+
+@pytest.mark.parametrize("path", NATIVE_ROUTES[:2])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"model": None},
+        {"model": 1},
+        {"user": "private"},
+        {"messages": USER},
+        {"temperature": 0},
+        {"max_tokens": 1},
+        {"max_completion_tokens": 1},
+        {"tools": []},
+        {"stop": "x"},
+        {"logprobs": 0},
+        {"echo": False},
+        {"suffix": "private"},
+        {"best_of": 1},
+        {"n": True},
+        {"n": 1.0},
+        {"n": 2},
+        {"n": None},
+        {"stream": True},
+        {"stream": 0},
+        {"stream": None},
+    ],
+)
+def test_text_routes_reject_unsupported_options(path, change):
+    from fastapi.testclient import TestClient
+
+    runtime = Mock(spec=["predict", "close"])
+    with TestClient(create_app(lambda control: runtime, chat=api_for())) as client:
+        response = client.post(path, json={**route_body(path), **change})
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_request"
+        assert "private" not in response.text
+        runtime.predict.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [(path, body) for path in NATIVE_ROUTES[:2] for body in (None, [], {}, {"model": "test/guard"})]
+    + [
+        ("/v1/completions", {"prompt": "valid"}),
+        ("/classify", {"input": "valid", "n": 1}),
+        ("/classify", {"input": "valid", "stream": False}),
+    ],
+)
+def test_text_routes_required_and_route_specific_fields(path, body):
+    from fastapi.testclient import TestClient
+
+    runtime = Mock(spec=["predict", "close"])
+    with TestClient(create_app(lambda control: runtime, chat=api_for())) as client:
+        response = client.post(
+            path, content=json.dumps(body), headers={"Content-Type": "application/json"}
+        )
+        assert response.status_code == 400
+        runtime.predict.assert_not_called()
+
+
+@pytest.mark.parametrize("path", NATIVE_ROUTES)
+def test_native_route_body_budget_and_utf8_rejection(path):
+    from fastapi.testclient import TestClient
+
+    runtime = Mock(spec=["predict", "close"])
+    with TestClient(create_app(lambda control: runtime, chat=api_for())) as client:
+        # No Content-Length: exercise the streamed-body limit rather than the header shortcut.
+        response = client.post(path, content=iter([b"x" * MAX_BODY_BYTES, b"x"]))
+        assert response.status_code == 413
+        assert response.json()["error"]["code"] == "request_too_large"
+        response = client.post(path, content=json.dumps(route_body(path, "\ud800")))
+        assert response.status_code == 400
+        runtime.predict.assert_not_called()
+
+
+@pytest.mark.parametrize("path", NATIVE_ROUTES)
+def test_native_route_body_deadline_is_safe_and_recoverable(path):
+    from httpx import ASGITransport, AsyncClient
+
+    runtime = Mock(spec=["predict", "close"])
+    runtime.predict.return_value = [{"label": "safe"}]
+    app = create_app(lambda control: runtime, chat=api_for(), timeout=0.05)
+
+    async def slow():
+        yield b'{"private":'
+        await asyncio.sleep(5)
+
+    async def exercise():
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            response = await client.post(path, content=slow())
+            assert response.status_code == 504
+            assert response.json()["error"]["code"] == "timeout"
+            assert "private" not in response.text
+            runtime.predict.assert_not_called()
+            assert (await client.post(path, json=route_body(path))).status_code == 200
+
+    asyncio.run(exercise())
+    runtime.close.assert_called_once()
+
+
+@pytest.mark.parametrize("path", NATIVE_ROUTES)
+def test_native_route_inference_deadline_is_fatal_across_routes(path):
+    from httpx import ASGITransport, AsyncClient
+
+    release, finished = threading.Event(), threading.Event()
+
+    def predict(inputs):
+        try:
+            assert release.wait(3)
+            return [{"label": "safe"}]
+        finally:
+            finished.set()
+
+    runtime = Mock(spec=["predict", "close"])
+    runtime.predict.side_effect = predict
+    runtime.close.side_effect = release.set
+    app = create_app(lambda control: runtime, chat=api_for(), timeout=2, inference_timeout=0.05)
+    app.state.request_exit = Mock()
+
+    async def exercise():
+        try:
+            async with (
+                app.router.lifespan_context(app),
+                AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+            ):
+                response = await client.post(path, json=route_body(path))
+                assert response.status_code == 504
+                assert response.json()["error"]["code"] == "timeout"
+                for target in NATIVE_ROUTES:
+                    response = await client.post(target, json=route_body(target))
+                    assert response.status_code == 503
+                    assert response.json()["error"]["code"] == "runtime_unavailable"
+                assert (await client.post("/infer", json=route_body("/infer"))).status_code == 503
+                assert (await client.get("/readyz")).status_code == 503
+        finally:
+            release.set()
+
+    asyncio.run(exercise())
+    assert finished.wait(2)
+    runtime.predict.assert_called_once()
+    runtime.close.assert_called_once()
+    app.state.request_exit.assert_called_once()
 
 
 @pytest.mark.parametrize("inputs", [USER, ASSISTANT, USER + ASSISTANT])
@@ -159,24 +445,29 @@ def test_invalid_chat_never_calls_model(change):
     assert "secret" not in json.dumps(caught.value.body) and "private" not in str(caught.value)
 
 
-def test_http_rejections_keep_runtime_alive(monkeypatch, capsys):
+@pytest.mark.parametrize("path", NATIVE_ROUTES)
+def test_http_rejections_keep_runtime_alive(monkeypatch, capsys, path):
     runtime = Mock(spec=["predict", "close"])
-    runtime.predict.side_effect = [InputRejected(), [{"label": "safe"}]]
+    runtime.predict.side_effect = [InputRejected(), [{"label": "safe"}], [{"label": "safe"}]]
     with serving(monkeypatch, runtime) as (url, _):
-        for path, method, raw, expected in [
-            ("/v1/chat/completions", "POST", b"{private", 400),
-            ("/v1/chat/completions", "POST", b'{"private": NaN}', 400),
+        for target, method, raw, expected in [
+            (path, "POST", b"{private", 400),
+            (path, "POST", b'{"private": NaN}', 400),
             ("/v1/models", "POST", b"{}", 405),
-            ("/v1/chat/completions", "GET", None, 405),
+            (path, "GET", None, 405),
+            (path, "PUT", b"{}", 405),
             ("/v1/models", "WHATEVER", None, 405),
             ("/unknown", "GET", None, 404),
         ]:
-            status, result = request(url, path, raw=raw, method=method)
+            status, result = request(url, target, raw=raw, method=method)
             assert status == expected and "error" in result
+            assert isinstance(result["error"], dict)
+            if expected == 405:
+                assert result["error"]["code"] == "method_not_allowed"
         assert (
             request(
                 url,
-                "/v1/chat/completions",
+                path,
                 raw=b"x",
                 headers={
                     "Content-Length": str(MAX_BODY_BYTES + 1),
@@ -184,26 +475,28 @@ def test_http_rejections_keep_runtime_alive(monkeypatch, capsys):
             )[0]
             == 413
         )
-        assert (
-            request(url, "/v1/chat/completions", {"model": "private", "messages": USER})[0] == 404
-        )
+        assert request(url, path, route_body(path, model="private"))[0] == 404
         runtime.predict.assert_not_called()
-        body = {"model": "test/guard", "messages": USER}
-        assert request(url, "/v1/chat/completions", body)[0] == 400
-        assert request(url, "/v1/chat/completions", body)[0] == 200
+        body = route_body(path)
+        status, result = request(url, path, body)
+        assert status == 400 and result["error"]["code"] == "unsupported_input"
+        assert request(url, path, body)[0] == 200
+        assert request(url, "/infer", {"inputs": ["text"]})[0] == 200
     runtime.close.assert_called_once()
     assert "private" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("HF_TOKEN=private"), ValueError("private bug")])
-def test_runtime_failure_is_fatal_and_safe(monkeypatch, capsys, failure):
+@pytest.mark.parametrize("path", NATIVE_ROUTES)
+def test_runtime_failure_is_fatal_and_safe(monkeypatch, capsys, failure, path):
     runtime = Mock(spec=["predict", "close"])
     runtime.predict.side_effect = failure
     with serving(monkeypatch, runtime) as (url, load):
-        body = {"model": "test/guard", "messages": USER}
-        for status in (500, 503):
-            actual, result = request(url, "/v1/chat/completions", body)
-            assert actual == status and "private" not in json.dumps(result)
+        actual, result = request(url, path, route_body(path))
+        assert actual == 500 and result["error"]["code"] == "inference_failed"
+        for target in NATIVE_ROUTES:
+            actual, result = request(url, target, route_body(target))
+            assert actual == 503 and "private" not in json.dumps(result)
         assert request(url, "/infer", {"inputs": ["another"]})[0] == 503
         runtime.predict.assert_called_once()
         load.assert_called_once()
@@ -226,6 +519,8 @@ def test_local_model_alias_and_exported_runtime(monkeypatch):
                 request(url, "/v1/chat/completions", {"model": "guardrail", "messages": USER})[0]
                 == expected
             )
+            for path in NATIVE_ROUTES[:2]:
+                assert request(url, path, route_body(path, model="guardrail"))[0] == expected
             assert request(url, "/infer", {"inputs": ["text"]})[0] == 200
 
 
@@ -254,6 +549,8 @@ def test_worker_recovers_only_from_explicit_input_rejection(tmp_path, monkeypatc
         for value in (
             ["unsupported"],
             ["too long"],
+            ["valid", "unsupported"],
+            ["valid", "too long"],
             [[{"role": "system", "content": "private"}]],
             ["valid"],
         )
@@ -268,6 +565,8 @@ def test_worker_recovers_only_from_explicit_input_rejection(tmp_path, monkeypatc
     results = [json.loads(line) for line in output.getvalue().splitlines()]
     assert [r["status"] for r in results] == [
         "ready",
+        "invalid_input",
+        "invalid_input",
         "invalid_input",
         "invalid_input",
         "invalid_input",
@@ -334,14 +633,15 @@ def test_missing_chat_fields(body):
         [{"label": "safe", "scores": {"safe": float("nan")}, "score_type": "logits"}],
     ],
 )
-def test_invalid_native_output_is_runtime_failure(monkeypatch, output):
+@pytest.mark.parametrize("path", NATIVE_ROUTES)
+def test_invalid_native_output_is_runtime_failure(monkeypatch, output, path):
     runtime = Mock(spec=["predict", "close"])
     runtime.predict.return_value = output
     with serving(monkeypatch, runtime) as (url, _):
-        body = {"model": "test/guard", "messages": USER}
-        status, result = request(url, "/v1/chat/completions", body)
+        body = route_body(path)
+        status, result = request(url, path, body)
         assert status == 500 and "private" not in json.dumps(result)
-        assert request(url, "/v1/chat/completions", body)[0] == 503
+        assert request(url, path, body)[0] == 503
         assert request(url, "/readyz")[0] == 503
         runtime.predict.assert_called_once()
     runtime.close.assert_called_once()
@@ -354,6 +654,8 @@ def test_historical_runtime_retains_infer_only(monkeypatch):
     runtime.predict.return_value = [{"label": "historical"}]
     with TestClient(create_app(lambda control: runtime)) as client:
         assert client.get("/v1/models").status_code == 404
+        for path in NATIVE_ROUTES[:2]:
+            assert client.post(path, json=route_body(path)).status_code == 404
         assert (
             client.post("/v1/chat/completions", json={"model": "x", "messages": USER}).status_code
             == 404
@@ -365,8 +667,16 @@ def test_historical_runtime_retains_infer_only(monkeypatch):
     runtime.close.assert_called_once()
 
 
-@pytest.mark.parametrize("first_path", ["/infer", "/v1/chat/completions"])
-def test_infer_and_chat_share_serial_worker_queue_and_overflow(first_path):
+@pytest.mark.parametrize(
+    "first_path,other",
+    [
+        ("/infer", "/classify"),
+        ("/classify", "/v1/completions"),
+        ("/v1/completions", "/v1/chat/completions"),
+        ("/v1/chat/completions", "/infer"),
+    ],
+)
+def test_native_routes_share_serial_worker_queue_and_overflow(first_path, other):
     from httpx import ASGITransport, AsyncClient
 
     entered, release = threading.Event(), threading.Event()
@@ -384,20 +694,18 @@ def test_infer_and_chat_share_serial_worker_queue_and_overflow(first_path):
     load = Mock(return_value=runtime)
     app = create_app(load, allow_messages=True, chat=api_for(), queue_size=1, timeout=5)
 
-    def body(path, inputs):
-        return {"messages": inputs, **({"model": "test/guard"} if path != "/infer" else {})}
-
     async def exercise():
         async with (
             app.router.lifespan_context(app),
             AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
         ):
-            other = "/v1/chat/completions" if first_path == "/infer" else "/infer"
-            active = asyncio.create_task(client.post(first_path, json=body(first_path, USER)))
+            active = asyncio.create_task(
+                client.post(first_path, json=route_body(first_path, "first"))
+            )
             queued = None
             try:
                 assert await asyncio.to_thread(entered.wait, 2)
-                queued = asyncio.create_task(client.post(other, json=body(other, ASSISTANT)))
+                queued = asyncio.create_task(client.post(other, json=route_body(other, "second")))
                 for _ in range(200):
                     metrics = (await client.get("/metrics")).text
                     if "guardrail_inference_queue_depth 1" in metrics:
@@ -405,13 +713,25 @@ def test_infer_and_chat_share_serial_worker_queue_and_overflow(first_path):
                     await asyncio.sleep(0.005)
                 else:
                     pytest.fail("request did not enter the shared queue")
-                overflow = await client.post(first_path, json=body(first_path, USER + ASSISTANT))
+                overflow = await client.post(first_path, json=route_body(first_path, "overflow"))
                 assert overflow.status_code == 503
-                assert calls == [[USER]]
+                first_inputs = (
+                    [[{"role": "user", "content": "first"}]]
+                    if first_path == "/v1/chat/completions"
+                    else ["first"]
+                )
+                second_inputs = (
+                    [[{"role": "user", "content": "second"}]]
+                    if other == "/v1/chat/completions"
+                    else ["second"]
+                )
+                assert calls == [first_inputs]
                 release.set()
                 first, second = await asyncio.gather(active, queued)
                 assert first.status_code == second.status_code == 200
-                assert calls == [[USER], [ASSISTANT]]
+                assert calls == [first_inputs, second_inputs]
+                assert native_results(first_path, first.json()) == [{"label": "safe"}]
+                assert native_results(other, second.json()) == [{"label": "safe"}]
                 assert (await client.get("/readyz")).status_code == 200
                 assert (
                     "guardrail_inference_executions_total 2" in (await client.get("/metrics")).text

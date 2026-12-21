@@ -188,8 +188,9 @@ def main() -> int:
     run.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
     api = commands.add_parser(
         "serve",
-        help="Serve native inference via /infer and /v1/chat/completions",
-        description="Native v2 configurations expose Chat Completions and /infer. "
+        help="Serve native inference via /infer, /classify and text or chat completions",
+        description="Native v2 exposes /infer, /classify, /v1/completions, "
+        "/v1/chat/completions and /v1/models. Completions return native guardrail verdicts. "
         "Historical text-only/exported configurations retain /infer only. "
         "Execution settings come from --config; HTTP requests cannot override them.",
     )

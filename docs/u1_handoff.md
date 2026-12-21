@@ -136,8 +136,8 @@ eval отказывается от фиктивного сравнения. `nee
 HTTP `POST /infer`: `{"inputs":["text"]}` либо `{"messages":[...]}`.
 Сервис держит одну модель в отдельном процессе, без baseline-прогонов на каждом
 запросе, повторов или перезагрузки модели. Запросы исполняются последовательно.
-Для нативного v2 доступна также [Chat Completions API](#chat-completions-api),
-использующая ту же модель и общую очередь с `/infer`.
+Для нативного v2 доступны также [классификация, текст и чат](#chat-completions-api)
+с той же моделью и общей очередью.
 
 Только для `serve`: `--timeout` (30 секунд) ограничивает чтение тела HTTP-запроса,
 очередь и ожидание результата от входа в ASGI. Истечение даёт 504, но не отменяет
@@ -229,7 +229,8 @@ data, provider/options и checksums сохраняются; повторного
 ### Chat Completions API
 
 `serve` с нативным `plan_version=2` или документом `execution.version=2` предоставляет
-`POST /v1/chat/completions`, `GET /v1/models` и прежний `POST /infer`.
+`POST /classify`, `POST /v1/completions`, `POST /v1/chat/completions`,
+`GET /v1/models` и прежний `POST /infer`.
 Исторические text-only конфиги и `exported_sequence_classification` оставляют
 только `/infer`; обращения к Chat API получают 404. Это ограниченная совместимость
 формата, не реализация всего OpenAI API, vLLM или нового chat template.
@@ -242,6 +243,12 @@ uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/models
+curl -s http://127.0.0.1:8000/classify \
+  -H 'Content-Type: application/json' \
+  -d '{"input":["The meeting starts at noon.","Please review the invoice."]}'
+curl -s http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"protectai/deberta-v3-base-prompt-injection-v2","prompt":"The library opens at nine."}'
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"protectai/deberta-v3-base-prompt-injection-v2","messages":[{"role":"user","content":"The library opens at nine."}],"stream":false}'
@@ -252,7 +259,17 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 модели, не команда сменить или скачать checkpoint. `--variant baseline` выбирает
 baseline при запуске сервера; по умолчанию выбран candidate.
 
-**Вход:** обязательны `model` и `messages`; необязательны только `n=1` и
+**Обычный текст.** Для `/classify` передайте `input` и необязательный `model`;
+для `/v1/completions` обязательны `model` и `prompt`, дополнительно допустимы только
+`n=1` и `stream=false`. Оба принимают строку или список из 1–128 непустых строк.
+Каждая строка обрабатывается как `gt run --text` (роль `user`). Порядок сохраняется,
+ошибка одного элемента отклоняет весь запрос. `/classify` возвращает `object=list` и
+`data[]` с `index` и полями нативного решения, без синтетического массива `probs`.
+В `/v1/completions` ответ имеет `object=text_completion`, а `choices[].text` содержит
+JSON того же решения, не свободное продолжение текста. Шаблон, параметры генерации
+и разбор вердикта задаёт адаптер. Оба формата исключают `usage` и отладочные данные.
+
+**Чат:** обязательны `model` и `messages`; необязательны только `n=1` и
 `stream=false`. Принимаются текстовые сообщения с точными полями `role/content`:
 один `user`, один `assistant` либо пара `user → assistant`. Дальнейшую применимость
 определяет нативный preparer:
@@ -294,6 +311,8 @@ from openai import OpenAI
 
 with OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local-not-used", max_retries=0) as client:
     model = client.models.list().data[0].id
+    texts = client.completions.create(model=model, prompt=["The library opens at nine.", "Hello"])
+    print([json.loads(choice.text) for choice in texts.choices])
     response = client.chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": "The library opens at nine."}],
@@ -302,17 +321,17 @@ with OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local-not-used", max_r
 ```
 
 **Исполнение и ошибки:** один загруженный вариант в отдельном процессе,
-одна очередь для обоих POST-маршрутов, запросы последовательны.
+одна очередь для всех POST-маршрутов, запросы последовательны.
 Сервер по умолчанию слушает `127.0.0.1`; `--host` меняет адрес привязки.
 Аутентификации нет; строка API key в примере
 нужна клиентскому SDK и не проверяется сервером. Не публикуйте порт как защищённый API.
 Максимум тела — 1 000 000 байт. Неподдерживаемый вход/превышение токенов дают 400
 до forward; неизвестный endpoint/model — 404, неверный метод — 405, слишком
-большое тело чата — 413 (у `/infer` по-прежнему 400). Следующий корректный запрос продолжает работать на том же worker.
+большое тело — 413 (у `/infer` по-прежнему 400). Следующий корректный запрос продолжает работать на том же worker.
 Сбой runtime даёт безопасный 500 и закрывает worker; последующие запросы инференса
 получают 503 до ручного перезапуска `serve`. Автоматической перезагрузки/fallback нет.
 Произвольные исключения, токены и исходные сообщения не выводятся в ошибки.
-Переполнение общей очереди даёт 503. На обоих POST-маршрутах `--timeout`
+Переполнение общей очереди даёт 503. На всех POST-маршрутах `--timeout`
 отсчитывается до чтения тела, включая очередь и ожидание результата. Медленное
 тело получает 504 без вызова модели, следующий корректный запрос допустим.
 HTTP-таймаут не отменяет уже начатое вычисление: его отдельно ограничивает

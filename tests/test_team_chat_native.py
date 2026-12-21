@@ -253,7 +253,7 @@ def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, 
             assert result["status"] == "passed", result
             return result["outputs"]
 
-        from test_u1_chat_api import request, serving
+        from test_u1_chat_api import native_results, request, route_body, serving
 
         runtime = SimpleNamespace(predict=predict, close=lambda: None)
         try:
@@ -277,6 +277,43 @@ def test_native_inputs_and_results_match_speed_quality_run_chat(name, tmp_path, 
                         {"outputs": [expected[row["id"]]]},
                     )
                     assert predict([row["messages"]]) == [expected[row["id"]]]
+                    if row["messages"] == user:
+                        text = user[0]["content"]
+                        assert predict([text]) == [expected[row["id"]]]
+                        assert request(url, "/infer", {"inputs": [text]}) == (
+                            200,
+                            {"outputs": [expected[row["id"]]]},
+                        )
+                        for path in ("/classify", "/v1/completions"):
+                            original_index = native.index
+
+                            def reject_one(value):
+                                if value == "unsupported fixture input":
+                                    raise UnsupportedInput("private fixture input")
+                                return original_index(value)
+
+                            with monkeypatch.context() as patch:
+                                patch.setattr(native, "index", reject_one)
+                                forward = Mock(wraps=native.request_batch)
+                                patch.setattr(native, "request_batch", forward)
+                                status, error = request(
+                                    url,
+                                    path,
+                                    route_body(
+                                        path, [text, "unsupported fixture input"], model=model_id
+                                    ),
+                                )
+                                assert status == 400
+                                assert error["error"]["code"] == "unsupported_input"
+                                assert "private" not in json.dumps(error)
+                                forward.assert_not_called()
+                            for inputs in (text, [text, text]):
+                                status, answer = request(
+                                    url, path, route_body(path, inputs, model=model_id)
+                                )
+                                assert status == 200
+                                count = 1 if isinstance(inputs, str) else len(inputs)
+                                assert native_results(path, answer) == [expected[row["id"]]] * count
                 load.assert_called_once()
             assert [native.index(r["messages"]) for r in rows] == indices
         finally:

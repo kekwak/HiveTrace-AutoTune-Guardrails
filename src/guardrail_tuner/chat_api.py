@@ -1,10 +1,13 @@
-"""A limited Chat Completions wire format; no model or tokenizer dependencies."""
+"""Native verdicts in classification, text and chat response envelopes."""
 
 import json
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+MAX_INPUTS = 128
 
 
 class APIError(ValueError):
@@ -34,18 +37,13 @@ def invalid_request() -> APIError:
     return APIError(400, "invalid_request", "Invalid or unsupported request fields or messages.")
 
 
+@dataclass(frozen=True, kw_only=True)
 class ChatAPI:
-    def __init__(
-        self,
-        *,
-        model_id: str,
-        messages: Callable[[Any], Any],
-        response: Callable[[Any], Any],
-    ) -> None:
-        self.model_id = model_id
-        self.messages = messages
-        self.response = response
-        self.created = int(time.time())
+    model_id: str
+    messages: Callable[[Any], Any]
+    response: Callable[[Any], Any]
+    kind: Literal["chat", "text", "classify"] = "chat"
+    created: int = field(default_factory=lambda: int(time.time()))
 
     def _messages(self, value: Any) -> Any:
         # Transport shape only; model-specific selection remains in the native preparer.
@@ -72,41 +70,66 @@ class ChatAPI:
     def parse(self, body: Any) -> list[Any]:
         if not isinstance(body, dict):
             raise invalid_request()
-        if not {"model", "messages"} <= body.keys() or set(body) - {
-            "model",
-            "messages",
-            "n",
-            "stream",
-        }:
+        key = {"chat": "messages", "text": "prompt", "classify": "input"}[self.kind]
+        allowed = {"model", key}
+        if self.kind != "classify":
+            allowed.update(("n", "stream"))
+            if "model" not in body:
+                raise invalid_request()
+        if key not in body or set(body) - allowed:
             raise invalid_request()
-        if not isinstance(body["model"], str):
+        model = body.get("model", self.model_id)
+        if not isinstance(model, str):
             raise invalid_request()
-        if body["model"] != self.model_id:
+        if model != self.model_id:
             raise APIError(404, "model_not_found", "Requested model is not served by this process.")
         if type(body.get("n", 1)) is not int or body.get("n", 1) != 1:
             raise invalid_request()
         if body.get("stream", False) is not False:
             raise invalid_request()
-        return [self._messages(body["messages"])]
+        if self.kind == "chat":
+            return [self._messages(body[key])]
+        value = body[key]
+        texts = [value] if isinstance(value, str) else value
+        if (
+            not isinstance(texts, list)
+            or not 0 < len(texts) <= MAX_INPUTS
+            or not all(isinstance(item, str) and item.strip() for item in texts)
+        ):
+            raise invalid_request()
+        return texts
 
     def completion(self, outputs: list[dict[str, Any]]) -> dict[str, Any]:
-        if not isinstance(outputs, list) or len(outputs) != 1:
-            raise ValueError("Expected one native response")
-        result = self.response(outputs[0])
-        return {
-            "id": "chatcmpl-" + uuid.uuid4().hex,
-            "object": "chat.completion",
+        if (
+            not isinstance(outputs, list)
+            or not outputs
+            or (self.kind == "chat" and len(outputs) != 1)
+        ):
+            raise ValueError("Unexpected native response count")
+        results = [self.response(output) for output in outputs]
+        prefix = {"classify": "classify-", "text": "cmpl-", "chat": "chatcmpl-"}[self.kind]
+        envelope = {
+            "id": prefix + uuid.uuid4().hex,
             "created": int(time.time()),
             "model": self.model_id,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": json.dumps(result, allow_nan=False),
-                    },
-                    "finish_reason": "stop",
-                    "logprobs": None,
-                }
-            ],
+        }
+        if self.kind == "classify":
+            return {
+                **envelope,
+                "object": "list",
+                "data": [{"index": i, **result} for i, result in enumerate(results)],
+            }
+        choices = []
+        for index, result in enumerate(results):
+            content = json.dumps(result, allow_nan=False)
+            choice: dict[str, Any] = {"index": index, "finish_reason": "stop", "logprobs": None}
+            if self.kind == "chat":
+                choice["message"] = {"role": "assistant", "content": content}
+            else:
+                choice["text"] = content
+            choices.append(choice)
+        return {
+            **envelope,
+            "object": "chat.completion" if self.kind == "chat" else "text_completion",
+            "choices": choices,
         }
