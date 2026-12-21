@@ -5,6 +5,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
+from . import cli_events
 from .core import digest, read, write
 from .process import check_archive_target, finish_archive
 from .v4_privacy import public_config
@@ -39,6 +40,18 @@ def report(directory, *, save=True):
             speed_status=candidate["speed_status"],
             memory_status=candidate["memory_status"],
         )
+        for key in (
+            "result_version",
+            "acceptance_version",
+            "coverage",
+            "excluded_cells",
+            "all_cells_faster",
+            "all_cells_meet_threshold",
+            "all_available_cells_faster",
+            "all_available_cells_meet_threshold",
+        ):
+            if candidate.get("result_version") == 6 and key in candidate:
+                result[key] = deepcopy(candidate[key])
     result["rule_evidence"] = []
     for path in sorted(root.glob("*/jobs/*/result.json")):
         saved = read(path)
@@ -62,6 +75,10 @@ def report(directory, *, save=True):
                         "already_active",
                         "skipped",
                         "compile_count",
+                        "capture_count",
+                        "graph_policy",
+                        "observed_scopes",
+                        "target",
                     )
                     if key in proof
                 },
@@ -69,7 +86,9 @@ def report(directory, *, save=True):
         )
     quality = result.get("quality", {}).get("quality", {})
     if result.get("quality") and not result["quality"].get("complete"):
-        result.update(complete=False, status="incomplete")
+        result.update(complete=False)
+        if result.get("result_version") != 6 or result["status"] not in ("rejected", "partial_oom"):
+            result["status"] = "incomplete"
     result["quality_evaluated"] = quality.get("quality_evaluated", False)
     if quality:
         result["team_quality"] = team_quality(root / "quality", quality)
@@ -151,6 +170,8 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     from .v4_evidence import immutable
     from .v4_runner import run
 
+    if document.get("status") in ("no_applicable_rules", "needs_inference_contract"):
+        raise ValueError("Evaluation requires an applicable native optimization plan")
     runner = runner or run
     root = Path(output).resolve()
     check_archive_target(root)
@@ -169,6 +190,7 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     deadline = time.monotonic() + cfg["timeout_seconds"]
 
     def stage(name, config):
+        cli_events.stage(name)
         remaining = int(deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError("Evaluation deadline exhausted")
@@ -183,7 +205,10 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             baseline = deepcopy(cfg)
             baseline.pop("candidate", None)
             baseline["mode"] = "baseline"
-            if stage("baseline", baseline)["status"] != "baseline_complete":
+            if stage("baseline", baseline)["status"] not in (
+                "baseline_complete",
+                "baseline_partial_oom",
+            ):
                 raise ValueError("Baseline did not complete; candidate was not started")
             baseline_ref = root / "baseline"
         candidate = {**cfg, "mode": "search", "baseline_ref": str(baseline_ref)}
@@ -194,6 +219,7 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             stage("quality", quality)
         state["status"] = "completed"
     except BaseException as error:
+        cli_events.failure(error)
         state.update(
             status="timeout"
             if isinstance(error, TimeoutError)
@@ -205,24 +231,60 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     finally:
         write(root / "status.json", state)
         try:
+            cli_events.stage("report")
             result = report(root)
         except Exception as error:
+            cli_events.failure(error)
             result = {**state, "report_error_type": type(error).__name__, "complete": False}
             write(root / "report.json", result)
         private = root / ".private"
         private.mkdir(mode=0o700, exist_ok=True)
+        evaluation = {
+            "verdict_status": result.get("verdict_status", "incomplete"),
+            "status": result["status"],
+        }
+        if result.get("result_version") == 6:
+            evaluation.update(result_version=6, acceptance_version=1)
         write(
             private / "evaluated_plan.json",
             {
                 **document,
-                "evaluation": {
-                    "verdict_status": result.get("verdict_status", "incomplete"),
-                    "status": result["status"],
-                },
+                "evaluation": evaluation,
             },
         )
+        cli_events.stage("archive")
         finish_archive(root, state, root / "status.json")
     return result
+
+
+def inference_indices(adapter, guard, inputs, limit):
+    """Only explicit input rejection is recoverable; adapter/runtime defects stay fatal."""
+    from .messages import UnsupportedInput, messages
+
+    if not isinstance(inputs, list) or not inputs:
+        return None
+    try:
+        for item in inputs:
+            messages(item)
+    except (ValueError, TypeError):
+        return None
+    indices = []
+    for item in inputs:
+        try:
+            index = guard.call(adapter.index, item)
+        except UnsupportedInput:
+            return None
+        if not isinstance(index, dict):
+            raise ValueError("Invalid native index")
+        if index.get("supported") is False:
+            return None
+        length = index.get("total_tokens")
+        if type(length) is not int:
+            raise ValueError("Invalid native input length")
+        if not 0 < length <= limit:
+            return None
+        indices.append(index)
+    return indices
 
 
 def infer_session(config, stream, output, directory):
@@ -230,7 +292,7 @@ def infer_session(config, stream, output, directory):
 
     from .precision import PrecisionGuard
     from .v4_adapters import load_adapter
-    from .v4_evidence import configure_gpu
+    from .v4_evidence import check_requested_lock, configure_gpu
     from .v4_worker import responses, safe_metadata
 
     adapter = None
@@ -239,27 +301,61 @@ def infer_session(config, stream, output, directory):
         for line in stream:
             request = json.loads(line)
             if request.get("operation") == "load":
+                cli_events.stage("load")
                 if adapter is not None:
                     raise ValueError("Runtime already loaded")
+                check_requested_lock(config)
                 configure_gpu(config["environment"])
                 adapter = load_adapter(config["variant"], directory)
+                if callable(getattr(adapter, "set_graph_policy", None)):
+                    adapter.set_graph_policy("single")
                 guard = PrecisionGuard(adapter, required=config["variant"]["adapter"] == "laya")
                 check_device = getattr(adapter, "check_device", guard.check)
                 guard.call(check_device)
                 value = {"status": "ready", "metadata": safe_metadata(adapter)}
             elif request.get("operation") == "predict" and adapter is not None:
+                cli_events.stage("preparation")
                 inputs = request.get("inputs")
                 if not isinstance(inputs, list) or not inputs:
                     raise ValueError("Expected nonempty input list")
+                guard.call(check_device)
+                if request.get("quality") is True:
+                    if len(inputs) != 1:
+                        raise ValueError("Quality requests require batch size 1")
+                    index = guard.call(adapter.index, inputs[0])
+                    if index["total_tokens"] > adapter.limit:
+                        output.write(
+                            json.dumps({"status": "passed", "outputs": [{"status": "over_limit"}]})
+                            + "\n"
+                        )
+                        output.flush()
+                        continue
+                    all_indices = [index]
+                else:
+                    all_indices = inference_indices(
+                        adapter, guard, inputs, config["variant"]["preparation"]["limit"]
+                    )
+                    if all_indices is None:
+                        output.write(json.dumps({"status": "invalid_input"}) + "\n")
+                        output.flush()
+                        continue
                 batches = [
                     inputs[i : i + config["batch_size"]]
                     for i in range(0, len(inputs), config["batch_size"])
                 ]
-                guard.call(adapter.prepare_batch_backend, batches)
+                single_graph = getattr(
+                    adapter, "graph_policy", None
+                ) == "single" and "u1" in getattr(adapter, "requested", ())
+                if not single_graph:
+                    guard.call(adapter.prepare_batch_backend, batches)
                 answers = []
-                for batch in batches:
+                cli_events.stage("inference")
+                for offset, batch in zip(range(0, len(inputs), config["batch_size"]), batches):
+                    # A single resident CUDA graph must be prepared just before its batch.
+                    if single_graph:
+                        guard.call(adapter.prepare_batch_backend, [batch])
                     guard.call(check_device)
-                    indices = [guard.call(adapter.index, item) for item in batch]
+                    indices = all_indices[offset : offset + len(batch)]
                     shape = (len(batch), max(item["total_tokens"] for item in indices))
                     if shape not in proven_shapes:
                         guard.call(adapter.prove_batch_backend, batch)
@@ -274,7 +370,17 @@ def infer_session(config, stream, output, directory):
             output.write(json.dumps(value, allow_nan=False) + "\n")
             output.flush()
     except BaseException as error:
-        output.write(json.dumps({"status": "failed", "error_type": type(error).__name__}) + "\n")
+        diagnostic = cli_events.failure(error)
+        output.write(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "error_type": diagnostic["error_type"],
+                    "diagnostic": diagnostic,
+                }
+            )
+            + "\n"
+        )
         output.flush()
     finally:
         if adapter is not None:

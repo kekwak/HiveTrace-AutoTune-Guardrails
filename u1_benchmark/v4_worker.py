@@ -1,5 +1,6 @@
 """One variant in one fresh process; preparation is inside the request timer."""
 from copy import deepcopy
+from contextlib import contextmanager
 import gzip
 import json
 from pathlib import Path
@@ -70,36 +71,53 @@ def check_indices(adapter, rows, guard):
             raise ValueError("Actual prepared input differs from fixed index")
 
 
+@contextmanager
+def cell_operation(result, operation):
+    # Only these uninstrumented operations can establish a capacity limit.
+    try:
+        yield
+    except Exception:
+        result["failed_operation"] = operation
+        raise
+
+
 def preflight(adapter, rows, job, guard, result):
     check_indices(adapter, rows, guard)
     plans = smoke_plans(rows, job["batch_size"], job["seed"])
     groups = [[payload(r) for r in materialize(plan, rows)] for plan in plans]
-    guard.call(adapter.prepare_batch_backend, groups)
+    with cell_operation(result, "prepare"):
+        guard.call(adapter.prepare_batch_backend, groups)
+    observed = []
+    for plan, group in zip(plans, groups, strict=True):
+        expected = [r["index"] for r in materialize(plan, rows)]
+        with cell_operation(result, "verify"):
+            values = responses(guard.call(adapter.verify_batch, group, expected), len(group))
+        observed.append(values)
     proof = guard.call(adapter.prove_batch_backend, groups[1])
     result["backend_proof"] = proof if isinstance(proof, dict) else adapter.metadata.get("backend_proof")
     if not result["backend_proof"]:
         raise ValueError("Actual backend proof missing")
-    observed = []
-    for plan, group in zip(plans, groups, strict=True):
-        expected = [r["index"] for r in materialize(plan, rows)]
-        values = responses(guard.call(adapter.verify_batch, group, expected), len(group))
-        observed.append(values)
-    guard.call(adapter.request_batch, groups[0])
-    repeated = responses(guard.call(adapter.request_batch, groups[2]), len(groups[2]))
+    with cell_operation(result, "repeat"):
+        guard.call(adapter.request_batch, groups[0])
+        repeated = responses(guard.call(adapter.request_batch, groups[2]), len(groups[2]))
     if [s["label"] for s in repeated] != [s["label"] for s in observed[2]]:
         raise ValueError("A-B-A verdicts are unstable")
     edge, above = guard.call(adapter.boundary, job["bucket_max"])
     if guard.call(adapter.index, edge)["total_tokens"] != job["bucket_max"]:
         raise ValueError("Exact input boundary not demonstrated")
     edge_group = [edge] + groups[0][1:]
-    guard.call(adapter.prepare_batch_backend, [edge_group])
-    responses(guard.call(adapter.request_batch, edge_group), len(edge_group))
+    with cell_operation(result, "prepare"):
+        guard.call(adapter.prepare_batch_backend, [edge_group])
+    with cell_operation(result, "boundary"):
+        responses(guard.call(adapter.request_batch, edge_group), len(edge_group))
     guard.call(adapter.reject_batch_over_limit, [above] + groups[0][1:])
     result.update(plans=plans, boundary_checked=job["bucket_max"], over_limit_rejected=True,
                   aba_passed=True, responses=observed, unique_inputs=len(rows))
 
 
 def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifecycle=None):
+    from . import cli_events
+    cli_events.stage("preparation")
     plans = job["batches"]
     groups = [[payload(r) for r in materialize(p, rows)] for p in plans]
     start = time.monotonic()
@@ -109,28 +127,34 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
         batches = lifecycle.manifest["main_batches"]
         if batches:
             main_groups = [[payload(r) for r in materialize(p, rows)] for p in batches]
-            guard.call(adapter.prepare_batch_backend, main_groups)
+            with cell_operation(result, "prepare"):
+                guard.call(adapter.prepare_batch_backend, main_groups)
         lifecycle.main_prepared = True
-    guard.call(adapter.prepare_batch_backend, groups)
+    with cell_operation(result, "prepare"):
+        guard.call(adapter.prepare_batch_backend, groups)
     result["backend_preparation_seconds"] = time.monotonic() - start
+    cli_events.stage("warmup")
     start = time.monotonic()
     if callable(getattr(sampler, "window", None)):
         sampler.window("warmup")
-    for i in range(20):
-        responses(guard.call(adapter.request_batch, groups[i % len(groups)]), len(groups[i % len(groups)]))
-    torch.cuda.synchronize()
+    with cell_operation(result, "warmup"):
+        for i in range(20):
+            responses(guard.call(adapter.request_batch, groups[i % len(groups)]), len(groups[i % len(groups)]))
+        torch.cuda.synchronize()
     result["warmup_seconds"] = time.monotonic() - start
     result["compile_before"] = adapter.compile_count
     torch.cuda.reset_peak_memory_stats(0)
     sampler.inference()
     result["rows"] = []
+    cli_events.stage("latency")
     for plan, group in zip(plans, groups, strict=True):
         torch.cuda.synchronize()
-        stamp = time.time()
-        start = time.perf_counter_ns()
-        values = guard.call(adapter.request_batch, group)
-        torch.cuda.synchronize()
-        elapsed = (time.perf_counter_ns() - start) / 1e6
+        with cell_operation(result, "inference"):
+            stamp = time.time()
+            start = time.perf_counter_ns()
+            values = guard.call(adapter.request_batch, group)
+            torch.cuda.synchronize()
+            elapsed = (time.perf_counter_ns() - start) / 1e6
         if callable(getattr(adapter, "check_device", None)):
             adapter.check_device()
             guard.check()
@@ -146,10 +170,12 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
 
 
 def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None, sampler=None, torch=None):
+    from . import cli_events
+    cli_events.stage("preparation")
     from .quality import metrics
     from .quality_batches import prepare_plan
     plan = prepare_plan(adapter, rows, job["quality_batch_size"], job["seed"], guard)
-    if result.get("result_version") == 5:
+    if result.get("result_version") in (5, 6):
         plan["quality_protocol_version"] = 2
     write(directory / "quality_plan.json", plan)
     result.update(quality_batch_size=job["quality_batch_size"], quality_plan_sha256=digest(plan))
@@ -188,6 +214,7 @@ def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None,
             result["backend_preparation_seconds"] = time.monotonic() - preparation_start
             torch.cuda.reset_peak_memory_stats(0)
             sampler.inference()
+        cli_events.stage("quality")
         for batch, group in zip(plan["batches"], groups, strict=True):
             active = batch["ids"]
             values = responses(guard.call(adapter.verify_batch, group, [plan["indices"][i] for i in active]), len(group))
@@ -225,8 +252,11 @@ def profile(adapter, rows, job, guard, result, directory, torch):
 
 def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_module=None, sampler_factory=None,
             lifecycle=None):
+    from . import cli_events
     job_path = Path(job_path)
     directory, job = job_path.parent, read(job_path)
+    cli_events.job_context(job)
+    cli_events.stage("validation")
     if job.get("stage") == "group":
         from .v4_lifecycle import execute_group
         return execute_group(job_path, adapter_factory=adapter_factory, runtime_factory=runtime_factory,
@@ -293,6 +323,8 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         if sha(job["input_path"]) != job["input_file_sha256"]:
             raise ValueError("Private input snapshot changed")
         rows = read(job["input_path"])
+        from .v4_evidence import check_requested_lock
+        check_requested_lock(config)
         actual = (runtime_factory or configure_gpu)(config["environment"])
         assert_environment(actual, resolved["environment"])
         result["runtime"] = actual
@@ -311,6 +343,8 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         sampler = sampler_factory(gpu_uuid=actual["gpu_uuid"])
         sampler.start()
         torch_module.cuda.reset_peak_memory_stats(0)
+        if lifecycle is None or lifecycle.adapter is None:
+            cli_events.stage("load")
         load_start = time.monotonic()
         adapter = adapter_factory(config[job["variant"]], directory / ".private")
         owns_load = lifecycle is None or job["stage_order"] == 0
@@ -319,6 +353,8 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
             result["torch_setup"] = torch_peaks(torch_module)
         result["size"] = adapter.size()
         guard = PrecisionGuard(adapter, required=True)
+        if job["stage"] in ("preflight", "profile"):
+            cli_events.stage(job["stage"])
         if job["stage"] == "preflight":
             torch_module.cuda.reset_peak_memory_stats(0)
             sampler.inference()
@@ -363,7 +399,19 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
             lifecycle.check()
         result["status"] = "passed"
     except BaseException as error:
+        cli_events.failure(error)
         result.update(status=error_status(error), error_type=type(error).__name__)
+        cuda_oom = getattr(getattr(torch_module, "cuda", None), "OutOfMemoryError", None)
+        # torch.OutOfMemoryError can also be raised by a non-CUDA allocator.
+        if (lifecycle is not None and result.get("failed_operation") and cuda_oom is not None
+                and isinstance(error, cuda_oom) and "cuda" in str(error).lower()
+                and not (result["failed_operation"] == "prepare"
+                         and config[job["variant"]]["execution"].get("runtime") == "ort")):
+            result.update(status="oom", cuda_oom=True)
+        import traceback
+        result['error_frames'] = [{'file': Path(frame.filename).name, 'line': frame.lineno,
+                                   'function': frame.name}
+                                  for frame in traceback.extract_tb(error.__traceback__)]
     finally:
         result["seconds"] = time.monotonic() - start
         if sampler is not None:

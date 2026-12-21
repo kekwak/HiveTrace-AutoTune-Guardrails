@@ -3,13 +3,17 @@ from pathlib import Path
 import pytest
 
 
-def test_selected_onnx_is_reused_and_inventory_is_enforced(tmp_path: Path) -> None:
+def test_selected_onnx_is_reused_and_inventory_is_enforced(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import time
+
     import torch
     from optimum.onnxruntime import ORTModelForSequenceClassification
     from transformers import BertConfig, BertForSequenceClassification
     from u1_fixtures import tiny_tokenizer
 
     from guardrail_tuner.exported_classifier import ExportedClassifier, save_artifacts
+    from guardrail_tuner.serve_process import LocalInference, WorkerControl
     from guardrail_tuner.u1_bridge import execution
 
     tokenizer = tiny_tokenizer()
@@ -63,6 +67,51 @@ def test_selected_onnx_is_reused_and_inventory_is_enforced(tmp_path: Path) -> No
         )
     finally:
         runtime.close()
+
+    # A CLI launched from a project with a same-named package must keep its own worker.
+    shadow = tmp_path / "guardrail_tuner"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text("raise AssertionError('cwd shadowed the CLI')")
+    monkeypatch.chdir(tmp_path)
+
+    async def check_worker():
+        control = WorkerControl()
+        worker = None
+        try:
+            worker = await control.call(
+                lambda: LocalInference(execution(document, "candidate", tmp_path), control),
+                time.monotonic() + 60,
+            )
+            result = await control.call(
+                lambda: worker.predict(["library", "The public library."]), time.monotonic() + 30
+            )
+            assert result == actual
+        finally:
+            await control.stop(worker)
+
+    asyncio.run(check_worker())
     (tmp_path / saved["path"] / "unexpected.data").write_bytes(b"changed external data")
     with pytest.raises(ValueError, match="inventory"):
         ExportedClassifier(execution(document, "candidate", tmp_path))
+
+
+def test_export_execution_does_not_require_checkout(tmp_path: Path, monkeypatch) -> None:
+    from guardrail_tuner import u1_bridge
+
+    def missing_checkout():
+        raise u1_bridge.CheckoutRequired("fixture")
+
+    monkeypatch.setattr(u1_bridge, "checkout", missing_checkout)
+    spec = {
+        "adapter": "exported_sequence_classification",
+        "weights": {"path": "weights"},
+        "tokenizer": {"path": "weights"},
+        "execution": {"runtime": "pytorch", "device": "cpu"},
+    }
+    document = {"execution": {"version": 2, "batch_size": 1, "variant": spec}}
+    assert u1_bridge.execution(document, "candidate", tmp_path)["variant"]["weights"][
+        "path"
+    ] == str(tmp_path / "weights")
+    spec["execution"]["rules"] = ["c8"]
+    with pytest.raises(ValueError, match="without native rules"):
+        u1_bridge.execution(document, "candidate", tmp_path)

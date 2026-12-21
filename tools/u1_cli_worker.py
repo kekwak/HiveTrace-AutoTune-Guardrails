@@ -46,4 +46,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as error:
+        from u1_benchmark.cli_events import failure
+
+        failure(error, stderr=True)
+        sys.exit(1)

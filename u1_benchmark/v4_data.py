@@ -4,8 +4,11 @@ Import specs use schema_version=4, source, fields, kind, version, provenance,
 and (for speed) preparations=[{config: path-or-dict, variant: baseline|candidate,
 name: string}]. Each reference supplies its own config's bucket bounds. Direct
 references {spec: full_variant, buckets: {...}, name: string} are also supported.
-Reindex references may supply old_source={path, manifest_sha256, model}; Open
-requires this to point to a verified task-template overlay, not the native index.
+Legacy reindex references may supply old_source={path, manifest_sha256, model};
+Open requires a verified task-template overlay, not the native index. V4 reindex
+requires source={path, manifest_sha256}; references default to the target's prior
+preparation identity, or specify old_source={preparation_identity} with optional
+path and manifest_sha256 together to select another pinned v4 speed dataset.
 The prepare-data CLI can call prepare with {operation: "reindex", source: path
 or {path, manifest_sha256}, configs: [references]}; schema_version=4 is optional
 for this dispatch envelope. Ordinary import specs still require schema_version.
@@ -472,9 +475,9 @@ def prepare(spec, out, preparer_factory=None):
     return _finish(output, manifest)
 
 
-_PARITY_FIELDS = ("source_sha256", "supported", "total_tokens", "input_sha256", "ids_sha256",
-                  "mask_sha256", "user_tokens", "content_tokens", "source_mode", "target_index",
-                  "target_role", "context_indices", "input_changed")
+_PARITY_FIELDS = ("source_sha256", "supported", "total_tokens",
+                  "input_sha256", "ids_sha256", "mask_sha256", "user_tokens", "content_tokens",
+                  "source_mode", "target_index", "target_role", "context_indices", "input_changed")
 
 
 def _old(entry, source, rows):
@@ -513,6 +516,42 @@ def _old(entry, source, rows):
     return index, ids, {"manifest_sha256": sha(root / "manifest.json"), "model": model}
 
 
+def _old_v4(entry, source, rows, manifest):
+    mapping = entry.get("old_source")
+    root = source
+    key = _identity(entry["spec"])
+    if mapping is not None:
+        if (not isinstance(mapping, dict)
+                or set(mapping) - {"path", "manifest_sha256", "preparation_identity"}
+                or not _hash(mapping.get("preparation_identity"))
+                or ("path" in mapping) != ("manifest_sha256" in mapping)):
+            raise DataError("Invalid v4 old_source mapping")
+        key = mapping["preparation_identity"]
+        if "path" in mapping:
+            if not _hash(mapping["manifest_sha256"]):
+                raise DataError("V4 reindex requires a pinned manifest")
+            root = Path(mapping["path"]).resolve()
+            old_rows, manifest = verified(root, mapping["manifest_sha256"])
+            if old_rows != rows:
+                raise DataError("Old source corpus differs")
+    if manifest["kind"] != "speed":
+        raise DataError("Reindex requires a speed corpus")
+    if key not in manifest["indices"] or key in manifest.get("blockers", {}):
+        raise DataError("Missing or blocked old preparation identity")
+    meta = manifest["indices"][key]
+    index = _index(_lines(_listed(root, manifest, meta["index_file"])), rows)
+    buckets = manifest["model_buckets"][key]
+    ids, seen_ids, seen_inputs = {}, set(), set()
+    for name, bounds in entry["buckets"].items():
+        if name not in buckets or bounds != {k: buckets[name][k] for k in ("min", "max")}:
+            raise DataError("Old bucket bounds differ")
+        bucket = buckets[name]
+        ids[name] = _read(_listed(root, manifest, bucket["ids_file"]))
+        _membership(ids[name], index, bounds, seen_ids, seen_inputs)
+    return index, ids, {"manifest_sha256": sha(root / "manifest.json"),
+                        "preparation_identity": key, "format_version": 4}
+
+
 def reindex(source, out, configs, preparer_factory=None):
     """Reindex every old row on CPU; retain corpus bytes and IDs only after parity.
 
@@ -524,8 +563,13 @@ def reindex(source, out, configs, preparer_factory=None):
     source_path = source["path"] if isinstance(source, dict) else source
     expected = source.get("manifest_sha256") if isinstance(source, dict) else None
     root, rows, old_manifest = _checked_files(source_path, expected)
-    if old_manifest.get("schema_version") != 3 or old_manifest["kind"] != "speed":
-        raise DataError("Reindex requires a v3 speed corpus")
+    is_v4 = old_manifest.get("format_version") == 4
+    if old_manifest["kind"] != "speed" or not (is_v4 or old_manifest.get("schema_version") == 3):
+        raise DataError("Reindex requires a v3 or v4 speed corpus")
+    if is_v4:
+        if not _hash(expected):
+            raise DataError("V4 reindex requires a pinned manifest")
+        rows, old_manifest = verified(root, expected)
     entries = _references(configs)
     output = Path(out).resolve()
     if output.is_relative_to(root):
@@ -543,10 +587,14 @@ def reindex(source, out, configs, preparer_factory=None):
     for key, entry in entries.items():
         stage = "old_source"
         try:
-            old_index, bucket_ids, provenance = _old(entry, root, rows)
+            old_index, bucket_ids, provenance = (
+                _old_v4(entry, root, rows, old_manifest) if is_v4 else _old(entry, root, rows))
             stage = "native_preparation"
             values, index, parity = _native(entry, rows, preparer_factory or _factory)
-            mismatches = [i for i in index if any(index[i].get(k) != old_index[i].get(k) for k in _PARITY_FIELDS)]
+            # v3 stored bucket membership on each row. v4 checks it below
+            # against the preserved ID lists and the actual native lengths.
+            fields = _PARITY_FIELDS + (("id", "reason", "bucket") if is_v4 else ())
+            mismatches = [i for i in index if any(index[i].get(k) != old_index[i].get(k) for k in fields)]
             if mismatches:
                 manifest["blockers"][key] = {"status": "not_ready", "stage": "reindex_parity",
                                               "mismatch_count": len(mismatches),

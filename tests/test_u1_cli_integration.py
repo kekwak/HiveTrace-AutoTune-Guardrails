@@ -132,6 +132,92 @@ def test_reference_never_runs_baseline(tmp_path):
     assert calls[0]["baseline_ref"] == "/saved/reference.zip"
 
 
+def test_partial_oom_baseline_is_reused_and_v6_acceptance_is_saved(tmp_path):
+    calls = []
+    result = {
+        "status": "partial_oom",
+        "complete": False,
+        "result_version": 6,
+        "verdict_status": "within_tolerance",
+    }
+    with patch.object(cli_integration, "report", return_value=result):
+        cli_integration.evaluate(
+            plan(),
+            tmp_path / "eval",
+            runner=lambda cfg, out: calls.append(cfg) or {"status": "baseline_partial_oom"},
+        )
+    assert [cfg["mode"] for cfg in calls] == ["baseline", "search"]
+    saved = read(tmp_path / "eval/.private/evaluated_plan.json")["evaluation"]
+    assert saved == {
+        "status": "partial_oom",
+        "verdict_status": "within_tolerance",
+        "result_version": 6,
+        "acceptance_version": 1,
+    }
+
+
+@pytest.mark.parametrize("version", [4, 5])
+def test_historical_evaluation_does_not_gain_v6_acceptance(tmp_path, version):
+    with patch.object(
+        cli_integration,
+        "report",
+        return_value={"status": "inconclusive", "complete": True, "result_version": version},
+    ):
+        cli_integration.evaluate(
+            plan(), tmp_path / "eval", "/reference", runner=lambda *args: {"status": "inconclusive"}
+        )
+    saved = read(tmp_path / "eval/.private/evaluated_plan.json")["evaluation"]
+    assert "acceptance_version" not in saved
+    assert "result_version" not in saved
+
+
+@pytest.mark.parametrize("status", ["partial_oom", "rejected"])
+def test_report_keeps_restricted_or_rejected_speed_when_quality_incomplete(tmp_path, status):
+    root = tmp_path / "eval"
+    write(
+        root / "status.json",
+        {
+            "status": "completed",
+            "baseline_reused": True,
+            "stages": [],
+            "requested_config_sha256": "a" * 64,
+        },
+    )
+    write(root / "candidate/status.json", {})
+    write(root / "quality/status.json", {})
+    candidate = {
+        "status": status,
+        "complete": False,
+        "cells": {},
+        "verdict_status": "within_tolerance",
+        "speed_status": "passed",
+        "memory_status": "passed",
+        "result_version": 6,
+        "acceptance_version": 1,
+        "coverage": {"declared": 2, "available": 1, "measured": 1},
+        "excluded_cells": ["B1/2"],
+        "all_available_cells_faster": True,
+        "all_available_cells_meet_threshold": True,
+    }
+    with patch(
+        "u1_benchmark.v4_report.build",
+        side_effect=lambda path, save: (
+            candidate if path.name == "candidate" else {"quality": {}, "complete": False}
+        ),
+    ):
+        result = cli_integration.report(root, save=False)
+    assert result["status"] == status and result["complete"] is False
+    for key in (
+        "coverage",
+        "excluded_cells",
+        "result_version",
+        "acceptance_version",
+        "all_available_cells_faster",
+        "all_available_cells_meet_threshold",
+    ):
+        assert result[key] == candidate[key]
+
+
 def test_failed_baseline_keeps_partial_archive_and_skips_candidate(tmp_path):
     calls = []
     with patch.object(cli_integration, "report", fake_report):
@@ -353,6 +439,7 @@ def test_native_worker_reuses_model_but_not_requests(tmp_path):
     spec = variant()
     model = CPUAdapter(spec, tmp_path)
     model.prove_batch_backend = Mock(wraps=model.prove_batch_backend)
+    model.prepare_batch_backend = Mock(wraps=model.prepare_batch_backend)
     requests = [
         {"operation": "load"},
         {"operation": "predict", "inputs": ["one", "two"]},
@@ -373,6 +460,10 @@ def test_native_worker_reuses_model_but_not_requests(tmp_path):
     assert [v["status"] for v in values] == ["ready", "passed", "passed"]
     load.assert_called_once()
     model.prove_batch_backend.assert_called_once()
+    assert [call.args[0] for call in model.prepare_batch_backend.call_args_list] == [
+        [["one", "two"]],
+        [["three", "four"]],
+    ]
     assert model.requests == [["one", "two"], ["three", "four"]]
     assert model.closed
 
@@ -469,45 +560,47 @@ def test_historical_saved_parity_failure_blocks_before_model_load(tmp_path, monk
 
 
 def test_serve_loads_once_and_releases_runtime(monkeypatch):
-    import queue
-    import threading
-    import urllib.request
+    import asyncio
     from unittest.mock import Mock
 
-    from guardrail_tuner import u1_bridge
+    pytest.importorskip("fastapi")
+    from httpx import ASGITransport, AsyncClient
 
-    runtime = Mock()
+    from guardrail_tuner import u1_bridge
+    from guardrail_tuner.serving import create_app
+
+    runtime = Mock(spec=["predict", "close"])
     runtime.predict.side_effect = lambda rows: [{"label": "safe"} for _ in rows]
     load = Mock(return_value=runtime)
     monkeypatch.setattr(u1_bridge, "load_native", load)
-    monkeypatch.setattr("socket.getfqdn", lambda address: "localhost")
-    servers = queue.Queue()
-    http_server = u1_bridge.HTTPServer
 
-    def create(address, handler):
-        server = http_server(address, handler)
-        servers.put(server)
-        return server
+    def serve(load_runtime, port, **kwargs):
+        assert port == 0
+        assert kwargs.pop("host") == "127.0.0.1"
+        app = create_app(load_runtime, **kwargs)
 
-    monkeypatch.setattr(u1_bridge, "HTTPServer", create)
-    thread = threading.Thread(
-        target=u1_bridge.serve_native, args=({"fixture": True}, 0), daemon=True
-    )
-    thread.start()
-    server = servers.get(timeout=5)
-    try:
-        for body in ({"inputs": ["first"]}, {"messages": [{"role": "user", "content": "second"}]}):
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{server.server_port}/infer",
-                data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(request, timeout=5) as response:
-                assert json.load(response)["outputs"] == [{"label": "safe"}]
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-    assert not thread.is_alive()
+        async def exercise():
+            async with (
+                app.router.lifespan_context(app),
+                AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+            ):
+                for body in (
+                    {"inputs": ["first"]},
+                    {"messages": [{"role": "user", "content": "second"}]},
+                ):
+                    response = await client.post("/infer", json=body)
+                    assert response.status_code == 200
+                    assert response.json()["outputs"] == [{"label": "safe"}]
+                response = await client.post("/infer", json={"messages": [{"role": "system"}]})
+                assert response.status_code == 400
+                assert (await client.get("/readyz")).status_code == 200
+
+        asyncio.run(exercise())
+
+    monkeypatch.setattr(u1_bridge, "serve_http", serve)
+    config = {"variant": {"adapter": "fixture"}}
+    u1_bridge.serve_native(config, 0)
     load.assert_called_once()
+    assert load.call_args.args[0] == config
     assert runtime.predict.call_count == 2
     runtime.close.assert_called_once()

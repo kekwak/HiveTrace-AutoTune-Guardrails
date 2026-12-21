@@ -263,6 +263,49 @@ def test_persistent_runner_reuses_process_and_warmup() -> None:
     assert proc.poll() is not None
 
 
+@pytest.mark.parametrize("failed_start", [1, 2])
+def test_persistent_runner_reaps_child_if_thread_start_fails(monkeypatch, failed_start):
+    import subprocess
+    import threading
+
+    from guardrail_tuner.jsonl_process import PersistentJSONLRunner
+
+    popen = subprocess.Popen
+    start = threading.Thread.start
+    children = []
+    starts = 0
+
+    def spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    def limited_start(thread):
+        nonlocal starts
+        starts += 1
+        if starts == failed_start:
+            raise RuntimeError("thread quota exhausted")
+        return start(thread)
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(threading.Thread, "start", limited_start)
+    try:
+        with pytest.raises(RuntimeError, match="thread quota exhausted"):
+            PersistentJSONLRunner(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                timeout=30,
+                diagnostic_sink=lambda record: None,
+            )
+        (child,) = children
+        assert child.returncode is not None
+        assert all(pipe.closed for pipe in (child.stdin, child.stdout, child.stderr))
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
 def test_persistent_runner_timeout_closes_process() -> None:
     from guardrail_tuner.jsonl_process import PersistentJSONLRunner
 

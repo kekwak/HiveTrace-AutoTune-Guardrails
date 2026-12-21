@@ -7,10 +7,10 @@ import uuid
 
 from .core import ROOT, digest, read, sha, write
 from .process import check_archive_target, finish_archive, invoke
-from .v4_config import PROTOCOL_VERSION, RESULT_VERSION, validate_config
+from .v4_config import ACCEPTANCE_VERSION, PROTOCOL_VERSION, RESULT_VERSION, validate_config
 from .v4_data import DataError, load_speed, verified
-from .v4_evidence import check_reference, copy_reference, immutable, read_reference, source_inventory, ReferenceMismatch
-from .v4_planning import cells, schedule, execution_groups, group_identity
+from .v4_evidence import check_reference, check_requested_lock, copy_reference, immutable, read_reference, source_inventory, ReferenceMismatch
+from .v4_planning import cells, execution_plan, group_identity
 from .v4_privacy import public_config
 
 
@@ -36,17 +36,27 @@ def inputs(cfg):
     return data, manifest, input_indices(data)
 
 
-def plan(config):
+def plan(config, *, resume_baseline=None, resume_sha256=None):
     cfg = validate_config(config)
     from .capabilities import variants
     capabilities = variants(cfg)
+    if cfg.get("environment_lock"):
+        try:
+            check_requested_lock(cfg)
+        except (ValueError, OSError, KeyError) as error:
+            return {"status": "not_ready", "phase": "environment", "error_type": type(error).__name__,
+                    "diagnostic_code": "environment_lock_mismatch", "gpu_checked": False}
     try:
         data, manifest, indices = inputs(cfg)
     except (DataError, OSError) as error:
         return {"status": "not_ready", "phase": "data", "error_type": type(error).__name__,
                 "schema_version": 4, "data_ready": False, "gpu_checked": False, "capabilities": capabilities}
     sources = source_inventory()
+    resume = None
     try:
+        if resume_baseline is not None:
+            from .v4_resume import prepare
+            resume, _, _ = prepare(resume_baseline, cfg, sources, indices, manifest, expected_sha256=resume_sha256)
         reference = read_reference(cfg["baseline_ref"]) if cfg["mode"] == "search" else None
         if reference:
             check_reference(cfg, reference, sources, indices)
@@ -54,12 +64,18 @@ def plan(config):
         return {"status": "not_ready", "phase": "reference", "error_type": type(error).__name__,
                 "diagnostic_code": error.code if isinstance(error, ReferenceMismatch) else "reference_invalid",
                 "schema_version": 4, "data_ready": True, "reference_ready": False, "gpu_checked": False}
-    jobs = [] if cfg["mode"] == "quality" else schedule(cfg, data, reference["resolved"]["schedule"] if reference else None)
-    groups = execution_groups(cfg, jobs)
+    excluded = reference["excluded_cells"] if reference else []
+    jobs, groups = execution_plan(cfg, data, reference["resolved"]["schedule"] if reference else None,
+                                  excluded=excluded)
     variants = ["candidate"] if cfg["mode"] == "search" else ["baseline"] + (["candidate"] if "candidate" in cfg else [])
-    grid = [] if cfg["mode"] == "quality" else cells(cfg)
+    grid = [] if cfg["mode"] == "quality" else [(b, s) for b, s in cells(cfg) if f"{b}/{s}" not in excluded]
+    if resume:
+        count = len(resume["reused_cells"])
+        grid, groups = grid[count:], groups[count:]
+        jobs = [job for job in jobs if (job["bucket"], job["batch_size"]) in grid]
     result = {"status": "ready", "schema_version": 4, "mode": cfg["mode"], "pilot": cfg["pilot"],
               "effective_settings": cfg, "capabilities": capabilities, "data_ready": True, "reference_ready": bool(reference),
+              "excluded_cells": excluded, "acceptance_version": ACCEPTANCE_VERSION,
               "quality_workers": len(variants) if cfg["mode"] == "quality" else 0,
               "preflight_stages": len(grid) * len(variants), "latency_stages": len(jobs),
               "preflight_workers": sum(all(s["stage"] == "preflight" for s in g["stages"]) for g in groups),
@@ -69,6 +85,8 @@ def plan(config):
               "timed_input_occurrences": sum(len(j["ids"]) for j in jobs),
               "memory_workers": 0, "profile_workers": len(grid) * len(variants) if cfg["profile_trace"] else 0,
               "environment_verified": False, "gpu_checked": False}
+    if resume:
+        result["resume"] = {k: v for k, v in resume.items() if k != "files"}
     if reference:
         result["reference_compatibility"] = check_reference(cfg, reference, sources, indices)
     if cfg["mode"] == "quality":
@@ -76,7 +94,9 @@ def plan(config):
     return result
 
 
-def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=None):
+def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=None,
+        resume_baseline=None, resume_sha256=None):
+    from . import cli_events
     cfg = validate_config(config)
     if preflight_only:
         cfg["mode"] = "smoke"
@@ -95,10 +115,20 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         launcher(args, log, deadline - time.monotonic())
 
     try:
+        cli_events.stage("environment")
+        check_requested_lock(cfg)
         data, manifest, indices = inputs(cfg)
         sources = source_inventory()
+        resume = None
+        skip = 0
+        if resume_baseline is not None:
+            from .v4_resume import prepare
+            resume, previous_stages, previous_env = prepare(resume_baseline, cfg, sources, indices, manifest,
+                                                            directory, expected_sha256=resume_sha256)
+            skip = len(resume["reused_cells"])
         reference = read_reference(cfg["baseline_ref"]) if cfg["mode"] == "search" else None
         if reference:
+            cli_events.stage("reference")
             check_reference(cfg, reference, sources, indices)
         python = Path(cfg["environment"]) / "venv/bin/python"
         if not python.is_file():
@@ -106,19 +136,28 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         launch_command([python, ROOT / "tools/benchmark.py", "_runtime_v4", "--environment", cfg["environment"],
                         "--output", private / "runtime.json"], private / "runtime.log")
         environment = read(private / "runtime.json")
+        if resume:
+            from .v4_evidence import environment_identity
+            if environment_identity(previous_env) != environment_identity(environment):
+                raise ReferenceMismatch("reference_environment_differs")
+            state["stages"] = previous_stages
+            state["resume"] = {k: v for k, v in resume.items() if k != "files"}
         if reference:
             compatibility = check_reference(cfg, reference, sources, indices, environment)
             state["reference_compatibility"] = compatibility
             copy_reference(reference, directory)
-        jobs = [] if cfg["mode"] == "quality" else schedule(cfg, data, reference["resolved"]["schedule"] if reference else None)
-        groups = execution_groups(cfg, jobs)
+        excluded = reference["excluded_cells"] if reference else []
+        jobs, groups = execution_plan(cfg, data, reference["resolved"]["schedule"] if reference else None,
+                                      excluded=excluded)
         if progress is not None:
-            progress({"mode": cfg["mode"], "model_loads": len(groups),
-                      "latency_stages": len(jobs), "warmup_batches": 20 * len(jobs),
+            latency = sum(s["stage"] == "latency" for g in groups[skip:] for s in g["stages"])
+            progress({"mode": cfg["mode"], "model_loads": len(groups) - skip,
+                      "latency_stages": latency, "warmup_batches": 20 * latency, "resume": state.get("resume"),
                       "reference_compatibility": state.get("reference_compatibility")})
         private_config = private / "config.json"
         private_config_sha = immutable(private_config, cfg)
         resolved = {"schema_version": 4, "result_version": RESULT_VERSION, "protocol_version": PROTOCOL_VERSION,
+                    "acceptance_version": ACCEPTANCE_VERSION, "excluded_cells": excluded,
                     "config": public_config(cfg), "config_sha256": digest(cfg),
                     "variant_identities": {k: digest(cfg[k]) for k in ("baseline", "candidate") if k in cfg},
                     "source_inventory": sources, "environment": environment,
@@ -129,6 +168,8 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         from .capabilities import variants
         resolved['capabilities'] = variants(cfg)
         resolved["cache_policy"] = CACHE_POLICY
+        if resume:
+            resolved["resume"] = resume
         if reference:
             resolved["reference_compatibility"] = check_reference(cfg, reference, sources, indices, environment)
         if cfg["mode"] == "quality":
@@ -154,8 +195,9 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
                 target = directory / "sources" / "external" / (adapter["source_sha256"] + ".py")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, target)
-        counter = 0
+        counter = len(state["stages"])
         proofs = {}
+        preflight_oom = {}
 
         def launch_group(group, group_index):
             nonlocal counter
@@ -185,13 +227,18 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
                                   "jobs": [str(t / "job.json") for t in targets]})
             interruption = None
             launch_error = None
-            try:
-                launch_command([python, ROOT / "tools/benchmark.py", "_worker_v4", "--job", manifest_path],
-                               private / (lifecycle_id + ".log"))
-            except (Exception, KeyboardInterrupt) as error:
-                launch_error = error
-                if isinstance(error, (TimeoutError, KeyboardInterrupt)):
-                    interruption = error
+            # A later confirm segment cannot use a failed preflight. Retain
+            # its frozen jobs, without starting another copy of the model.
+            dependency = (group["variant"], group.get("bucket"), group.get("batch_size"))
+            blocked = preflight_oom.get(dependency) if group["stages"][0]["stage"] == "latency" else None
+            if not blocked:
+                try:
+                    launch_command([python, ROOT / "tools/benchmark.py", "_worker_v4", "--job", manifest_path],
+                                   private / (lifecycle_id + ".log"))
+                except (Exception, KeyboardInterrupt) as error:
+                    launch_error = error
+                    if isinstance(error, (TimeoutError, KeyboardInterrupt)):
+                        interruption = error
             failed = False
             for target in targets:
                 job = read(target / "job.json")
@@ -199,20 +246,30 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
                     result = read(target / "result.json")
                 else:
                     result = {"result_version": RESULT_VERSION, "job": job, "resolved_sha256": state["resolved_sha256"]}
-                if result.get("status") in (None, "running"):
+                if blocked:
+                    result.update(status="not_run", reason="preflight_oom", preflight_sha256=blocked)
+                elif result.get("status") in (None, "running"):
                     status = "not_run" if failed else "timeout" if isinstance(launch_error, TimeoutError) else "failed"
                     result.update(status=status, error_type=type(launch_error).__name__ if launch_error else "IncompleteWorker")
                 failed |= result["status"] != "passed"
                 write(target / "result.json", result)
-                state["stages"].append({"path": str(target.relative_to(directory)), "stage": job["stage"],
-                                         "variant": job["variant"], "status": result["status"]})
+                ledger = {"path": str(target.relative_to(directory)), "stage": job["stage"],
+                          "variant": job["variant"], "status": result["status"]}
+                if result.get("cuda_oom") and launch_error is None and result.get("cleanup_complete"):
+                    ledger.update(controlled_exit=True, result_sha256=sha(target / "result.json"))
+                    if job["stage"] == "preflight" and result["status"] == "oom":
+                        preflight_oom[dependency] = ledger["result_sha256"]
+                state["stages"].append(ledger)
             write(directory / "status.json", state)
             if interruption is not None:
                 raise interruption
-        for group_index, group in enumerate(groups):
+            if launch_error is not None and not failed:
+                raise launch_error
+        for group_index, group in enumerate(groups[skip:], start=skip):
             launch_group(group, group_index)
         state["status"] = "completed"
     except BaseException as error:
+        cli_events.failure(error)
         state.update(status="timeout" if isinstance(error, TimeoutError) else "failed", error_type=type(error).__name__)
         if isinstance(error, ReferenceMismatch):
             state["diagnostic_code"] = error.code
@@ -221,15 +278,22 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         write(directory / "status.json", state)
         if (directory / "resolved_run.json").exists():
             try:
+                cli_events.stage("report")
                 from .v4_report import build
                 summary = build(directory)
                 if state["status"] == "completed":
                     state["status"] = summary["status"]
+                for key in ("coverage", "excluded_cells", "acceptance_version", "result_version",
+                            "all_available_cells_faster", "all_available_cells_meet_threshold", "verdict_status"):
+                    if key in summary:
+                        state[key] = summary[key]
                 write(directory / "status.json", state)
             except Exception as error:
+                cli_events.failure(error)
                 state["report_error_type"] = type(error).__name__
                 if state["status"] == "completed":
                     state["status"] = "failed"
                 write(directory / "status.json", state)
+        cli_events.stage("archive")
         finish_archive(directory, state, directory / "status.json")
     return state

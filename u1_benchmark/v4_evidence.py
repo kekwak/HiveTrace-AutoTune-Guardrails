@@ -102,6 +102,22 @@ def assert_environment(actual, expected):
         raise ConfigurationError("Worker environment differs from resolved environment")
 
 
+def check_requested_lock(cfg):
+    """Bind a custom installation to its immutable lock before importing model code."""
+    requested = cfg.get("environment_lock")
+    folder = Path(cfg["environment"]) / "setup"
+    saved = folder / "profile.json"
+    custom = saved.is_file() and read(saved).get("custom_lock")
+    if custom:
+        state = read(folder / "status.json")
+        if (not requested or state.get("status") != "installed" or not state.get("inventory_verified")
+                or state.get("lock_sha256") != requested["sha256"]):
+            raise ConfigurationError("Custom environment requires its verified environment_lock")
+    if requested and (sha(requested["path"]) != requested["sha256"]
+                      or sha(folder / "lock.json") != requested["sha256"]):
+        raise ConfigurationError("Requested and installed locks differ")
+
+
 def configure_gpu(environment):
     from .environment import expected_lock, extended_gpu, profile
     from followup.team_lock import verify_inventory
@@ -167,6 +183,9 @@ def reference_folder(path):
 
 def _read_reference(path):
     with reference_folder(path) as root:
+        summary = root / "summary.json"
+        if not summary.is_file() or summary.is_symlink():
+            raise ConfigurationError("Reference summary missing or unsafe")
         resolved = read(root / "resolved_run.json")
         state = read(root / "status.json")
         if not supported_result(resolved):
@@ -174,19 +193,24 @@ def _read_reference(path):
         if state.get("resolved_sha256") != sha(root / "resolved_run.json"):
             raise ConfigurationError("Reference snapshot checksum mismatch")
         cfg = resolved["config"]
-        if cfg["mode"] != "baseline" or cfg.get("pilot") or state.get("status") != "baseline_complete":
+        if (cfg["mode"] != "baseline" or cfg.get("pilot")
+                or state.get("status") not in ("baseline_complete", "baseline_partial_oom")):
             raise ConfigurationError("Reference must be a complete full baseline")
         from .v4_report import build
         verified = build(root, save=False)
-        if verified.get("status") != "baseline_complete":
+        if (verified.get("status") != state["status"] or verified.get("verdict_status") == "unstable"
+                or (state["status"] == "baseline_partial_oom" and resolved["result_version"] != 6)):
             raise ConfigurationError("Reference evidence is incomplete")
         evidence = {}
+        from .v4_resume import PARENT_FILES
         for p in sorted(root.rglob("*")):
             rel = str(p.relative_to(root))
             if p.is_file() and not p.is_symlink() and (rel in {"resolved_run.json", "status.json", "summary.json"}
+                    or ("resume" in resolved and rel in PARENT_FILES)
                     or rel.startswith("jobs/") and p.name in {"job.json", "result.json"}):
                 evidence[rel] = p.read_text()
-        return {"resolved": resolved, "files": evidence,
+        return {"resolved": resolved, "files": evidence, "excluded_cells": verified.get("excluded_cells", []),
+                "resume": verified.get("resume"),
                 "sha256": sha(path) if Path(path).is_file() else digest(evidence)}
 
 
@@ -215,6 +239,9 @@ def check_reference(cfg, reference, sources, inputs, environment=None):
     keys = ("baseline", "buckets", "batch_sizes_by_bucket", "seed")
     if any(previous[k] != cfg[k] for k in keys):
         raise ReferenceMismatch("reference_configuration_differs")
+    if (old.get("result_version") == 6 and
+            previous.get("environment_lock", {}).get("sha256") != cfg.get("environment_lock", {}).get("sha256")):
+        raise ReferenceMismatch("reference_environment_differs")
     if not supported_result(old):
         raise ReferenceMismatch("reference_format_unsupported")
     if old["input_indices"] != inputs:
@@ -227,6 +254,7 @@ def check_reference(cfg, reference, sources, inputs, environment=None):
         if environment_identity(environment) != environment_identity(old["environment"]):
             raise ReferenceMismatch("reference_environment_differs")
     return {"status": "compatible", "reference_result_version": old["result_version"],
+            **({"resume": reference["resume"]} if reference.get("resume") else {}),
             "reference_protocol": old["protocol_version"],
             "lifecycle_differs": old["protocol_version"] == LEGACY_PROTOCOL_VERSION,
             "source_inventory_differs": old["source_inventory"] != sources,

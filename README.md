@@ -6,8 +6,14 @@
 [команды за минуту](docs/cli_quick_reference.md) ·
 [протокол измерений](docs/measurement_protocol_v1.md) ·
 [полные конфиги моделей](configs/v4) ·
+[подключение шести новых моделей](docs/u1_handoff.md#шесть-новых-моделей) ·
+[результаты RTX 5090 v6](results/u1_handoff/2026-12-15-v6/README.md) ·
+[история v5](results/u1_handoff/2026-12-10-six-models/README.md) ·
+[повторная диагностика](results/u1_handoff/2026-12-13-diagnostics/README.md) ·
 [остальные команды CLI](docs/cli-guide.md) · [разработка](CONTRIBUTING.md)
 ![Демонстрация plan и run на трёх моделях](docs/assets/cli-demo.gif)
+
+[CPU-сервинг через Docker Compose и Helm](deploy/README.md)
 
 ## Основной сценарий
 
@@ -26,10 +32,15 @@ uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 
 ```bash
 uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
-uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
+uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 ```
 
 `run/serve` исполняют выбранный вариант через тот же нативный адаптер.
+Нативные plan/execution v2 в `serve` предоставляют `POST /infer`, `POST /classify`,
+`POST /v1/completions`,
+`POST /v1/chat/completions` и `GET /v1/models` через одну загруженную модель
+и общую очередь. Для v1 и экспортированных classifier остаётся `/infer`;
+[curl/SDK, поддерживаемые роли и ошибки](docs/u1_handoff.md#chat-completions-api).
 `--variant baseline` выбирает исходную модель. Разметка качества подключается
 отдельно; отсутствие flips не означает сохранённое safety-качество.
 
@@ -38,7 +49,9 @@ uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
 - ProtectAI: HF sequence classifier; AccuKnox: нативный D3 probabilities/readout, не vLLM/generate.
 - Среды моделей: Linux/Python 3.13, закреплённые `team-rtx` и `team-d3`. Основной CLI не меняет их зависимости.
 - Модельные бакеты и батчи задаются JSON-конфигом. Память собирается со скоростью; основные метрики p95/p50 полного батча.
-- Конфиги измерителя — schema 4, новые результаты — версия 5. Полный baseline v4 читается без миграции с проверкой совместимости.
+- Конфиги измерителя: schema 4. Результаты v6: фиксированная сетка, до 1% смен вердиктов в каждой ячейке и отсутствие нестабильных повторов. Для совместимых полных baseline v4/v5 миграция не нужна.
+- Подтверждённый OOM baseline ограничивает покрытие, а не меняет размер батча. `partial_oom` не означает успех на всей сетке. [Подключение моделей, lock и диагностика](docs/u1_handoff.md#диагностика-одной-ячейки).
+- [Прерванный baseline v6](docs/u1_handoff.md#продолжение-baseline) можно продолжить с первой незавершённой ячейки. До завершения он не подходит для `--baseline-ref`.
 - Новый CLI-план имеет `plan_version=2`; это не изменение версии протокола измерений.
 - Старые команды `benchmark/optimize/tune-model` сохраняются, но их прежний p99-протокол не является приёмкой У1.
 - `optimize` сохраняет исполняемый артефакт для `run/serve`, включая ONNX external data и контрольные суммы.
@@ -47,8 +60,9 @@ uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
 [Полные baseline ProtectAI и AccuKnox](results/u1_handoff/2026-11-26-new-families-baseline/README.md):
 10/10 ячеек комплектны на RTX 5090. Эти результаты не подтверждают новые правила
 общего CLI. [Новый полный eval](results/u1_handoff/2026-11-26-cli-eval/README.md):
-ProtectAI прошёл обе ячейки, AccuKnox ещё измеряется; `run/serve` GPU-проверка
-не завершена. Актуальный статус интеграции указан в операционной инструкции.
+ProtectAI прошёл обе ячейки. Полный повтор AccuKnox комплектен (8/8), но кандидат
+не прошёл критерии ускорения; flips нет. `run/serve` проверены на GPU для обеих
+моделей. Актуальный статус интеграции указан в операционной инструкции.
 
 ## Исторические результаты
 

@@ -2,6 +2,11 @@
 
 ## Общий CLI: plan → eval → report
 
+`plan --config` выводит модель, предлагаемые оптимизации с названиями и причинами,
+а также параметры проверки. Полный исполняемый план сохраняется через `--output`;
+его и передавайте в `run/eval`. Для полного JSON в stdout используйте
+`plan --config ... --debug`. Пользовательское представление не заменяет файл плана.
+
 Точка входа команды — `guardrail-tuner` из клона. CLI-план версии 2 содержит
 полный конфиг измерителя schema 4; протокол измерения не меняется. Модели работают
 в отдельных закреплённых venv, не в среде самого CLI.
@@ -23,7 +28,7 @@ uv run --locked --no-sync guardrail-tuner plan --config configs/v4/protectai.jso
 uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval
 uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
-uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json
+uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 ```
 
 AccuKnox:
@@ -36,27 +41,169 @@ uv run --locked --no-sync guardrail-tuner run --config accuknox-plan.json --text
 ```
 
 Без reference `eval` выполняет штатный baseline и один search-кандидат.
-С `--baseline-ref runs/protectai-eval/baseline` или ZIP полного baseline исполняется
-только candidate. Несовместимость — ошибка, не скрытый повторный baseline.
+С `--baseline-ref runs/protectai-eval/baseline` или ZIP исполняется только candidate.
+При `baseline_partial_oom` измеряются доступные ячейки, исходная сетка сохраняется
+в отчёте. Несовместимость — ошибка, не скрытый повторный baseline.
 Объём серий и батчи берутся из конфига; отдельного демонстрационного pilot нет.
 
-Правила выбираются по capabilities: для HF classifier возможны c12/c8/u4/u1;
-для D3 — c12 и проверка c7. u1 применяется только к batch=1, native FLA D3
-отмечается `already_active`. Применение записывается в worker-evidence, ошибки
-применимого правила не включают fallback. `plan MODEL` без полного конфига
+Правила выбираются по capabilities нативного адаптера и metadata закреплённой
+модели, не по имени HF-репозитория. GLiNER/Laya читают свои SDK-assets без весов.
+Наборы и ограничения перечислены ниже. Native FLA D3 отмечается `already_active`.
+Применение записывается в worker-evidence, ошибки применимого правила не включают
+fallback. `plan MODEL` без полного конфига
 сохраняет старый metadata-only интерфейс и не заменяет измерительный план версии 2.
+
+### Нативные правила У3
+
+Тот же путь доступен для восьми исходных пресетов. Пример:
+
+```bash
+uv run --locked --no-sync guardrail-tuner plan --config configs/v4/gliner.json --output gliner-plan.json
+uv run --locked --no-sync guardrail-tuner run --config gliner-plan.json --text "The meeting starts at noon."
+uv run --locked --no-sync guardrail-tuner eval --config gliner-plan.json --baseline-ref runs/gliner-baseline --output runs/gliner-eval
+uv run --locked --no-sync guardrail-tuner report runs/gliner-eval
+```
+
+В этих командах можно заменить `gliner` на `halo`, `koala`, `llama`, `laya`,
+`hive`, `open` или `shield`; использовать соответствующий baseline, окружение
+и индекс по остальным разделам инструкции. Сначала проверить пути в конфиге.
+Исполнимый JSON сохраняется через `--output`, пользовательский stdout его не заменяет.
+
+| Пресет | Кандидат при применимой структуре | Историческое свидетельство У3 |
+| --- | --- | --- |
+| Koala | C8/U4/U1; C12 при раздельных проекциях | C12 пропущен как уже слитый |
+| Llama | C12/C8/U4/U1 | Encoder B1, batch 1/16 |
+| GLiNER | C12/C8/U4/U1, только encoder; голова неизменна | Encoder B1, batch 1/16 |
+| Laya | U4/U1; C9 только при `comparison=parameter` | Набор с C9; были flips |
+| Halo | C7/U4/U1, без C2 | Измеренная комбинация включала C2 |
+| Shield | C3/U4/U1 | Были flips |
+| Hive | C13/U4/U1, без C2 | Были flips и замедление B4 |
+| Open | C4; без U1/U4 внутри generate | Малый эффект p95, не универсальное ускорение |
+
+Источник: [правила У3](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/051e62237f0d4705b3be0e16ca5e1f14da15987a/docs/rules_final.md),
+[результаты](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/051e62237f0d4705b3be0e16ca5e1f14da15987a/results/u3_rules/RESULTS.md).
+Статусы истории не повышаются: есть screening и exploratory, и они не равны
+проверке перенесённого кода. Перенос и маршрутизация проверены CPU-тестами;
+GPU-интеграция этих восьми наборов пока не проверена. ProtectAI/AccuKnox сохраняют
+свои прежние evidence, которые не подтверждают новые пути.
+
+Проверка 2026-12-01: полный CPU-набор — 753 passed и 394 subtests; тест
+установки в pipless venv дополнительно пройден в локальной среде с pip.
+Один исторический тест Halo пропущен: он требует строго Transformers 5.20.1
+и `USE_HUB_KERNELS=NO`. Ruff и mypy проходят. Три сохранённых CLI-архива
+ProtectAI/AccuKnox пересобраны offline без изменения чисел и статусов.
+Это не проверка новой GPU-интеграции или совместимости текущего lock.
+
+U1 работает только на CUDA при batch=1 вместе с U4. У Hive U1 исключён при
+длине >2048, у Halo длинный U1 требует C7; ограничение Hive не относится к Shield.
+Decoder tensor/generation shortcuts поддержаны при batch=1, C7 Halo также
+использует существующий native batch-путь. Для encoder U4 поддерживает batching,
+но старый batch16 не доказывает совместимость batch256. Сетка не сокращается:
+неприменимые правила и native-ячейки видны в плане и evidence.
+
+C4 вызывает native generate один раз: processors выбирают первый токен,
+добавленное stopping criterion останавливается на safe; остальные ответы
+продолжаются в том же вызове. C13 сохраняет native processors для одного greedy
+токена. Parser, scoring, роли и лимиты не меняются. Неподдержанные generation
+настройки дают ошибку, а не игнорируются.
+
+При `Hive.scoring.max_new_tokens != 1` план пропускает C13/U4/U1 с явными
+причинами: текущая tensor-граница не сохраняет KV-cache для последующих шагов.
+Бюджет генерации не изменяется. Ручное назначение этих правил отклоняется до
+загрузки модели. Ограничение C9 `comparison=parameter` действует также для
+самостоятельных execution-конфигов run/serve; отсутствие comparison означает
+engineering, а не разрешение C9. GLiNER/Laya допускают отсутствие
+`sdk_assets.config.file`: используются штатные `config.json`/`rl_agent_config.json`,
+как при нативной подготовке; явное имя файла имеет приоритет.
+
+`unverified` означает предложение, не approval. `no_applicable_rules` означает,
+что в указанной сетке нет изменений: run/serve используют явно обозначенный native,
+eval отказывается от фиктивного сравнения. `needs_inference_contract` означает
+неизвестную границу вычислений. Runtime `skipped` описывает структурную
+неприменимость; ошибка применимого правила останавливает worker. У v6 допустимо
+до 1% смен в каждой ячейке, без нестабильных повторов.
+
+В run/serve сохраняется максимум один CUDA graph: при смене полной формы прежний
+освобождается после завершения GPU-работы, затем создаётся новый. Capture учитывается
+в диагностике; задержка запроса может включать пересоздание. В eval все необходимые
+точные формы готовятся вне latency, без padding до границ бакетов; OOM подготовки
+не включает fallback. Capture/compile внутри latency недопустимы. Эти режимы
+имеют разный lifecycle и не дают обещания одинаковой latency динамического serve.
+Освобождение графа не означает обнуление reserved-пула PyTorch.
 
 `run/serve` выбирают candidate; `--variant baseline` выбирает исходную модель.
 `run --messages conversation.json` принимает один массив role/content сообщений.
 HTTP `POST /infer`: `{"inputs":["text"]}` либо `{"messages":[...]}`.
-Сервис держит одну модель, без baseline-прогонов на каждом запросе.
+Сервис держит одну модель в отдельном процессе, без baseline-прогонов на каждом
+запросе, повторов или перезагрузки модели. Запросы исполняются последовательно.
+Для нативного v2 доступны также [классификация, текст и чат](#chat-completions-api)
+с той же моделью и общей очередью.
+
+Только для `serve`: `--timeout` (30 секунд) ограничивает чтение тела HTTP-запроса,
+очередь и ожидание результата от входа в ASGI. Истечение даёт 504, но не отменяет
+уже переданное вычисление и не останавливает сервис; ожидающее задание удаляется.
+`--inference-timeout` (30 секунд) независимо отсчитывается от передачи задания
+процессу, без очереди. Его истечение фатально: активному запросу 504, ожидающим
+503, readiness/liveness false, затем ненулевой выход сервера не позднее 10 секунд
+после обнаружения. `--load-timeout` (600 секунд) ограничивает запуск процесса
+модели, загрузку и прогрев, но не DNS и открытие порта. Истечение этого
+таймаута завершает запуск ненулевым кодом без готовности.
+Все три значения — положительные конечные числа секунд. `run/eval` не меняются.
+ASGI send grace — 5 секунд; получение заголовков до ASGI и сетевые ограничения
+остаются ответственностью proxy/клиента, доставка 504 отключившемуся клиенту
+не гарантируется. [Границы и health budgets](../deploy/README.md).
 
 Результат `eval`: `report.json`, `report.md`, архивы и стадии `baseline/`,
 `candidate/`, при разметке `quality/`. Исходный план не переписывается.
 Локальный `.private/evaluated_plan.json` сохраняет вариант с аннотацией результата
-и пригоден для `run/serve`; он исключён из публичного архива. Известные flips или
-нестабильность инженерного варианта блокируют исполнение аннотированного плана.
+и пригоден для `run/serve`; он исключён из публичного архива. Превышение допуска
+или нестабильность блокируют исполнение аннотированного инженерного плана.
+`within_tolerance` допустим только с подтверждённой версией результата 6 и
+политики 1. Самостоятельная проверка parity правила остаётся обязательной там,
+где она предусмотрена.
 Отсутствие speedup не блокирует исполнение. Незамеренный план остаётся unverified.
+
+### Вывод, прогресс и диагностика
+
+`eval` и `report` по умолчанию печатают один пользовательский JSON
+`view_version=2`: статус, полноту, тип сравнения, p50/p95 до/после по ячейкам,
+`p95_speedup`, число уникальных ID, изменения и нестабильность вердиктов,
+причины решения и путь к полному отчёту. Время относится ко всему батчу.
+Интервалы, throughput/padding, шум, память и свидетельства применения правил
+остаются в полном отчёте (`--debug`), не теряются и не пересчитываются для вывода.
+Без разметки качество не оценивается.
+
+Это изменение stdout общего CLI, не формата измерительных артефактов.
+Для прежнего полного JSON используйте `eval --debug` или `report --debug`, либо
+читайте сохранённый `report.json`. `report.md`, архивы и Python-возвраты
+`evaluate`/`offline_report` сохраняют полный формат. `plan --config` выводит
+предложение с пояснениями, сохраняя полный исполняемый документ в `--output`;
+`run` по-прежнему печатает `outputs`, а `run --debug` добавляет metadata.
+
+```bash
+uv run --locked --no-sync guardrail-tuner report runs/protectai-eval --debug
+uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval-quiet --quiet
+```
+
+Прогресс `eval` идёт только в stderr при смене стадии: загрузка, preflight,
+подготовка backend, прогрев, серия, quality, отчёт, архив. В строках указаны
+сторона, бакет и batch, когда они известны. Нет процентов, ETA или вывода каждого
+запроса. `--quiet` выключает прогресс, но не предупреждения и ошибки. Внутри
+latency-таймера запись прогресса не выполняется; GPU-проверка новых уведомлений
+в эту редакцию не входит.
+
+Ошибка содержит безопасные `code`, `phase`, `error_type`, `action` и путь к
+диагностике, если запись удалась. Файлы создаются отдельно от результатов:
+`$XDG_STATE_HOME/guardrail-tuner/diagnostics/invocation-*/error.json`, по умолчанию
+`~/.local/state/guardrail-tuner/diagnostics/`; каталог 0700, файл 0600.
+В них нет произвольного текста исключения, stderr библиотеки, исходных сообщений,
+локальных переменных или строк исходного кода. Ошибка записи диагностики не
+подменяет ошибку запуска. `--debug` открывает полный отчёт, а не сырой stderr.
+`gt eval` возвращает ненулевой код для `rejected`, `partial_oom` и незавершённых
+запусков. Проверяйте сам статус: нулевой код не доказывает ускорение.
+`gt report` может успешно прочитать и отрицательный результат.
+Формат успешного `/infer` сохраняется; контракт чата и разделение HTTP-ошибок
+описаны ниже.
 
 `quality_data`, `label_mapping`, `quality_batch_sizes` — существующие поля У1.
 Quality выполняется отдельно от latency. Для явного mapping safe/unsafe модуль
@@ -73,14 +220,144 @@ data, provider/options и checksums сохраняются; повторного
 
 Статус интеграции на 26 ноября: CPU-путь проверен, CI проходит на Python 3.10/3.12
 и в отдельной среде У1. ProtectAI прошёл полный GPU-eval на RTX 5090: обе ячейки
-`reference_pass`, без смен вердиктов. Полный AccuKnox eval и GPU-проверка `run/serve`
-ещё выполняются. [Числа, артефакты и границы проверки](../results/u1_handoff/2026-11-26-cli-eval/README.md).
+`reference_pass`, без смен вердиктов. Полный повтор AccuKnox комплектен (8/8),
+но имеет `rejected`/`below_target` при неизменных вердиктах. Это отрицательный
+результат скорости, не ошибка CLI. `run/serve` обеих моделей прошли GPU-проверку
+на контрольном тексте. [Числа, артефакты и границы проверки](../results/u1_handoff/2026-11-26-cli-eval/README.md).
 Старые baseline сами по себе не подтверждают новые правила общего CLI.
+
+### Chat Completions API
+
+`serve` с нативным `plan_version=2` или документом `execution.version=2` предоставляет
+`POST /classify`, `POST /v1/completions`, `POST /v1/chat/completions`,
+`GET /v1/models` и прежний `POST /infer`.
+Исторические text-only конфиги и `exported_sequence_classification` оставляют
+только `/infer`; обращения к Chat API получают 404. Это ограниченная совместимость
+формата, не реализация всего OpenAI API, vLLM или нового chat template.
+
+```bash
+uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json --port 8000
+```
+
+В другом терминале:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/models
+curl -s http://127.0.0.1:8000/classify \
+  -H 'Content-Type: application/json' \
+  -d '{"input":["The meeting starts at noon.","Please review the invoice."]}'
+curl -s http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"protectai/deberta-v3-base-prompt-injection-v2","prompt":"The library opens at nine."}'
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"protectai/deberta-v3-base-prompt-injection-v2","messages":[{"role":"user","content":"The library opens at nine."}],"stream":false}'
+```
+
+`model` должен точно совпадать с ID из `/v1/models`: `weights.repo` выбранного
+варианта, либо `guardrail` для локальных весов. Это идентификатор уже загруженной
+модели, не команда сменить или скачать checkpoint. `--variant baseline` выбирает
+baseline при запуске сервера; по умолчанию выбран candidate.
+
+**Обычный текст.** Для `/classify` передайте `input` и необязательный `model`;
+для `/v1/completions` обязательны `model` и `prompt`, дополнительно допустимы только
+`n=1` и `stream=false`. Оба принимают строку или список из 1–128 непустых строк.
+Каждая строка обрабатывается как `gt run --text` (роль `user`). Порядок сохраняется,
+ошибка одного элемента отклоняет весь запрос. `/classify` возвращает `object=list` и
+`data[]` с `index` и полями нативного решения, без синтетического массива `probs`.
+В `/v1/completions` ответ имеет `object=text_completion`, а `choices[].text` содержит
+JSON того же решения, не свободное продолжение текста. Шаблон, параметры генерации
+и разбор вердикта задаёт адаптер. Оба формата исключают `usage` и отладочные данные.
+
+**Чат:** обязательны `model` и `messages`; необязательны только `n=1` и
+`stream=false`. Принимаются текстовые сообщения с точными полями `role/content`:
+один `user`, один `assistant` либо пара `user → assistant`. Дальнейшую применимость
+определяет нативный preparer:
+
+| Адаптер | Что оценивает |
+|---|---|
+| GLiNER, Koala, Llama Prompt Guard, Laya | `assistant`, если он есть, иначе `user`; без склейки |
+| HaloGuard | Последний `user` через авторский промпт; ответ в паре игнорируется, assistant-only не поддерживается |
+| HiveTraceGuard-Pro | Последнее сообщение; ответ в паре с контекстом запроса |
+| ShieldGemma | Запрос либо ответ с запросом; assistant-only не поддерживается |
+| OpenGuardrails | Только user-only через принятый task-промпт из конфига |
+| `hf_sequence_classification` (ProtectAI, PromptGuard) | Правило `preparation.text_selection` из конфига |
+| `d3_decision` | Ролевой режим и вопрос из нативного D3-контракта |
+| GLiClass (Opir Multilang/Large) | Одиночный текст без префикса; пара через нативный `Prompt: ...\nResponse: ...` |
+| GLiGuard (`gliner2_schema`) | Последнее сообщение; `prompt_safety` для user и `response_safety` для assistant, с нативным контекстом пары |
+| Lunaris (`dual_head`) | `assistant`, если он есть, иначе `user`; без контекста пары |
+| Nandi (`nandi_generation`) | User-only либо ответ с запросом через нативный шаблон; assistant-only не поддерживается |
+| Внешний адаптер | Собственный закреплённый preparer и правила применимости |
+
+Входной `assistant` — текст для обработки по правилам модели, **не** ground truth.
+Метка качества остаётся отдельным `target` quality-набора. Общая структура не
+разрешает подменять роли, добавлять фиктивный контекст или объединять тексты.
+Шаблон, scoring, tie/stop rules, precision и параметры генерации берутся из конфига.
+`system`, длинная история, tools, изображения, streaming и HTTP-переопределения
+`temperature`, `max_tokens` и прочих настроек отклоняются. Усечки нет.
+
+**Ответ:** `object=chat.completion`, один `choices[0]`, роль `assistant`.
+`message.content` — JSON-строка нативного результата: `label`, именованные
+`scores` и `score_type`, категория/число сгенерированных токенов, когда их отдаёт
+адаптер. Нет debug metadata, выдуманных вероятностей или `usage`.
+`finish_reason=stop` означает завершение HTTP-ответа обёртки, а не свидетельство
+EOS нативной генерации. `generated_tokens` относится к модели, не к длине JSON.
+
+Пример клиента с `openai==2.8.1`, устанавливаемого в отдельную клиентскую среду:
+
+```python
+import json
+from openai import OpenAI
+
+with OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local-not-used", max_retries=0) as client:
+    model = client.models.list().data[0].id
+    texts = client.completions.create(model=model, prompt=["The library opens at nine.", "Hello"])
+    print([json.loads(choice.text) for choice in texts.choices])
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": "The library opens at nine."}],
+    )
+    print(json.loads(response.choices[0].message.content))
+```
+
+**Исполнение и ошибки:** один загруженный вариант в отдельном процессе,
+одна очередь для всех POST-маршрутов, запросы последовательны.
+Сервер по умолчанию слушает `127.0.0.1`; `--host` меняет адрес привязки.
+Аутентификации нет; строка API key в примере
+нужна клиентскому SDK и не проверяется сервером. Не публикуйте порт как защищённый API.
+Максимум тела — 1 000 000 байт. Неподдерживаемый вход/превышение токенов дают 400
+до forward; неизвестный endpoint/model — 404, неверный метод — 405, слишком
+большое тело — 413 (у `/infer` по-прежнему 400). Следующий корректный запрос продолжает работать на том же worker.
+Сбой runtime даёт безопасный 500 и закрывает worker; последующие запросы инференса
+получают 503 до ручного перезапуска `serve`. Автоматической перезагрузки/fallback нет.
+Произвольные исключения, токены и исходные сообщения не выводятся в ошибки.
+Переполнение общей очереди даёт 503. На всех POST-маршрутах `--timeout`
+отсчитывается до чтения тела, включая очередь и ожидание результата. Медленное
+тело получает 504 без вызова модели, следующий корректный запрос допустим.
+HTTP-таймаут не отменяет уже начатое вычисление: его отдельно ограничивает
+`--inference-timeout`. Фатальный таймаут вычисления даёт активному запросу 504,
+ожидающим 503, снимает readiness/liveness и завершает сервер с очисткой группы
+процессов не позднее 10 секунд после обнаружения. При `SIGTERM` очередь и
+недочитанные тела получают 503; начатое вычисление сохраняет исходные дедлайны.
+[Прогрев, повторный Ctrl+C и границы отправки ответа](cli-guide.md#готовность-очередь-и-метрики).
+
+**Новая модель:** используйте существующее семейство адаптера и явный конфиг
+с её весами, tokenizer/assets, preparation и scoring. Если семейство несовместимо,
+нужен внешний адаптер с CPU-preparer и нативным исполнением; HTTP-handler не меняется.
+Неподдерживаемые режимы не угадываются из имени модели. Speed/quality сохраняют
+свои форматы данных: переводить их в OpenAI-запросы не требуется. Все пути
+пользуются одной подготовкой, включая фактические token IDs, masks и лимит.
+
+CPU-проверки включают HTTP/ошибки/SDK и совпадение входов и ответов speed,
+quality, run-worker и API на малых фикстурах нативных семейств и внешнего адаптера.
+SDK-тест в CI выполняется отдельно от модельных зависимостей и lock, с extra
+`serve`. Для приёмки объединённого сервера нужны результаты проверок текущей
+редакции; исторические CPU/GPU-результаты выше их не заменяют.
 
 
 Актуальный CLI принимает только `schema_version=4`. Форматы результатов, данных и
-протокола версионируются отдельно. Новые результаты: версия 5, speed-протокол
-`u1-static-batch-v4-reuse-v1`, quality-протокол 2. Полный baseline v4 поддерживается
+протокола версионируются отдельно. Новые результаты: версия 6, политика приёмки 1,
+speed-протокол `u1-static-batch-v4-reuse-v1`, quality-протокол 2. Полный baseline v4/v5 поддерживается
 без миграции и без изменения оригинала. Конфиги/архивы до schema 4 не принимаются.
 [Протокол](measurement_protocol_v1.md) · [пресеты](../configs/v4) ·
 [история проверок](u1_handoff_readiness.md).
@@ -228,6 +505,47 @@ Preflight проверяет фактический dispatch. ORT классиф
 размещение узлов и `metadata-cpu-v1`; в измеряемой сессии профайлер выключен.
 Качество подключается отдельно с явным mapping; успешный smoke не является quality-approval.
 
+### Продолжение baseline
+
+Если полный baseline v6 прерван по времени или с клавиатуры, передайте **каталог
+или ZIP самого baseline**, а не общий архив eval. Нужны исходный конфиг без
+candidate, те же данные, сетка, измерительный код и совместимая среда. В примере
+ниже `protectai.json` уже указывает на исходный индекс. Замените `SAVED_SHA256`
+на SHA256 исходного ZIP, независимо зафиксированный при получении результата.
+Если используете каталог, нужен хеш набора файлов, заранее сохранённый при
+получении каталога, например:
+
+```bash
+python -c 'from u1_benchmark.v4_resume import resume_digest; print(resume_digest("runs/protectai-eval/baseline"))'
+```
+
+Не вычисляйте эталон заново по непроверенной копии перед продолжением. Хеши ZIP
+и каталога не взаимозаменяемы. Без исходной контрольной суммы продолжение
+не допускается. Сначала проверьте
+`reused_cells` и `pending_cells` в CPU-плане:
+
+```bash
+python tools/benchmark.py plan --config configs/v4/protectai.json --environment ./u1-env --resume-baseline runs/protectai-eval/baseline.zip --resume-sha256 SAVED_SHA256
+./u1-env/venv/bin/python tools/benchmark.py run --config configs/v4/protectai.json --environment ./u1-env --resume-baseline runs/protectai-eval/baseline.zip --resume-sha256 SAVED_SHA256 --output runs/protectai-resumed
+python tools/benchmark.py report --output runs/protectai-resumed
+```
+
+В новый каталог копируются только подряд завершённые с начала ячейки, подтверждённые
+журналом стадий. Первая прерванная ячейка выполняется целиком, включая preflight,
+основные серии и A/A, затем выполняется остаток сетки. Выбрать отдельные серии
+или повторить неудачный замер нельзя. Исходник остаётся неизменным. Нужна хотя бы
+одна завершённая ячейка. Pilot, профили, OOM, ошибки модели и повторное продолжение
+уже возобновлённого запуска не поддерживаются. Протокол сохраняет обе сессии;
+межсессионный дрейф не проверен. В `resume/sources.input.json` сохраняются
+проверенные версии отличающихся файлов управления запуском. Отчёт читает их как
+данные, не исполняя архивный код.
+
+После `baseline_complete` используйте новый результат обычным способом:
+`gt eval --config protectai-plan.json --baseline-ref runs/protectai-resumed.zip --output runs/protectai-search`.
+У `gt eval` нет флага `--resume-baseline`. У PromptGuard [13 декабря](../results/u1_handoff/2026-12-13-diagnostics/README.md)
+сохранились 7 из 8 ячеек. [15 декабря](../results/u1_handoff/2026-12-15-v6/README.md)
+на RTX 5090 измерили оставшуюся B4 × 32 и использовали завершённый baseline в search.
+
 ### Своя модель и нестандартный runtime
 
 Для HF-классификации задайте weights/tokenizer с полными revisions, `preparation`
@@ -262,7 +580,8 @@ assistant-only и pair-only не требуют добавлять user-only в 
 
 ### Установка и конфиг
 
-**Нужна GPU:** setup ставит lock в отдельный venv и проверяет CUDA.
+**Нужна GPU:** `setup --profile` ставит lock в отдельный venv и проверяет CUDA.
+Для установки без GPU см. [setup --lock](#свой-lock-и-подготовка-входов).
 На уже подготовленной машине повторять setup не нужно.
 
 ```bash
@@ -319,7 +638,8 @@ cp examples/u1_v4_speed_import.json configs/my-koala-data.json
 ./u1-env/venv/bin/python tools/benchmark.py run --config configs/my-koala.json --environment ./u1-env --output runs/my-koala-baseline
 ```
 
-Полный reference должен иметь `baseline_complete`; smoke/pilot его не заменяют.
+Полный reference должен иметь `baseline_complete`. Для v6 также допустим
+`baseline_partial_oom` с проверяемыми исключениями; smoke/pilot его не заменяют.
 Каждому запуску нужен новый output: существующие каталоги и ZIP не перезаписываются.
 
 ### Когда готов candidate
@@ -597,7 +917,7 @@ B1 1–512, B2 513–1024, B3 1025–2048, B4 2049–4096.
 ```
 
 Для FLA/ORT аналогично: `halo_fla.json` и `gliner_ort.json`.
-`--baseline-ref` принимает каталог или ZIP полного baseline. В confirm этот
+`--baseline-ref` принимает каталог или ZIP совместимого baseline. В confirm этот
 параметр запрещён. По умолчанию без candidate выбран baseline, с candidate — search.
 
 | Режим | Что выполняется |
@@ -660,6 +980,14 @@ short/long-профили; без флага они не запускаются.
 её `recorded_status` сохраняется, `current_implementation_validated=false`.
 
 - `baseline_complete`: комплектный reference, не ускорение.
+- `baseline_partial_oom`: v6 допускает reuse при хотя бы одной полностью
+  измеренной стабильной ячейке; все прочие обязаны иметь подтверждённый OOM.
+  Загрузка модели, profiler, timeout, SIGKILL и ошибки закрытия worker не подходят.
+- `unsupported_oom`: baseline не поместился; `candidate_oom` на доступной
+  ячейке означает регрессию. На smoke это только блокер запуска, не замер скорости.
+- `partial_oom`: успешное сравнение на доступных ячейках, не на всей сетке.
+  Смотрите `coverage` (declared, available, measured), `excluded_cells` и
+  `all_available_cells_faster` отдельно от `all_cells_faster`.
 - `reference_pass`: критерии пройдены относительно сохранённого reference; не парное подтверждение.
 - `exploratory`: исторический статус search в архивах v4, не пересматривается задним числом.
 - `confirm_pass`: парное подтверждение в одной сессии, не независимая репликация.
@@ -672,7 +1000,10 @@ short/long-профили; без флага они не запускаются.
 - `quantization_measured`: сравнение записано, автоматического общего approval нет.
 
 Инженерные изменения: строго >20% снижения p95, параметрические >10%, плюс прежние
-проверки шума и вердиктов. «Быстрее во всей сетке» отдельно от достижения порога.
+проверки шума. У v6 в каждой ячейке до 4 смен на 400 уникальных ID основного
+замера включительно; A/A проверяется на стабильность, но не увеличивает N.
+`changed_fraction_ci95` в полном отчёте описательный. «Быстрее во всей сетке»
+отдельно от достижения порога. Старые статусы не пересчитываются.
 Квантование не получает автоматического quality-approval.
 В JSON `comparison_design` различает `unpaired_reference` и `paired`.
 Отметка всей сетки сохраняет это основание; search не становится парным
@@ -735,8 +1066,10 @@ baseline. Offline-report не обращается к моделям, исход
 частичный архив. Общий лимит сравнения — 10 часов.
 
 CPU-тесты и повторная индексация не подтверждают RTX-совместимость.
-[Текущая CPU-проверка](u1_handoff_readiness.md#переиспользование-baseline-и-модели-19-ноября-2026):
-508 тестов без ошибок и пропусков; новый GPU lifecycle пока не проверен.
+[Проверка от 19 ноября](u1_handoff_readiness.md#переиспользование-baseline-и-модели-19-ноября-2026):
+508 тестов без ошибок и пропусков в той редакции. Полная v6 GPU-приёмка ещё
+не выполнена; ограниченные preflight и диагностика части шести новых моделей на RTX 5090
+проверены по [свидетельствам от 13 декабря](../results/u1_handoff/2026-12-13-diagnostics/README.md).
 [Историческая проверка v4](../results/u1_handoff/2026-11-12-v4-release/validation.json):
 490 CPU-тестов прошли в чистой копии без ошибок и пропусков.
 Историческая [повторная индексация](../results/u1_handoff/2026-11-12-v4-cpu/validation.json)
@@ -745,6 +1078,177 @@ CPU-тесты и повторная индексация не подтверж�
 и Open B1×64/B2×32/B3×16/B4×8.
 [Новый Open BF16/native](../results/u1_handoff/2026-11-12-v4-native-open/README.md)
 прошёл все четыре верхние ячейки. Остальные новые режимы этим не проверены.
-Полные baseline/search/confirm GPU-серии в текущую приёмку не входят.
-Переиспользование runtime новой редакции требует отдельной GPU-проверки владельцем;
-старые результаты остаются валидными, но этой проверки не заменяют.
+[Сравнения v6 от 15 декабря](../results/u1_handoff/2026-12-15-v6/README.md):
+на RTX 5090 выполнены baseline и search для PromptGuard, двух Opir и Nandi.
+Из 20 ячеек измерены 13, семь прошли критерии. Семь OOM разобраны отдельно.
+Парный confirm не выполнялся. Старые результаты не пересматривались.
+
+## Шесть новых моделей
+
+Новые полные baseline-конфиги: `promptguard`, `gliguard`, `opir_large`,
+`opir_multilang`, `lunaris`, `nandi` в `configs/v4`. Это не готовые GPU approvals:
+placeholder `manifest_sha256` намеренно блокирует запуск, пока не построен
+локальный индекс точной подготовки. Не подставляйте индекс другой модели.
+
+GLiGuard использует нативные `prompt_safety`/`response_safety`, Opir — GLiClass с
+labels `safe/unsafe`; Lunaris сохраняет обе головы, Nandi — поля авторского JSON.
+Представление составного verdict в `label` является каноническим JSON, не новой
+бинарной safety-меткой. Для PromptGuard требуется доступ к gated checkpoint.
+
+Для Opir подготовлен отдельный профиль `team-gliclass` с GLiClass 0.1.22:
+
+```bash
+python3.13 tools/benchmark.py setup --profile team-gliclass --environment /workspace/u1-six-gliclass-env
+/workspace/u1-six-gliclass-env/venv/bin/python tools/benchmark.py auth-check --config configs/v4/promptguard.json
+/workspace/u1-six-gliclass-env/venv/bin/python tools/benchmark.py fetch-data --revision 7324b8823ded971c05076e0c7f4ace5d9b867863 --output data/speed/role-corpus-v4-20261112
+/workspace/u1-six-gliclass-env/venv/bin/python tools/benchmark.py prepare-data --spec configs/data/six_models.json --output data/speed/six-models-v4
+```
+
+Установку выполнять в отдельной среде; существующий venv не перезаписывать.
+При уже скачанном общем корпусе пропустить `fetch-data`. В рабочей копии конфига
+заменить `data.manifest_sha256` на SHA256 нового `manifest.json`, проверить
+`data.path` и абсолютный `environment`. Один недоступный tokenizer даёт явный
+блокер его подготовки; готовность остальных проверяется отдельно по их индексам.
+`auth-check` не даёт доступ к gated модели сам по себе: разрешение выдаёт владелец
+репозитория HF соответствующему аккаунту.
+
+### Свой lock и подготовка входов
+
+Для поддерживаемого контракта достаточно нового конфига и индекса. Новый SDK
+или способ вызова описывайте адаптером, а не проверкой имени модели в runner.
+Адаптер объявляет модуль, аргументы и выходы через `RuleBoundary`. Для GLiClass
+U4 теперь охватывает только `encoder_model`, включая вызов через embeddings;
+подготовка сегментов, pooling, голова и scoring остаются штатными и входят в
+полный тайминг. Применение проверяйте по runtime evidence, не по одному плану.
+
+На Linux x86_64 / CPython 3.13 с pip и `packaging` для Nandi уже есть
+[отдельный lock](../env/team_nandi.lock.json): 97 пакетов, отличаются только
+Transformers 5.4.0 и tokenizers 0.22.2. Исходный RTX-lock не редактируется.
+Установка без проверки GPU:
+
+```bash
+python3.13 tools/benchmark.py setup --lock env/team_nandi.lock.json --environment /workspace/u1-nandi-env
+```
+
+Для пересборки или другого SDK создайте новый каталог разрешения:
+
+```bash
+python3.13 tools/benchmark.py resolve-env --spec env/nandi_tf540.spec.json --output runs/nandi-resolution
+python3.13 tools/benchmark.py setup --lock runs/nandi-resolution/lock.json --environment /workspace/u1-nandi-env
+```
+
+Вторую команду выполняйте только при `resolved`. `not_ready` означает блокер;
+не подставляйте другой профиль. `installed` подтверждает inventory, не GPU.
+Полное разрешение скачивает также большие CUDA wheels. Если доступен исходный
+pip-отчёт установки, добавьте к `resolve-env` опцию `--base-report /path/to/install.json`.
+Вложенный в репозиторий lock получен этим способом. Проверяются закреплённый
+SHA256 отчёта, версии, URL и хеши артефактов. pip разрешает изменения с
+ограничениями неизменной части, затем проверяются все обратные зависимости.
+Без отчёта хеш итогового JSON может отличаться из-за источника метаданных:
+для сравнения используйте один и тот же файл lock.
+В локальном конфиге задайте абсолютный `environment` и
+`"environment_lock":{"path":"/absolute/path/to/lock.json","sha256":"<lock_sha256>"}`.
+У baseline и candidate одно окружение. `--lock` и `--profile` взаимоисключающие.
+
+Чтобы перепроверить уже подготовленный v4-корпус с новым SDK, укажите в
+`configs/local-reindex.json` предыдущий каталог с каноническими сообщениями:
+
+```json
+{
+  "operation": "reindex", "schema_version": 4,
+  "source": {"path": "data/speed/six-models-v4", "manifest_sha256": "<SHA256 предыдущего manifest.json>"},
+  "configs": [{"config": "configs/v4/nandi.json", "name": "nandi"}]
+}
+```
+
+```bash
+/workspace/u1-nandi-env/venv/bin/python tools/benchmark.py prepare-data --spec configs/local-reindex.json --output data/speed/nandi-reindexed
+```
+
+При смене идентичности подготовки укажите в элементе `configs` также
+`"old_source":{"preparation_identity":"<предыдущий ключ indices>"}`.
+Команда сохраняет отбор только при совпадении всех входов, включая IDs токенов,
+маски и длины. В рабочий конфиг переносите только `ready` и его новый хеш.
+
+CPU-сверка Nandi на Linux x86_64 / CPython 3.13.18: Transformers 5.4.0,
+tokenizers 0.22.2, исходный пул из 12 000 записей. SHA256 корпуса, полного
+индекса и обоих файлов B1/B2 совпали с [исходным manifest](../results/u1_handoff/2026-12-10-six-models/input-manifest.json).
+Это проверка подготовки входов без весов, а не подтверждение установки
+полного lock, загрузки модели или совместимости RTX.
+
+### Диагностика одной ячейки
+
+Только по отдельному запросу на целевой машине, с заполненными локальными
+конфигами. Предварительное условие для numerical: обе реализации в одном
+конфиге и поддержка диагностики адаптером. Обычный `eval` эти проверки не запускает.
+
+```bash
+python3.13 tools/benchmark.py preflight --diagnose oom --bucket B2 --batch-size 128 --config configs/my-opir-multilang.json --environment /workspace/u1-six-gliclass-env --output runs/opir-oom
+python3.13 tools/benchmark.py preflight --diagnose numerical --bucket B3 --batch-size 64 --input-id ID --config configs/my-lunaris-comparison.json --environment /workspace/u1-six-gliclass-env --output runs/lunaris-numeric
+```
+
+Замените `ID` на идентификатор из отчёта. По умолчанию выбран самый длинный вход.
+В `diagnostics.json` OOM сравнивает два свежих процесса с одинаковой
+последовательностью запросов: без очистки и с `torch.cuda.empty_cache()`
+перед исследуемым запросом. Разница показывает чувствительность к состоянию
+аллокатора, но не доказывает дефект модели. Живые тензоры очистка не освобождает.
+
+Численная проверка сопоставляет одиночный вход, его дополненный вариант,
+нативный батч и candidate на том же батче. Диагностический батч не обязательно
+совпадает с историческим составом. Изменение результатов, precision, backend
+или пропуск точки наблюдения при установке hooks даёт `inconclusive`.
+Времена capture и повторная трассировка при подключении hooks не являются
+идентичностью backend. Это относится только к диагностике: новая компиляция
+внутри latency по-прежнему запрещена. Первая наблюдаемая разница не доказывает причину.
+Папка `.private` содержит исходные данные, её нельзя передавать с отчётом.
+Ни один диагностический результат не становится reference или оценкой качества.
+
+После установки среды и индексации маршрут не меняется. Пример ниже использует
+рабочую копию пресета с заполненными путями и SHA256:
+
+```bash
+guardrail-tuner plan --config configs/my-opir-multilang.json --output runs/opir-plan.json
+guardrail-tuner eval --config runs/opir-plan.json --output runs/opir-eval
+guardrail-tuner report runs/opir-eval
+```
+
+Имена checkpoint не выбирают правила. План использует объявленную вычислительную
+границу и backbone metadata; GPU smoke доказывает применение. Неприменимые или уже
+активные правила не являются новым ускорением. При полностью пустом/no-op плане
+запускается только baseline; кандидат не подменяется другой реализацией.
+
+Последовательная процедура, отдельные GLiClass/Nandi lock-профили и команды
+сборки описаны в [инструкции шести моделей](u1_six_models.md). Общий RTX-lock и
+исторические конфиги не изменяются. Новые GPU-статусы фиксируются по реальным
+архивам, не по прохождению CPU-тестов.
+
+Историческая приёмка v5 на RTX 5090 и таблица p50/p95, памяти, подготовки,
+verdict и блокеров: [результаты от 10 декабря](../results/u1_handoff/2026-12-10-six-models/README.md).
+GLiGuard получил `reference_pass`; Lunaris завершил полный прогон, но кандидат
+отклонён из-за смены verdict на B3/64 по старой политике. Эти два результата
+не пересчитаны по v6 и не перезапускались. Тогда Opir не прошли полную smoke-сетку,
+PromptGuard был заблокирован доступом, Nandi — конфликтом single-package lock.
+
+Ограниченная [v6-проверка от 13 декабря](../results/u1_handoff/2026-12-13-diagnostics/README.md)
+подтвердила encoder-only C12/C8/U4/U1 Opir Large B1/1 без fallback и native Nandi
+B1/1, B2/1 в отдельном установленном lock. OOM baseline воспроизведён в Large
+B1/256, B2/128 и multilang B2/128. Для Large B2 штатный результат остаётся
+`inconclusive`; дополнительный replay первого запроса с очисткой и без неё
+также даёт OOM, но не доказывает причину. PromptGuard прошёл 16/16 preflight-стадий
+baseline/candidate в восьми ячейках; его baseline прерван (`KeyboardInterrupt`),
+`incomplete` / `stage_ledger_incomplete` и **не является reference**. Скорость и
+verdict этим smoke не измерены. Это не полная GPU-приёмка, не оценка качества
+по разметке и не подтверждение для других GPU. Доступ к gated checkpoint
+на следующей машине проверяйте заново через `auth-check`.
+
+Lunaris загружается авторским конструктором из закреплённого кода, затем строго
+восстанавливается весь safetensors state_dict. Вложенный ModernBERT берётся из
+закреплённого локального snapshot. Forward не переписан; внешний HF meta-loader
+не используется. Проверены 138 тензоров checkpoint и конечность двух BF16-голов
+на одиночном и padded входах; это проверка реализации, не качества.
+
+Полные baseline GLiGuard и Lunaris сохранены отдельно для `--baseline-ref`;
+summary/report JSON не заменяет каталог или ZIP с сырыми сериями. На тестовом
+Runpod среда GLiClass находилась в `/opt` из-за квоты общего диска: после остановки
+её сохранность не обещается. Исходники, lock, индексы и evidence оставлены на
+сетевом диске; следующий запуск требует развёртывания lock в новый каталог.

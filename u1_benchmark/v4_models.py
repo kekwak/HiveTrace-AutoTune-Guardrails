@@ -291,7 +291,11 @@ def profile_backend(a, batch):
     if required and required not in operators:
         raise ValueError('Requested SDPA backend was not observed')
     sdpa_operators = [op for op in operators if op.startswith('aten::_scaled_dot_product_')]
-    if a.metadata.get('attention') == 'sdpa' and not sdpa_operators:
+    # Compiled/captured execution need not emit the eager CPU dispatcher event.
+    # Keep concrete kernel names; do not infer a particular SDPA kernel from FX.
+    compiled_sdpa = [op for op in a.metadata.get('team_rules', {}).get('compiled_targets', [])
+                     if 'scaled_dot_product_attention' in op]
+    if a.metadata.get('attention') == 'sdpa' and not sdpa_operators and not compiled_sdpa:
         raise ValueError('Loaded SDPA implementation was not observed')
     with gzip.open(str(trace) + '.gz', 'wb') as output:
         output.write(trace.read_bytes())
@@ -299,4 +303,5 @@ def profile_backend(a, batch):
     return {'kernels': kernels, 'operators': operators, 'trace': trace.name + '.gz',
             'input': a.metadata['batch_verification'], 'runtime': e['runtime'],
             'attention': a.metadata.get('attention'), 'sdpa_operators': sdpa_operators,
+            'compiled_sdpa_nodes': compiled_sdpa,
             'linear_attention': e['linear_attention']}

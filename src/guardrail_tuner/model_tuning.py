@@ -23,22 +23,17 @@ class TorchForwardRunner:
         self.device = device
         self.max_length = max_length
 
-    def encode(self, text: Any) -> Any:
-        return self.tokenizer(
+    def run(self, text: Any) -> Any:
+        import torch
+
+        inputs = self.tokenizer(
             text,
             return_tensors="pt",
             truncation=True,
             max_length=self.max_length,
             padding=isinstance(text, list) and len(text) > 1,
         )
-
-    def run(self, text: Any) -> Any:
-        return self.forward(self.encode(text))
-
-    def forward(self, encoded: Any) -> Any:
-        import torch
-
-        inputs = {key: value.to(self.device) for key, value in encoded.items()}
+        inputs = {key: value.to(self.device) for key, value in inputs.items()}
         with torch.inference_mode():
             output = self.model(**inputs)
         logits = getattr(output, "logits", None)

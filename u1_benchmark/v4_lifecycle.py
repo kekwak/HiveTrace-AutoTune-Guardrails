@@ -163,7 +163,7 @@ def execute_group(path, *, adapter_factory=None, runtime_factory=None, torch_mod
                 raise ValueError("Lifecycle stage order changed")
             if failure:
                 write(job_path.parent / "result.json", {
-                    "result_version": 5, "status": "not_run", "job": job,
+                    "result_version": RESULT_VERSION, "status": "not_run", "job": job,
                     "resolved_sha256": job["resolved_sha256"], "reason": "previous_stage_failed"})
                 continue
             if job["stage"] == "latency":
@@ -171,7 +171,7 @@ def execute_group(path, *, adapter_factory=None, runtime_factory=None, torch_mod
                 if not proof.is_file():
                     failure = "PreflightUnavailable"
                     write(job_path.parent / "result.json", {
-                        "result_version": 5, "status": "not_run", "job": job,
+                        "result_version": RESULT_VERSION, "status": "not_run", "job": job,
                         "resolved_sha256": job["resolved_sha256"], "reason": "preflight_unavailable"})
                     continue
                 if "preflight_sha256" not in job:
@@ -183,7 +183,7 @@ def execute_group(path, *, adapter_factory=None, runtime_factory=None, torch_mod
                              sampler_factory=lambda **kw: StageSampler(context, str(index), job["stage"]),
                              lifecycle=context)
             if result["status"] != "passed":
-                failure = result.get("error_type", result["status"])
+                failure = result["status"]
     finally:
         close_error = None
         if context is not None:
@@ -215,4 +215,10 @@ def execute_group(path, *, adapter_factory=None, runtime_factory=None, torch_mod
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+    if failure == "oom" and not close_error and last is not None:
+        final = read(last / "result.json")
+        if final.get("cuda_oom") and final["status"] == "oom":
+            final["cleanup_complete"] = True
+            write(last / "result.json", final)
+            return {"status": "controlled_oom", "lifecycle_id": manifest["lifecycle_id"]}
     return {"status": "failed" if failure or close_error else "passed", "lifecycle_id": manifest["lifecycle_id"]}

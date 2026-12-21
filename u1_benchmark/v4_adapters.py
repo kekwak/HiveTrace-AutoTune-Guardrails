@@ -170,7 +170,9 @@ class NativeAdapter:
                      'score_type': 'probabilities'} for v in values]
         if self.name in ('koala', 'llama', 'shield'):
             if self.name == 'shield':
-                logits = self.model(**inputs, use_cache=False, logits_to_keep=1).logits[:, -1, self.label_ids].float()
+                output = self.model(**inputs, use_cache=False, logits_to_keep=1)
+                pair = getattr(output, "label_logits", None)
+                logits = (pair if pair is not None else output.logits[:, -1, self.label_ids]).float()
                 labels = ['Yes', 'No']
             else:
                 logits = self.model(**inputs).logits.float()
@@ -315,6 +317,10 @@ def load_adapter(spec, directory):
         native, rules = split_rules(spec)
         adapter = load_adapter(native, directory)
         return RuleAdapter(adapter, spec, rules) if rules else adapter
+    from .six_families import family
+    native_family = family(spec.get('adapter'))
+    if native_family is not None:
+        return native_family.create(spec, directory)
     if spec.get('adapter') == 'hf_sequence_classification':
         from .classifier_family import ClassificationAdapter
         return ClassificationAdapter(spec, directory)

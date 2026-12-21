@@ -1,0 +1,18 @@
+{
+  "schema_version": 4,
+  "kind": "speed",
+  "version": "six-models-v4-20261210",
+  "source": "data/speed/role-corpus-v4-20261112/corpus.jsonl",
+  "fields": {"id": "id", "messages": "messages", "language": "language", "source": "source", "provenance": "provenance"},
+  "provenance": {"kind": "reindexed_common_role_pool", "published_revision": "7324b8823ded971c05076e0c7f4ace5d9b867863"},
+  "seed": 42,
+  "include_texts": false,
+  "preparations": [
+    {"config": "configs/v4/promptguard.json", "name": "promptguard"},
+    {"config": "configs/v4/gliguard.json", "name": "gliguard"},
+    {"config": "configs/v4/opir_multilang.json", "name": "opir_multilang"},
+    {"config": "configs/v4/opir_large.json", "name": "opir_large"},
+    {"config": "configs/v4/lunaris.json", "name": "lunaris"},
+    {"config": "configs/v4/nandi.json", "name": "nandi"}
+  ]
+}

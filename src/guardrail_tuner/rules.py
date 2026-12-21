@@ -1,9 +1,10 @@
 import functools
 import importlib
 import math
+from types import FunctionType, MethodType
 from typing import Any
 
-RULES = ("c7", "c12", "c8", "u4", "u1")
+RULES = ("c7", "c14", "c6", "c12", "c8", "u6", "u4", "u1")
 BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096)
 GROUPS = (
     ("q_proj", "k_proj", "v_proj"),
@@ -22,10 +23,23 @@ def rule_features(config: dict[str, Any]) -> dict[str, bool]:
     text = config.get("text_config")
     text = text if isinstance(text, dict) else config
     layers = text.get("layer_types")
+    linear = isinstance(layers, list) and "linear_attention" in layers
+    if isinstance(layers, list):
+        windowed = any(layer != "full_attention" for layer in layers)
+    else:
+        windowed = bool(text.get("sliding_window")) and text.get("use_sliding_window") is not False
+    softcap = bool(text.get("attn_logit_softcapping"))
+    names = config.get("architectures") or []
+    decoder = any(name.endswith(("ForCausalLM", "ForConditionalGeneration")) for name in names)
     return {
         "relative_positions": text.get("relative_attention") is True
         or text.get("model_type") == "deberta",
-        "linear_attention": isinstance(layers, list) and "linear_attention" in layers,
+        "linear_attention": linear,
+        "causal_attention": decoder
+        and not (softcap or windowed or linear or config.get("is_encoder_decoder")),
+        "softcap_attention": softcap,
+        "packed_encoder": text.get("model_type") == "deberta-v2"
+        and not text.get("conv_kernel_size"),
     }
 
 
@@ -37,10 +51,15 @@ def select_rules(features: dict[str, bool], execution: dict[str, Any] | None) ->
     else:
         task, cuda = execution["task"], execution["device"] == "cuda"
     forward = task == "sequence_classification" and cuda
+    generation = task == "generation" and cuda
+    batched = forward and (execution or {}).get("batch_size", 1) > 1
     enabled = {
         "c7": features.get("linear_attention", False),
+        "c14": generation and features.get("causal_attention", False),
+        "c6": generation and features.get("softcap_attention", False),
         "c12": task != "generation",
         "c8": task != "generation" and features.get("relative_positions", False),
+        "u6": batched and features.get("packed_encoder", False),
         "u4": forward,
         "u1": forward,
     }
@@ -52,6 +71,13 @@ def select_rules(features: dict[str, bool], execution: dict[str, Any] | None) ->
     elif not forward:
         reason = "measured only on CUDA"
     skipped = dict.fromkeys(("u4", "u1"), reason) if reason else {}
+    for rule, feature, own in (
+        ("c14", "causal_attention", task == "generation"),
+        ("c6", "softcap_attention", task == "generation"),
+        ("u6", "packed_encoder", task == "sequence_classification"),
+    ):
+        if features.get(feature, False) and own and not enabled[rule]:
+            skipped[rule] = "measured only on CUDA" if not cuda else "padding needs batch_size > 1"
     result: dict[str, Any] = {"rules": [r for r in RULES if enabled[r]], "skipped": skipped}
     if enabled["c7"]:
         result["requires"] = ["flash-linear-attention"]
@@ -77,16 +103,35 @@ class RuledModel:
         self.strict = strict
         self.compile_count = 0
         self.graphs: dict[int, Any] | None = None
+        self.pack: Any = None
         self.applied: list[str] = []
         self.skipped: dict[str, str] = {}
-        for name in sorted(rules, key=RULES.index):
-            try:
-                getattr(self, name)()
-                self.applied.append(name)
-            except Skip as reason:
-                if strict:
-                    raise ValueError(f"Requested rule {name} is unsupported") from reason
-                self.skipped[name] = str(reason)
+        self.restores: list[Any] = []
+        try:
+            for name in sorted(rules, key=RULES.index):
+                try:
+                    getattr(self, name)()
+                    self.applied.append(name)
+                except Skip as reason:
+                    if strict:
+                        raise ValueError(f"Requested rule {name} is unsupported") from reason
+                    self.skipped[name] = str(reason)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        for restore in reversed(self.restores):
+            restore()
+        self.restores.clear()
+
+    def patch(self, target: Any, name: str, value: Any) -> None:
+        present = hasattr(target, name)
+        original = getattr(target, name, None)
+        self.restores.append(
+            lambda: setattr(target, name, original) if present else delattr(target, name)
+        )
+        setattr(target, name, value)
 
     def __call__(self, **inputs: Any) -> Any:
         from transformers.modeling_outputs import SequenceClassifierOutput
@@ -101,6 +146,8 @@ class RuledModel:
                 self.graphs = None
                 self.applied.remove("u1")
                 self.skipped["u1"] = f"graph capture failed: {type(exc).__name__}"
+        if self.pack is not None and rows > 1 and "attention_mask" in inputs:
+            inputs = {**inputs, "pack": pack_indices(inputs["attention_mask"])}
         return SequenceClassifierOutput(logits=self.inner(inputs))
 
     def c7(self) -> None:
@@ -108,6 +155,29 @@ class RuledModel:
             importlib.import_module("fla")
         except Exception as exc:
             raise Skip(f"flash-linear-attention does not import: {type(exc).__name__}") from exc
+
+    def c14(self) -> None:
+        if not hasattr(self.model, "set_attn_implementation"):
+            raise Skip("no attention implementation to replace")
+        from transformers import AttentionInterface
+
+        AttentionInterface.register("guardrail_causal", causal_attention)
+        self.attention("guardrail_causal")
+
+    def c6(self) -> None:
+        config = getattr(self.model, "config", None)
+        text = config.get_text_config() if config is not None else None
+        if not getattr(text, "attn_logit_softcapping", None):
+            raise Skip("attention logits are not soft-capped")
+        if not hasattr(self.model, "set_attn_implementation"):
+            raise Skip("no attention implementation to replace")
+        # flex_attention applies the softcap exactly and skips masked blocks; eager builds T x T
+        self.attention("flex_attention")
+
+    def attention(self, name: str) -> None:
+        original = self.model.config._attn_implementation
+        self.model.set_attn_implementation(name)
+        self.restores.append(lambda: self.model.set_attn_implementation(original))
 
     def c12(self) -> None:
         import torch
@@ -122,9 +192,9 @@ class RuledModel:
                 if len({lin.bias is None for lin in linears}) != 1:
                     continue
                 fused = fused_cls(linears)
-                setattr(module, "fused_" + names[0], fused)
+                self.patch(module, "fused_" + names[0], fused)
                 for i, name in enumerate(names):
-                    setattr(module, name, part_cls(fused, i))
+                    self.patch(module, name, part_cls(fused, i))
                 groups += 1
         if not groups:
             raise Skip("projections are already fused")
@@ -133,7 +203,7 @@ class RuledModel:
         import torch
 
         if self.strict:
-            cache_relative_projections(self.model)
+            cache_relative_projections(self.model, self.patch)
             return
         memo_cls, _, _ = modules()
         encoders = [m for m in self.model.modules() if hasattr(m, "get_rel_embedding")]
@@ -150,6 +220,27 @@ class RuledModel:
                     for name in RELATIVE:
                         if isinstance(getattr(module, name, None), torch.nn.Module):
                             setattr(module, name, memo_cls(getattr(module, name), rel))
+
+    def u6(self) -> None:
+        encoders = [m for m in self.model.modules() if type(m).__name__ == "DebertaV2Encoder"]
+        steps = [getattr(m, "z_steps", 0) for m in self.model.modules()]
+        if len(encoders) != 1 or encoders[0].conv is not None or any(s > 1 for s in steps):
+            raise Skip("needs one DeBERTa-v2 encoder without a convolution layer")
+        pack_cls, layer_cls = packed_modules()
+        self.pack = pack = pack_cls()
+        layers = encoders[0].layer
+        for i, layer in enumerate(list(layers)):
+            self.patch(layers, str(i), layer_cls(layer, pack, i == 0, i == len(layers) - 1))
+        inner = self.inner
+
+        def packed(x: dict[str, Any]) -> Any:
+            x = dict(x)
+            idx = x.pop("pack", None)
+            pack.take, pack.put = (None, None) if idx is None else (idx[0], idx[1])
+            pack.shape = tuple(x["input_ids"].shape)
+            return inner(x)
+
+        self.inner = packed
 
     def u4(self) -> None:
         import torch
@@ -218,6 +309,54 @@ class RuledModel:
         return out.clone()
 
 
+def causal_attention(
+    module: Any,
+    query: Any,
+    key: Any,
+    value: Any,
+    attention_mask: Any,
+    dropout: float = 0.0,
+    scaling: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Mask-free causal SDPA for one unpadded sequence; anything else keeps the native path."""
+    import torch.nn.functional as F
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    rows, q, k = query.shape[0], query.shape[2], key.shape[2]
+    if (
+        rows != 1
+        or not getattr(module, "is_causal", False)
+        or q not in (1, k)
+        or dropout
+        or kwargs.get("sliding_window")
+        or kwargs.get("softcap")
+    ):
+        return sdpa_attention_forward(
+            module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, **kwargs
+        )
+    # branches, not expressions: under dynamic shapes a comparison is a SymBool, which SDPA rejects
+    causal = True if q > 1 else False
+    gqa = True if key.shape[1] != query.shape[1] else False
+    out = F.scaled_dot_product_attention(
+        query, key, value, is_causal=causal, scale=scaling, enable_gqa=gqa
+    )
+    return out.transpose(1, 2).contiguous(), None
+
+
+def pack_indices(attention_mask: Any) -> Any:
+    """Real-token rows for u6, padded to a multiple of 64 so compiled shapes repeat."""
+    import torch
+
+    flat = attention_mask.reshape(-1).nonzero().squeeze(1)
+    total = attention_mask.numel()
+    extra = min(total, -(-flat.numel() // 64) * 64) - flat.numel()
+    # spare rows read row 0 and are written to the extra row `total`, which unpack drops
+    take = torch.cat([flat, flat.new_zeros(extra)])
+    put = torch.cat([flat, flat.new_full((extra,), total)])
+    return torch.stack([take, put])
+
+
 def compare_outputs(
     reference: list[dict[str, Any]], candidate: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -250,19 +389,26 @@ def compare_outputs(
     return {"passed": changes == 0, "label_changes": changes, "max_abs_logit_error": error}
 
 
-def cache_relative_projections(model: Any) -> None:
+def cache_relative_projections(model: Any, patch: Any = setattr) -> None:
     """Cache only the explicit relative-attention call, not input-dependent projections."""
     import torch
 
     class RelativeProjection(torch.nn.Module):
-        def __init__(self, linear: Any, relative: Any) -> None:
+        def __init__(self, linear: Any, relative: Any, sliced: bool) -> None:
             super().__init__()
             self.linear = linear
             self.relative_call = False
+            self.sliced = sliced
             self.register_buffer("projected", linear(relative).detach().clone(), persistent=False)
 
         def forward(self, inputs: Any) -> Any:
             if self.relative_call:
+                if self.sliced:
+                    span = inputs.shape[-2]
+                    full = self.projected.shape[-2]
+                    if span > full or span % 2:
+                        raise ValueError("Relative projection span changed")
+                    return self.projected[:, (full - span) // 2 : (full + span) // 2].clone()
                 if inputs.shape != self.projected_input_shape:
                     raise ValueError("Relative projection input shape changed")
                 return self.projected.clone()
@@ -275,13 +421,22 @@ def cache_relative_projections(model: Any) -> None:
             if rel is None:
                 continue
             for attention in list(encoder.modules()):
-                if not hasattr(attention, "disentangled_attention_bias"):
+                method = (
+                    "disentangled_attention_bias"
+                    if hasattr(attention, "disentangled_attention_bias")
+                    else "disentangled_att_bias"
+                )
+                if not hasattr(attention, method):
                     continue
-                if not hasattr(attention, "pos_ebd_size") or attention.training:
-                    raise ValueError("c8 requires the eval DeBERTa-v2 relative-attention contract")
-                relative = rel[: attention.pos_ebd_size * 2].unsqueeze(0)
+                if attention.training:
+                    raise ValueError("c8 requires eval relative attention")
+                sliced = method == "disentangled_att_bias"
+                extent = attention.max_relative_positions if sliced else attention.pos_ebd_size
+                relative = rel[: extent * 2].unsqueeze(0)
                 names = (
-                    ("query_proj", "key_proj")
+                    tuple(n for n in ("pos_proj", "pos_q_proj") if hasattr(attention, n))
+                    if sliced
+                    else ("query_proj", "key_proj")
                     if attention.share_att_key
                     else tuple(
                         name
@@ -291,11 +446,13 @@ def cache_relative_projections(model: Any) -> None:
                 )
                 projections = []
                 for name in names:
-                    projection = RelativeProjection(getattr(attention, name), relative)
+                    projection = RelativeProjection(getattr(attention, name), relative, sliced)
                     projection.projected_input_shape = relative.shape
-                    setattr(attention, name, projection)
+                    patch(attention, name, projection)
                     projections.append(projection)
-                original = attention.disentangled_attention_bias
+                original = getattr(attention, method)
+                if sliced:
+                    original = shape_based_relative_bias(original)
 
                 def bias(
                     *args: Any,
@@ -311,10 +468,31 @@ def cache_relative_projections(model: Any) -> None:
                         for projection in projections:
                             projection.relative_call = False
 
-                attention.disentangled_attention_bias = bias
+                patch(attention, method, bias)
                 found += len(projections)
     if not found:
         raise ValueError("c8 found no supported relative projections")
+
+
+def shape_based_relative_bias(method: Any) -> Any:
+    """Keep native DeBERTa v1 arithmetic, with a symbolic shape-only attention span."""
+    function = method.__func__
+    if "compute_attention_span" not in function.__code__.co_names:
+        raise ValueError("Unsupported DeBERTa relative attention span implementation")
+
+    def span(query_layer: Any, key_layer: Any, max_relative_positions: int) -> Any:
+        return min(max(query_layer.size(-2), key_layer.size(-2)), max_relative_positions)
+
+    # A private globals mapping keeps other models and the Transformers module unchanged.
+    adapted = FunctionType(
+        function.__code__,
+        {**function.__globals__, "compute_attention_span": span},
+        function.__name__,
+        function.__defaults__,
+        function.__closure__,
+    )
+    adapted.__kwdefaults__ = function.__kwdefaults__
+    return MethodType(adapted, method.__self__)
 
 
 def cache_positions() -> None:
@@ -388,3 +566,74 @@ def modules() -> tuple[Any, Any, Any]:
             return out
 
     return Memo, Fused, Part
+
+
+@functools.cache
+def packed_modules() -> tuple[Any, Any]:
+    import torch
+
+    class Pack:
+        """u6: where real tokens are read from and written to, and the padded batch shape."""
+
+        def __init__(self) -> None:
+            self.take: Any = None
+            self.put: Any = None
+            self.shape: Any = None
+
+    class PackedLayer(torch.nn.Module):
+        """DeBERTa-v2 layer on real tokens only; attention still sees the padded layout.
+
+        Padded rows are zero there and the attention mask already excludes them. The state
+        stays packed between layers: the first layer packs, the last unpacks.
+        """
+
+        def __init__(self, layer: Any, pack: Any, first: bool, last: bool) -> None:
+            super().__init__()
+            self.layer = layer
+            self.pack = pack
+            self.first = first
+            self.last = last
+
+        def unpack(self, h: Any) -> Any:
+            rows, length = self.pack.shape
+            out = h.new_zeros(rows * length + 1, h.shape[-1]).index_copy(0, self.pack.put, h)
+            return out[:-1].view(rows, length, -1)
+
+        def forward(
+            self,
+            hidden_states: Any,
+            attention_mask: Any,
+            query_states: Any = None,
+            relative_pos: Any = None,
+            rel_embeddings: Any = None,
+            output_attentions: bool = False,
+        ) -> Any:
+            if self.pack.take is None or query_states is not None or output_attentions:
+                return self.layer(
+                    hidden_states,
+                    attention_mask,
+                    query_states=query_states,
+                    relative_pos=relative_pos,
+                    rel_embeddings=rel_embeddings,
+                    output_attentions=output_attentions,
+                )
+            take = self.pack.take
+            if self.first:
+                padded = hidden_states
+                h = hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, take)
+            else:
+                h, padded = hidden_states, self.unpack(hidden_states)
+            attention = self.layer.attention
+            context, _ = attention.self(
+                padded,
+                attention_mask,
+                False,
+                relative_pos=relative_pos,
+                rel_embeddings=rel_embeddings,
+            )
+            context = context.reshape(-1, context.shape[-1]).index_select(0, take)
+            hidden = attention.output(context, h)
+            out = self.layer.output(self.layer.intermediate(hidden), hidden)
+            return (self.unpack(out) if self.last else out), None
+
+    return Pack, PackedLayer
