@@ -192,11 +192,39 @@ class PresetUnavailable(ValueError):
     """No unambiguous, pinned native contract for a positional model ID."""
 
 
+def _preset_paths(root: Path) -> list[Path]:
+    """Only unchanged, committed files may supply an implicit inference contract."""
+    folder = root / "configs/v4"
+    if folder.is_symlink() or folder.parent.is_symlink():
+        raise PresetUnavailable("Preset directories cannot be symlinks")
+    try:
+        tracked = subprocess.check_output(
+            ["git", "ls-tree", "-z", "--name-only", "HEAD:configs/v4"],
+            cwd=root,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        changed = subprocess.check_output(
+            ["git", "diff", "--no-ext-diff", "--name-only", "--relative", "-z", "HEAD", "--", "."],
+            cwd=folder,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise PresetUnavailable("Automatic preset selection requires a Git checkout") from exc
+    names = set(tracked.split("\0")) - set(changed.split("\0"))
+    return [
+        path
+        for path in sorted(folder.glob("*.json"))
+        if path.name in names and not path.is_symlink() and path.is_file()
+    ]
+
+
 def resolve_preset(root: Path, model: str, revision: str | None) -> tuple[Path, dict[str, Any]]:
     if Path(model).is_dir():
         raise PresetUnavailable("Local models require an explicit contract")
     matches = []
-    for path in sorted((root / "configs/v4").glob("*.json")):
+    for path in _preset_paths(root):
         raw = read_document(str(path))
         if (
             raw.get("schema_version") == 4
@@ -216,11 +244,8 @@ def resolve_preset(root: Path, model: str, revision: str | None) -> tuple[Path, 
             raise PresetUnavailable("Specify a nonempty weights revision")
         resolved = revision
         if not re.fullmatch("[0-9a-fA-F]{40}", revision):
-            try:
-                from huggingface_hub import HfApi
-                from huggingface_hub.errors import RevisionNotFoundError
-            except ImportError as exc:
-                raise ValueError("Install guardrail-tuner[hub] to resolve a revision") from exc
+            from huggingface_hub import HfApi
+            from huggingface_hub.errors import RevisionNotFoundError
 
             try:
                 resolved = HfApi().model_info(repo_id=model, revision=revision).sha or ""

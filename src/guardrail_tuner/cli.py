@@ -110,7 +110,10 @@ def _plan(args: argparse.Namespace) -> int:
 
     spec = raw["baseline"]
     source = spec["weights"]
-    if spec.get("execution", {}).get("trust_remote_code") is True:
+    if (
+        spec.get("execution", {}).get("trust_remote_code") is True
+        or spec.get("adapter") == "nandi_generation"
+    ):
         print(
             "guardrail-tuner: inference requires trust_remote_code=true; "
             "review the pinned code before execution.",
@@ -128,12 +131,22 @@ def _plan(args: argparse.Namespace) -> int:
         # Only report sanitized upstream errors; malformed local contracts are not auth failures.
         from .u1_bridge import module
 
-        cause = error.__cause__ or error
-        if type(cause).__module__.split(".")[0] not in {"huggingface_hub", "requests", "httpx"}:
+        if isinstance(error.__cause__, ImportError):
+            raise error.__cause__ from None
+        upstream = next(
+            (
+                exc
+                for exc in (error, error.__cause__)
+                if type(exc).__module__.split(".")[0]
+                in {"huggingface_hub", "requests", "httpx", "httpcore"}
+            ),
+            None,
+        )
+        if upstream is None:
             raise
         events = module("cli_events")
         raise events.NativeFailure(
-            events.error_record(cause, code="checkpoint_access", phase="startup")
+            events.error_record(upstream, code="checkpoint_access", phase="startup")
         ) from error
     result = make_plan(raw, metadata)
     if not args.config and result["status"] == "needs_inference_contract":
@@ -342,7 +355,15 @@ def main() -> int:
                 parser.error("Use either MODEL [--revision REF] or --config, not both")
             if not args.config and not args.model:
                 parser.error("Provide MODEL or --config")
-            return _plan(args)
+            try:
+                return _plan(args)
+            except ImportError as exc:
+                if not (exc.name or "").startswith("huggingface_hub"):
+                    raise
+                action = "Install the CLI Hub dependencies: uv sync --locked --extra hub"
+                print(json.dumps({"status": "failed", "code": "hub_missing", "action": action}))
+                print("guardrail-tuner: " + action, file=sys.stderr)
+                return 1
         if args.command == "eval":
             from .u1_bridge import display_report, evaluate, module
 

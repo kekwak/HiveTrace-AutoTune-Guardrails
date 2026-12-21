@@ -70,8 +70,8 @@ def test_pinned_shortcut_matches_explicit_plan(preset, tmp_path, monkeypatch, ca
         assert plan["status"] in {"unverified", "no_applicable_rules"}
         if mode == "shortcut":
             assert weights["revision"] in printed.err and raw["environment"] in printed.err
-            assert ("trust_remote_code" in printed.err) == bool(
-                baseline["execution"].get("trust_remote_code")
+            assert ("trust_remote_code" in printed.err) == (
+                preset.stem in {"accuknox", "lunaris", "nandi"}
             )
             if raw["data"]["manifest_sha256"].startswith(("00000000", "NOT_READY")):
                 assert "manifest_sha256" in printed.err
@@ -97,6 +97,7 @@ def test_contract_required_without_guessing_or_writing(tmp_path, kind, monkeypat
         for name in ("a.json", "b.json"):
             (directory / name).write_text(source)
         monkeypatch.setattr(u1_bridge, "checkout", lambda: tmp_path)
+        monkeypatch.setattr(u1_bridge, "_preset_paths", lambda root: list(directory.glob("*.json")))
     output = tmp_path / "plan.json"
     monkeypatch.setattr(sys, "argv", ["gt", "plan", model, *args, "--output", str(output)])
     monkeypatch.setattr(cli, "inspect_model", lambda *_: pytest.fail("unexpected lookup"))
@@ -104,6 +105,23 @@ def test_contract_required_without_guessing_or_writing(tmp_path, kind, monkeypat
     captured = capsys.readouterr()
     assert json.loads(captured.out)["status"] == "needs_inference_contract"
     assert "--config" in captured.err and not output.exists()
+
+
+def test_preset_discovery_ignores_local_files(tmp_path, monkeypatch):
+    folder = tmp_path / "configs/v4"
+    folder.mkdir(parents=True)
+    for name in ("pinned.json", "edited.json", "local.json"):
+        (folder / name).write_text("{}")
+    (folder / "linked.json").symlink_to(folder / "pinned.json")
+
+    def git(args, **kwargs):
+        if args[1] == "ls-tree":
+            return "pinned.json\0edited.json\0linked.json\0"
+        assert args[1] == "diff" and kwargs["cwd"] == folder
+        return "edited.json\0"
+
+    monkeypatch.setattr(subprocess, "check_output", git)
+    assert u1_bridge._preset_paths(tmp_path) == [folder / "pinned.json"]
 
 
 def test_revision_checks_weights_not_backbone(monkeypatch):
@@ -158,6 +176,31 @@ def test_hub_error_not_a_missing_contract(monkeypatch, capsys, tmp_path, ref):
 )
 def test_plan_rejects_invalid_options(args):
     assert run_cli("plan", *args).returncode == 2
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_sdk_dependency_and_chained_errors(monkeypatch, capsys, tmp_path, missing):
+    import httpx
+
+    def fail(spec):
+        if missing:
+            raise ModuleNotFoundError("private", name="huggingface_hub")
+        raise httpx.ConnectError("private") from OSError("private cause")
+
+    monkeypatch.setattr(u1_bridge, "sdk_metadata", fail)
+    monkeypatch.setattr(u1_bridge.module("cli_events"), "persist", lambda *_: None)
+    output = tmp_path / "plan"
+    monkeypatch.setattr(
+        sys, "argv", ["gt", "plan", "convaiinnovations/laya", "--output", str(output)]
+    )
+    if missing:
+        assert cli.main() == 1
+    else:
+        with pytest.raises(SystemExit, match="1"):
+            cli.main()
+    streams = capsys.readouterr()
+    assert json.loads(streams.out)["code"] == ("hub_missing" if missing else "checkpoint_access")
+    assert "private" not in streams.out + streams.err and not output.exists()
 
 
 @pytest.mark.parametrize("debug", [False, True])
