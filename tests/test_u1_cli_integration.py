@@ -86,6 +86,36 @@ def test_bad_outputs_cannot_pass_parity(candidate):
     assert not compare_outputs([{"label": "a", "logits": [1]}], candidate)["passed"]
 
 
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+@pytest.mark.parametrize("marker", [None, 2])
+def test_mixed_plan_cannot_bypass_saved_parity_failure(side, marker):
+    value = plan()
+    standalone = execution(value, "candidate")
+    value.update(plan_version=marker, execution=standalone, status="parity_failed")
+    with pytest.raises(ValueError, match="top-level execution"):
+        execution(value, side)
+    with pytest.raises(ValueError, match="agreement"):
+        execution({"execution": standalone, "status": "parity_failed"}, side)
+
+
+@pytest.mark.parametrize("quality", [False, True])
+@pytest.mark.parametrize("null_execution", [False, True])
+def test_eval_rejects_mixed_document_before_runtime(tmp_path, quality, null_execution):
+    from guardrail_tuner.eval_quality import quality_plan
+    from guardrail_tuner.u1_bridge import evaluate
+
+    value = plan()
+    value["execution"] = None if null_execution else execution(value, "candidate")
+    target = tmp_path / "mixed.json"
+    write(target, value)
+    with pytest.raises(ValueError, match="top-level execution"):
+        if quality:
+            quality_plan(str(target))
+        else:
+            evaluate(str(target), str(tmp_path / "out"), None)
+    assert not (tmp_path / "out").exists()
+
+
 def test_saved_parity_failure_blocks_inference_but_speed_does_not():
     value = plan()
     value["evaluation"] = {"verdict_status": "changed", "status": "rejected"}
@@ -548,11 +578,12 @@ def test_explicit_binary_quality_aggregation_and_mismatched_inputs(tmp_path):
 
 @pytest.mark.parametrize("command", ["run", "serve"])
 @pytest.mark.parametrize("family", ["native", "export"])
+@pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize(
     "evidence", [{"status": "parity_failed"}, {"rules": {"parity": {"passed": False}}}]
 )
 def test_saved_parity_failure_blocks_before_model_load(
-    tmp_path, monkeypatch, capsys, command, family, evidence
+    tmp_path, monkeypatch, capsys, command, family, mixed, evidence
 ):
     from guardrail_tuner import cli, u1_bridge
 
@@ -572,13 +603,17 @@ def test_saved_parity_failure_blocks_before_model_load(
         "execution": {"version": 2, "batch_size": 1, "variant": spec},
         **evidence,
     }
-    target = tmp_path / "failed-plan.json"
-    target.write_text(json.dumps(document))
     # Prove the same document is executable without the failed parity evidence.
     assert execution({"execution": document["execution"]}, "candidate", tmp_path)["version"] == 2
     with pytest.raises(ValueError, match="failed output agreement"):
         execution(document, "candidate", tmp_path)
+    if mixed:
+        document["plan_version"] = 2
+    target = tmp_path / "failed-plan.json"
+    target.write_text(json.dumps(document))
     args = ["guardrail-tuner", command, "--config", str(target)]
+    if mixed:
+        args.extend(["--variant", "baseline"])
     if command == "run":
         args.extend(["--text", "hello"])
     monkeypatch.setattr("sys.argv", args)

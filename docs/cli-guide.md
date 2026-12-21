@@ -40,8 +40,8 @@ gt plan protectai/deberta-v3-base-prompt-injection-v2 \
 Это короткая форма полного v2-плана, не прежние metadata-only рекомендации.
 Выбирается ровно один baseline-only пресет среди верхнеуровневых
 `configs/v4/*.json`, по точному совпадению `baseline.weights.repo` с HF-ID.
-Короткая форма требует Git: учитываются только неизменённые файлы из `HEAD`.
-Локальные копии, символические ссылки и подкаталоги пропускаются.
+Короткая форма читает обычные файлы из коммита `HEAD`, без подкаталогов и символьных ссылок.
+Если файл локально изменён, переименован или удалён, до коммита используется прежняя версия.
 Для архивной копии исходников или изменённого конфига используйте `--config`.
 Aliases и приблизительное сопоставление не используются.
 Контракты подготовки и выходов заранее внесены в пресеты по проверенным
@@ -222,7 +222,7 @@ ID и схема приватных наборов задаются при за�
 
 ```bash
 guardrail-tuner benchmark KoalaAI/Text-Moderation \
-  --device cpu --output-mode multilabel --threshold 0.5 \
+  --device cpu --output-mode multiclass \
   --quality-file ./quality.jsonl --performance-file ./speed.jsonl
 ```
 
@@ -260,10 +260,13 @@ ONNX Runtime может размещать отдельные неподдерж
 
 ```bash
 guardrail-tuner optimize KoalaAI/Text-Moderation \
-  --device cpu --output-mode multilabel --threshold 0.5 \
+  --device cpu --output-mode multiclass \
   --quality-file ./quality.jsonl --performance-file ./speed.jsonl \
   --output-dir ./results/run-1
 ```
+
+Для Koala выбирается один из девяти классов по максимальному логиту.
+Экспортированный классификатор возвращает в `label` числовой индекс класса (0–8).
 
 Для CUDA выберите `--device cuda` и установите `inference-cuda` вместо
 `inference-cpu`. Параметры датасетов и выходов совпадают с `benchmark`.
@@ -287,6 +290,8 @@ ONNX Runtime и требует совместимого CUDA/TensorRT окруж
 `config.yaml` остаётся описанием измеренных настроек. Дополнительно сохраняются
 classifier v2 `execution.json` и точный выбранный артефакт (включая ONNX external data),
 который принимает `run/serve --config execution.json` без повторного экспорта.
+Не добавляйте в этот файл `plan_version`: нативный план и отдельный документ
+`execution` взаимоисключающие. Смешанный JSON отклоняется до загрузки модели.
 Переносить нужно весь каталог, а не один JSON: inventory файлов проверяется
 при загрузке. Это исторический классификационный протокол p99 с его политикой
 усечки, не новый нативный протокол У1 p95. Для режима `logits` совпадение решений

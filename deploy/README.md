@@ -19,7 +19,7 @@ export HIVETRACE_PLAN_DIR="$(mktemp -d)"
 chmod 755 "$HIVETRACE_PLAN_DIR"
 uv run --locked --extra inference --extra inference-cpu guardrail-tuner optimize KoalaAI/Text-Moderation \
   --revision 838ade0edb66dcffc5532d08ff6ed5c899abfb5c \
-  --device cpu --output-mode multilabel --threshold 0.5 \
+  --device cpu --output-mode multiclass \
   --quality-file ./quality.jsonl --performance-file ./speed.jsonl \
   --output-dir "$HIVETRACE_PLAN_DIR"
 test -f "$HIVETRACE_PLAN_DIR/execution.json"
@@ -31,6 +31,9 @@ curl -fsS http://127.0.0.1:8000/infer \
   -H 'Content-Type: application/json' \
   -d '{"inputs":["The meeting starts at noon."]}'
 ```
+
+В этом примере `/infer` возвращает в `outputs[].label` индекс одного из девяти
+классов Koala (0–8) с максимальным логитом, а в `outputs[].logits` — все логиты.
 
 Продолжайте только после успешного экспорта и проверки `execution.json`.
 Compose неизменно читает `/plans/plan.json`, поэтому выше копируется JSON под

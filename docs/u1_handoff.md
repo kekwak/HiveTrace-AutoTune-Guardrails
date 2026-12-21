@@ -31,8 +31,9 @@ CLI-окружение (`source .venv/bin/activate`) или используйт
 gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
 ```
 
-Для короткой формы нужен Git: учитываются только неизменённые файлы из `HEAD`,
-без локальных копий и символьных ссылок. Без Git используйте `gt plan --config`.
+Короткая форма читает пресеты из коммита `HEAD`, без символьных ссылок.
+Локальные изменения, в том числе после `git add`, не влияют на выбор.
+Для локального файла или запуска без Git используйте `gt plan --config`.
 `gt plan <HF-ID> [--revision sha|ref] --output plan.json` выбирает ровно один
 верхнеуровневый baseline-only пресет `configs/v4/*.json` по точному
 `baseline.weights.repo`, без aliases и поиска в подкаталогах. По умолчанию

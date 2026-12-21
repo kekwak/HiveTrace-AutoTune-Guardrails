@@ -33,7 +33,7 @@ uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 `--baseline-ref` исполняется только candidate. Confirm необязателен.
 Предложение конфигурации не означает доказанное ускорение.
 
-Короткая форма из Git checkout (только неизменённые пресеты из `HEAD`):
+Короткая форма читает пресеты из коммита `HEAD`. Для локальных правок используйте `--config`:
 
 ```bash
 uv run --locked --no-sync gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json

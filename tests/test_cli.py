@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,16 +36,19 @@ def test_inspect_allows_missing_architecture_list(tmp_path, value):
     assert json.loads(result.stdout)["architectures"] == []
 
 
-PRESETS = [
-    path
-    for path in sorted((Path(__file__).resolve().parents[1] / "configs/v4").glob("*.json"))
-    if json.loads(path.read_text()).get("mode") == "baseline"
-]
+ROOT = Path(__file__).resolve().parents[1]
+PRESETS = {
+    path.stem: raw
+    for path, raw in u1_bridge._preset_documents(ROOT).items()
+    if raw.get("mode") == "baseline"
+}
 
 
-@pytest.mark.parametrize("preset", PRESETS, ids=lambda p: p.stem)
+@pytest.mark.parametrize("preset", PRESETS)
 def test_pinned_shortcut_matches_explicit_plan(preset, tmp_path, monkeypatch, capsys):
-    raw = json.loads(preset.read_text())
+    raw = PRESETS[preset]
+    source = tmp_path / "baseline.json"
+    source.write_text(json.dumps(raw))
     baseline = raw["baseline"]
     weights = baseline["weights"]
     seen = []
@@ -59,7 +63,7 @@ def test_pinned_shortcut_matches_explicit_plan(preset, tmp_path, monkeypatch, ca
 
     monkeypatch.setattr(cli, "inspect_model", metadata)
     monkeypatch.setattr(u1_bridge, "sdk_metadata", sdk)
-    for mode, args in (("shortcut", [weights["repo"]]), ("explicit", ["--config", str(preset)])):
+    for mode, args in (("shortcut", [weights["repo"]]), ("explicit", ["--config", str(source)])):
         output = tmp_path / mode
         monkeypatch.setattr(sys, "argv", ["gt", "plan", *args, "--output", str(output), "--debug"])
         assert cli.main() == 0
@@ -71,7 +75,7 @@ def test_pinned_shortcut_matches_explicit_plan(preset, tmp_path, monkeypatch, ca
         if mode == "shortcut":
             assert weights["revision"] in printed.err and raw["environment"] in printed.err
             assert ("trust_remote_code" in printed.err) == (
-                preset.stem in {"accuknox", "lunaris", "nandi"}
+                preset in {"accuknox", "lunaris", "nandi"}
             )
             if raw["data"]["manifest_sha256"].startswith(("00000000", "NOT_READY")):
                 assert "manifest_sha256" in printed.err
@@ -81,8 +85,8 @@ def test_pinned_shortcut_matches_explicit_plan(preset, tmp_path, monkeypatch, ca
 
 @pytest.mark.parametrize("kind", ["local", "unknown", "mismatch", "ambiguous"])
 def test_contract_required_without_guessing_or_writing(tmp_path, kind, monkeypatch, capsys):
-    source = Path("configs/v4/protectai.json").read_text()
-    model = json.loads(source)["baseline"]["weights"]["repo"]
+    source = PRESETS["protectai"]
+    model = source["baseline"]["weights"]["repo"]
     args = []
     if kind == "local":
         (tmp_path / "config.json").write_text('{"auto_map":{"AutoModel":"modeling_d3.D3Model"}}')
@@ -92,12 +96,11 @@ def test_contract_required_without_guessing_or_writing(tmp_path, kind, monkeypat
     elif kind == "mismatch":
         args = ["--revision", "a" * 40]
     else:
-        directory = tmp_path / "configs/v4"
-        directory.mkdir(parents=True)
-        for name in ("a.json", "b.json"):
-            (directory / name).write_text(source)
-        monkeypatch.setattr(u1_bridge, "checkout", lambda: tmp_path)
-        monkeypatch.setattr(u1_bridge, "_preset_paths", lambda root: list(directory.glob("*.json")))
+        monkeypatch.setattr(
+            u1_bridge,
+            "_preset_documents",
+            lambda root: {root / "a.json": source, root / "b.json": source},
+        )
     output = tmp_path / "plan.json"
     monkeypatch.setattr(sys, "argv", ["gt", "plan", model, *args, "--output", str(output)])
     monkeypatch.setattr(cli, "inspect_model", lambda *_: pytest.fail("unexpected lookup"))
@@ -107,43 +110,85 @@ def test_contract_required_without_guessing_or_writing(tmp_path, kind, monkeypat
     assert "--config" in captured.err and not output.exists()
 
 
-def test_preset_discovery_ignores_local_files(tmp_path, monkeypatch):
-    folder = tmp_path / "configs/v4"
-    folder.mkdir(parents=True)
-    for name in ("pinned.json", "edited.json", "local.json"):
-        (folder / name).write_text("{}")
-    (folder / "linked.json").symlink_to(folder / "pinned.json")
-
-    def git(args, **kwargs):
-        if args[1] == "ls-tree":
-            return "pinned.json\0edited.json\0linked.json\0"
-        assert args[1] == "diff" and kwargs["cwd"] == folder
-        return "edited.json\0"
-
-    monkeypatch.setattr(subprocess, "check_output", git)
-    assert u1_bridge._preset_paths(tmp_path) == [folder / "pinned.json"]
-
-
-def test_staged_rename_does_not_admit_untracked_replacement(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "change",
+    [
+        "modified",
+        "staged",
+        "rename",
+        "assume-unchanged",
+        "skip-worktree",
+        "replace",
+    ],
+)
+def test_implicit_contract_uses_only_committed_bytes(tmp_path, monkeypatch, change):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         monkeypatch.delenv(name, raising=False)
 
     def git(*args):
-        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
 
     git("init", "--template=")
     folder = tmp_path / "configs/v4"
     folder.mkdir(parents=True)
     original = folder / "preset.json"
-    original.write_text('{"original":true}')
+    source = PRESETS["protectai"]
+    original.write_text(json.dumps(source, indent=2))
+    (folder / "link.json").symlink_to("preset.json")
+    (folder / "nested").mkdir()
+    (folder / "nested/copy.json").write_text(json.dumps(source))
     git("add", "configs")
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "preset")
-    assert u1_bridge._preset_paths(tmp_path) == [original]
-    git("mv", "configs/v4/preset.json", "configs/v4/renamed.json")
-    original.write_text('{"replacement":true}')
-    assert u1_bridge._preset_paths(tmp_path) == []
+    name = "configs/v4/preset.json"
+    if change == "rename":
+        git("mv", name, "configs/v4/renamed.json")
+    elif change in {"assume-unchanged", "skip-worktree"}:
+        git("update-index", "--" + change, name)
+    modified = deepcopy(source)
+    modified["baseline"]["weights"]["repo"] = "local/other"
+    original.write_text(json.dumps(modified))
+    (folder / "untracked.json").write_text("invalid JSON")
+    if change == "staged":
+        git("add", name)
+    elif change == "replace":
+        git("replace", git("rev-parse", "HEAD:" + name), git("hash-object", "-w", name))
+    assert u1_bridge._preset_documents(tmp_path) == {original: source}
+    assert u1_bridge.resolve_preset(tmp_path, source["baseline"]["weights"]["repo"], None) == (
+        original,
+        source,
+    )
+    with pytest.raises(u1_bridge.PresetUnavailable, match="No matching"):
+        u1_bridge.resolve_preset(tmp_path, "local/other", None)
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [
+        b"",
+        b"other blob 2\n{}\n",
+        b"abc tree 2\n{}\n",
+        b"abc blob 5\n{}\n",
+        b"abc blob 2\n{}",
+        b"abc blob 2\n{}\nextra",
+    ],
+)
+def test_damaged_git_response_does_not_fall_back(tmp_path, monkeypatch, batch):
+    results = iter([b"100644 blob abc\tpreset.json\0", batch])
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: next(results))
+    with pytest.raises(u1_bridge.PresetUnavailable):
+        u1_bridge._preset_documents(tmp_path)
+
+
+def test_explicit_config_does_not_need_git(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "baseline.json"
+    source.write_text(json.dumps(PRESETS["protectai"]))
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: pytest.fail("unexpected Git"))
+    monkeypatch.setattr(cli, "inspect_model", lambda *_: {"rule_features": cli.rule_features({})})
+    monkeypatch.setattr(sys, "argv", ["gt", "plan", "--config", str(source)])
+    assert cli.main() == 0
+    assert json.loads(capsys.readouterr().out)["plan_version"] == 2
 
 
 def test_revision_checks_weights_not_backbone(monkeypatch):
@@ -151,7 +196,7 @@ def test_revision_checks_weights_not_backbone(monkeypatch):
 
     root = u1_bridge.checkout()
     path = root / "configs/v4/lunaris.json"
-    raw = json.loads(path.read_text())
+    raw = PRESETS["lunaris"]
     spec = raw["baseline"]
     weights = spec["weights"]
 
