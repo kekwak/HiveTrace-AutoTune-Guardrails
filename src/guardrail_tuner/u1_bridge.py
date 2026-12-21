@@ -204,8 +204,20 @@ def _preset_paths(root: Path) -> list[Path]:
             text=True,
             stderr=subprocess.DEVNULL,
         )
+        # A rename must also exclude its old name, even if a local file replaced it.
         changed = subprocess.check_output(
-            ["git", "diff", "--no-ext-diff", "--name-only", "--relative", "-z", "HEAD", "--", "."],
+            [
+                "git",
+                "diff",
+                "--no-renames",
+                "--no-ext-diff",
+                "--name-only",
+                "--relative",
+                "-z",
+                "HEAD",
+                "--",
+                ".",
+            ],
             cwd=folder,
             text=True,
             stderr=subprocess.DEVNULL,

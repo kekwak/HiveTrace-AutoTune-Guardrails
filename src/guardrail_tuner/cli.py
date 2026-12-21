@@ -138,7 +138,7 @@ def _plan(args: argparse.Namespace) -> int:
                 exc
                 for exc in (error, error.__cause__)
                 if type(exc).__module__.split(".")[0]
-                in {"huggingface_hub", "requests", "httpx", "httpcore"}
+                in {"huggingface_hub", "requests", "httpx", "httpcore", "httpx2", "httpcore2"}
             ),
             None,
         )

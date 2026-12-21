@@ -124,6 +124,28 @@ def test_preset_discovery_ignores_local_files(tmp_path, monkeypatch):
     assert u1_bridge._preset_paths(tmp_path) == [folder / "pinned.json"]
 
 
+def test_staged_rename_does_not_admit_untracked_replacement(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "--template=")
+    folder = tmp_path / "configs/v4"
+    folder.mkdir(parents=True)
+    original = folder / "preset.json"
+    original.write_text('{"original":true}')
+    git("add", "configs")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "preset")
+    assert u1_bridge._preset_paths(tmp_path) == [original]
+    git("mv", "configs/v4/preset.json", "configs/v4/renamed.json")
+    original.write_text('{"replacement":true}')
+    assert u1_bridge._preset_paths(tmp_path) == []
+
+
 def test_revision_checks_weights_not_backbone(monkeypatch):
     from huggingface_hub import HfApi
 
@@ -146,11 +168,13 @@ def test_revision_checks_weights_not_backbone(monkeypatch):
 
 @pytest.mark.parametrize("ref", [[], ["--revision", "v2"]])
 def test_hub_error_not_a_missing_contract(monkeypatch, capsys, tmp_path, ref):
+    import httpx
     import huggingface_hub
     from huggingface_hub.errors import GatedRepoError
 
     def denied(*args, **kwargs):
-        raise GatedRepoError("private detail")
+        request = httpx.Request("GET", "https://example.invalid")
+        raise GatedRepoError("private detail", response=httpx.Response(403, request=request))
 
     monkeypatch.setattr(huggingface_hub.HfApi, "model_info", denied)
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", denied)
