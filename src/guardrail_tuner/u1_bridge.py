@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import zipfile
 from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,10 @@ class CheckoutRequired(ValueError):
 
 class PinnedEnvironmentMissing(ValueError):
     pass
+
+
+class BaselineUnavailable(ValueError):
+    """A standalone execution has no separate baseline to select."""
 
 
 def checkout() -> Path:
@@ -115,6 +121,8 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
 def validate_plan(
     document: dict[str, Any], *, execution_variant: str | None = None
 ) -> dict[str, Any]:
+    if "execution" in document:
+        raise ValueError("A native plan cannot contain a top-level execution")
     if document.get("plan_version") != 2 or not isinstance(document.get("config"), dict):
         raise ValueError("eval requires a version 2 plan from plan --config")
     if document.get("status") == "needs_inference_contract":
@@ -181,10 +189,99 @@ def validate_plan(
 
 
 def read_document(path: str) -> dict[str, Any]:
-    value = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    return _parse_document(Path(path).expanduser().read_text(encoding="utf-8"))
+
+
+def _parse_document(text: str) -> dict[str, Any]:
+    value = json.loads(text)
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object")
     return value
+
+
+class PresetUnavailable(ValueError):
+    """No unambiguous, pinned native contract for a positional model ID."""
+
+
+def _preset_documents(root: Path) -> dict[Path, dict[str, Any]]:
+    """Read committed regular JSON files from one tree, never from the working copy."""
+    git = ["git", "--git-dir=.git", "--no-replace-objects"]
+    entries = []
+    try:
+        tree = subprocess.check_output(
+            [*git, "ls-tree", "-z", "HEAD:configs/v4"], cwd=root, stderr=subprocess.DEVNULL
+        )
+        for record in tree.split(b"\0"):
+            if not record:
+                continue
+            info, name = record.split(b"\t", 1)
+            mode, kind, oid = info.split()
+            if mode in (b"100644", b"100755") and kind == b"blob" and name.endswith(b".json"):
+                entries.append((root / "configs/v4" / os.fsdecode(name), oid))
+        # Read the exact object IDs even if HEAD changes after ls-tree.
+        blobs = subprocess.check_output(
+            [*git, "cat-file", "--batch"],
+            input=b"".join(oid + b"\n" for _, oid in entries),
+            cwd=root,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise PresetUnavailable("Automatic preset selection requires a Git checkout") from exc
+
+    stream = BytesIO(blobs)
+    documents = {}
+    for path, oid in entries:
+        header = stream.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
+            raise PresetUnavailable("Invalid Git preset object")
+        size = int(header[2])
+        content = stream.read(size)
+        if len(content) != size or stream.read(1) != b"\n":
+            raise PresetUnavailable("Incomplete Git preset object")
+        documents[path] = _parse_document(content.decode("utf-8"))
+    if stream.read(1):
+        raise PresetUnavailable("Unexpected Git preset data")
+    return documents
+
+
+def resolve_preset(root: Path, model: str, revision: str | None) -> tuple[Path, dict[str, Any]]:
+    if Path(model).is_dir():
+        raise PresetUnavailable("Local models require an explicit contract")
+    matches = []
+    for path, raw in _preset_documents(root).items():
+        if (
+            raw.get("schema_version") == 4
+            and raw.get("mode") == "baseline"
+            and raw.get("candidate") is None
+            and raw.get("baseline", {}).get("weights", {}).get("repo") == model
+        ):
+            matches.append((path, raw))
+    if len(matches) != 1:
+        raise PresetUnavailable("Ambiguous baseline presets" if matches else "No matching preset")
+    path, raw = matches[0]
+    pin = raw["baseline"]["weights"].get("revision")
+    if not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{40}", pin):
+        raise PresetUnavailable("Preset weights must be pinned to a full commit")
+    if revision is not None:
+        if not revision.strip():
+            raise PresetUnavailable("Specify a nonempty weights revision")
+        resolved = revision
+        if not re.fullmatch("[0-9a-fA-F]{40}", revision):
+            from huggingface_hub import HfApi
+            from huggingface_hub.errors import RevisionNotFoundError
+
+            try:
+                resolved = HfApi().model_info(repo_id=model, revision=revision).sha or ""
+            except RevisionNotFoundError as exc:
+                raise PresetUnavailable("Unknown weights revision") from exc
+            except Exception as exc:
+                events = module("cli_events")
+                raise events.NativeFailure(
+                    events.error_record(exc, code="checkpoint_access", phase="startup")
+                ) from exc
+        if resolved.lower() != pin:
+            raise PresetUnavailable(f"Requested revision does not match pinned weights {pin}")
+    return path, raw
 
 
 def write_document(path: str | Path, document: dict[str, Any]) -> None:
@@ -194,10 +291,15 @@ def write_document(path: str | Path, document: dict[str, Any]) -> None:
 
 
 def execution(document: dict[str, Any], variant: str, base: Path | None = None) -> dict[str, Any]:
-    if document.get("execution", {}).get("version") == 2:
-        result = deepcopy(document["execution"])
+    if "execution" in document and "plan_version" not in document:
+        selects_baseline = False
+        saved = document["execution"]
+        if not isinstance(saved, dict) or saved.get("version") != 2:
+            raise ValueError("Expected execution.version=2; rebuild with gt plan --config")
+        result = deepcopy(saved)
     else:
         config = validate_plan(document, execution_variant=variant)
+        selects_baseline = variant == "baseline"
         result = {
             "version": 2,
             "variant": config[variant],
@@ -212,7 +314,6 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
             "timeout_seconds": config["timeout_seconds"],
             "comparison": config["comparison"],
         }
-    selects_baseline = document.get("plan_version") == 2 and variant == "baseline"
     evaluation = document.get("evaluation", {})
     tolerance_unversioned = evaluation.get("verdict_status") == "within_tolerance" and (
         type(evaluation.get("result_version")) is not int
@@ -229,6 +330,10 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
         )
     ):
         raise ValueError("The saved configuration failed output agreement")
+    if variant == "baseline" and not selects_baseline:
+        raise BaselineUnavailable(
+            "Use a full v2 plan for --variant baseline or omit --variant for a saved execution."
+        )
     if type(result.get("batch_size")) is not int or result["batch_size"] < 1:
         raise ValueError("Execution batch_size must be positive")
     if result.get("variant", {}).get("adapter") == "exported_sequence_classification":

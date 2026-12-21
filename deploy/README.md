@@ -1,20 +1,30 @@
 # HTTP-сервинг HiveTrace на CPU
 
-Образ исполняет одну конфигурацию из плана. Для CPU подходят планы Transformers
-v1 и экспортированные классификаторы v2 с CPU-рантаймом. Чекпойнт и правила
-остаются в плане. Нативные Linux/CUDA-адаптеры требуют отдельно подготовленного
-образа и проверки на GPU.
+Образ исполняет экспортированный `optimize` classifier v2 с CPU-рантаймом через
+`/infer`. Execution v1 удалён: все старые v1-документы отклоняются до загрузки
+модели; `plan --device` больше нет. Для нативного v2 конвертера нет — создайте
+новый план через `gt plan --config <cfg> --output plan.json` из checkout.
+Нативные Linux/CUDA-адаптеры требуют отдельно подготовленного образа и проверки
+на GPU; обычный Dockerfile не содержит измерительный checkout и модельные venv.
 
 ## Локально через Docker Compose
 
-Команды выполняются из корня репозитория.
+Команды выполняются из корня репозитория. Заранее подготовьте независимые
+`quality.jsonl` и `speed.jsonl` с колонкой `text`, установите CPU extras для
+`optimize`; [данные и ограничения прежнего p99-протокола](../docs/cli-guide.md#автоподбор-конфигурации).
+Экспорт не подтверждает новый нативный протокол У1 и не обещает ускорения.
 
 ```bash
 export HIVETRACE_PLAN_DIR="$(mktemp -d)"
 chmod 755 "$HIVETRACE_PLAN_DIR"
-uv run --locked --extra hub guardrail-tuner plan KoalaAI/Text-Moderation \
-  --revision 838ade0edb66dcffc5532d08ff6ed5c899abfb5c --device cpu \
-  > "$HIVETRACE_PLAN_DIR/plan.json"
+uv run --locked --extra inference --extra inference-cpu guardrail-tuner optimize KoalaAI/Text-Moderation \
+  --revision 838ade0edb66dcffc5532d08ff6ed5c899abfb5c \
+  --device cpu --output-mode multiclass \
+  --quality-file ./quality.jsonl --performance-file ./speed.jsonl \
+  --output-dir "$HIVETRACE_PLAN_DIR"
+test -f "$HIVETRACE_PLAN_DIR/execution.json"
+cp "$HIVETRACE_PLAN_DIR/execution.json" "$HIVETRACE_PLAN_DIR/plan.json"
+chmod -R a+rX "$HIVETRACE_PLAN_DIR"
 docker compose up --build --wait --wait-timeout 660
 curl -fsS http://127.0.0.1:8000/readyz
 curl -fsS http://127.0.0.1:8000/infer \
@@ -22,8 +32,20 @@ curl -fsS http://127.0.0.1:8000/infer \
   -d '{"inputs":["The meeting starts at noon."]}'
 ```
 
-Первый запуск загружает веса в отдельный Docker-том. Если веса уже есть в
-локальном кэше, перед запуском можно задать
+В этом примере `/infer` возвращает в `outputs[].label` индекс одного из девяти
+классов Koala (0–8) с максимальным логитом, а в `outputs[].logits` — все логиты.
+
+Продолжайте только после успешного экспорта и проверки `execution.json`.
+Compose неизменно читает `/plans/plan.json`, поэтому выше копируется JSON под
+этим именем **в том же каталоге**. `optimize` сохраняет относительные пути в
+`execution.variant.weights.path` и `tokenizer.path`; они разрешаются от каталога
+JSON, не от cwd контейнера. Переносите весь `artifacts/` с inventory и ONNX external
+data, не меняя содержимое файлов и контрольные суммы. Один JSON недостаточен.
+Исходные приватные датасеты в пакет для сервинга не включайте.
+
+Модель и tokenizer уже экспортированы локально; повторная загрузка исходного
+checkpoint/экспорт не нужны. Для остальных HF-assets, если они нужны вашему
+артефакту, используется отдельный Docker-том. Для заранее заполненного кэша можно задать
 `HIVETRACE_HUB_CACHE="$HOME/.cache/huggingface/hub"` и `HF_HUB_OFFLINE=1`.
 Монтируется только подкаталог `hub`. Контейнер запускается от UID 10001,
 поэтому монтируемые планы и веса должны быть доступны ему на чтение. Для закрытых весов подготовьте отдельный
@@ -43,20 +65,30 @@ Healthcheck сам по себе не перезапускает нездоро�
 ## Kubernetes через Helm
 
 Соберите образ для архитектуры узлов и поместите его в доступный кластеру
-registry. Зафиксируйте digest образа и используйте новое имя ConfigMap для каждой
-версии плана. Для экспортированных весов используйте существующий PVC
-через `plan.existingClaim`. План и его артефакты должны находиться вместе.
-Относительные пути в плане разрешаются от каталога плана.
+registry. Зафиксируйте digest образа и отдельный пакет JSON + artifacts для каждой
+версии экспорта. Для экспортированных весов используйте существующий PVC
+через `plan.existingClaim`: заранее поместите в его корень `execution.json` и весь
+`artifacts/` из того же экспорта. Каталог будет смонтирован read-only в `/plans`;
+UID/GID 10001 должен иметь доступ на чтение файлов и проход по каталогам.
+Относительные пути разрешаются от каталога JSON. Chart не переносит файлы на PVC.
 
 ```bash
-kubectl create configmap hivetrace-plan-v1 --from-file=plan.json="$HIVETRACE_PLAN_DIR/plan.json"
 helm upgrade --install hivetrace deploy/helm/hivetrace \
   --set image.repository=registry.example/hivetrace-serve \
   --set image.digest=sha256:REPLACE_WITH_IMAGE_DIGEST \
-  --set plan.configMap=hivetrace-plan-v1 \
+  --set plan.existingClaim=hivetrace-classifier-release-2 \
+  --set plan.filename=execution.json \
   --wait --timeout 12m
 kubectl port-forward svc/hivetrace 8000:8000
 ```
+
+`hivetrace-classifier-release-2` — имя заранее подготовленного PVC в namespace
+релиза. Задавайте ровно одно из `plan.configMap` и `plan.existingClaim`.
+ConfigMap пригоден только когда все требуемые файлы действительно доступны
+в монтируемом каталоге; ConfigMap с одним JSON не доставляет экспортированные веса.
+Для нового экспорта подготовьте отдельный PVC, сохранив предыдущий для отката.
+Дополнительные chat/classify/completions-маршруты у classifier v2 отсутствуют:
+они относятся к нативному v2, а не к этому CPU-экспорту.
 
 Значения Helm `requestTimeout`, `inferenceTimeout`, `loadTimeout` соответствуют
 тем же флагам и по умолчанию равны 30, 30 и 600 секундам.

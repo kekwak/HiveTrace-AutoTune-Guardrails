@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,12 +11,11 @@ from typing import Any
 from .application import compare_applications
 from .benchmark import run_benchmark
 from .datasets import SPEED_PRESET, DatasetSource, load_source
-from .execution import execution_plan, read_execution, run_inference, serve
 from .generation import check_generation
 from .manifest import Recorder, write_manifest
 from .model_tuning import tune_model
 from .optimize import optimize
-from .rules import rule_features, select_rules
+from .rules import rule_features
 from .serving import ServeError
 from .workload import DEFAULT_BATCH_SIZES, DEFAULT_BUCKETS, Workload
 
@@ -71,73 +71,114 @@ def inspect_model(model: str, revision: str | None) -> dict[str, Any]:
     }
 
 
-def plan_checks(metadata: dict[str, Any], device: str = "cpu") -> dict[str, Any]:
-    architectures = metadata["architectures"]
-    if metadata.get("inference_contract") == "system_one":
-        return {
-            **metadata,
-            "status": "needs_inference_contract",
-            "candidates": [
-                {
-                    "runtime": "d3",
-                    "mode": "system_one",
-                    "next_check": (
-                        "Run the checkpoint with the author's D3 runtime and validate "
-                        "system_one scores and decisions."
-                    ),
-                },
-            ],
-            "execution": None,
-            "rules": select_rules(metadata["rule_features"], None),
-        }
+def _plan(args: argparse.Namespace) -> int:
+    from .report_view import plan_view
+    from .u1_bridge import (
+        PresetUnavailable,
+        checkout,
+        make_plan,
+        read_document,
+        resolve_preset,
+        sdk_metadata,
+        write_document,
+    )
 
-    candidates = []
-    mode = None
-
-    if any(name.endswith("ForSequenceClassification") for name in architectures):
-        mode = "sequence_classification"
-        candidates.append(
-            {
-                "runtime": "onnxruntime",
-                "mode": "sequence_classification",
-                "next_check": "Export or load ONNX and compare logits against Transformers.",
-            }
-        )
-    elif any(name.endswith(("ForCausalLM", "ForConditionalGeneration")) for name in architectures):
-        mode = "generation"
-
-    if mode is not None:
-        candidates.extend(
-            [
-                {
-                    "runtime": "torch_compile",
-                    "mode": mode,
-                    "next_check": (
-                        "Compile the model forward and compare outputs against eager PyTorch."
-                    ),
-                },
-                {
-                    "runtime": "tensorrt",
-                    "mode": mode,
-                    "next_check": (
-                        "Verify ONNX export and CUDA support, then compare TensorRT outputs "
-                        "against eager PyTorch."
-                    ),
-                },
-            ]
+    root = checkout()
+    if args.config:
+        raw = read_document(args.config)
+    else:
+        try:
+            preset, raw = resolve_preset(root, args.model, args.revision)
+        except PresetUnavailable as error:
+            action = (
+                "Specify the adapter, weights, tokenizer, preparation, scoring and environment "
+                "with gt plan --config <baseline.json> (example: configs/v4/protectai.json)."
+            )
+            print(
+                json.dumps(
+                    {"status": "needs_inference_contract", "reason": str(error), "action": action}
+                )
+            )
+            print(f"guardrail-tuner: {error}. {action}", file=sys.stderr)
+            return 1
+        baseline = raw["baseline"]
+        print(
+            f"guardrail-tuner: {preset.relative_to(root)} "
+            f"revision={baseline['weights']['revision']} environment={raw['environment']}",
+            file=sys.stderr,
         )
 
-    execution = execution_plan(metadata, mode, device)
-    rules = select_rules(metadata["rule_features"], execution)
-    if execution is not None:
-        execution["rules"] = rules["rules"]
-    return {
-        **metadata,
-        "status": "unverified" if candidates else "needs_inference_contract",
-        **({"candidates": candidates} if execution is None else {}),
-        "execution": execution,
-        "rules": rules,
-    }
+    spec = raw["baseline"]
+    if not isinstance(spec, dict):
+        raise ValueError("Expected a baseline object")
+    source = spec["weights"]
+    runtime = spec["execution"]
+    if not isinstance(source, dict) or not isinstance(runtime, dict):
+        raise ValueError("Expected weights and execution objects")
+    model = source.get("repo", source.get("path"))
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Expected a weights repo or path")
+    if runtime.get("trust_remote_code") is True or spec.get("adapter") == "nandi_generation":
+        print(
+            "guardrail-tuner: inference requires trust_remote_code=true; "
+            "review the pinned code before execution.",
+            file=sys.stderr,
+        )
+    try:
+        metadata = (
+            sdk_metadata(spec)
+            if spec.get("adapter")
+            in ("gliner", "laya", "gliclass", "gliner2_schema", "dual_head", "nandi_generation")
+            else inspect_model(model, source.get("revision"))
+        )
+    except Exception as error:
+        # SDK metadata and plain config.json use different Hub clients across environments.
+        # Only report sanitized upstream errors; malformed local contracts are not auth failures.
+        from .u1_bridge import module
+
+        if isinstance(error.__cause__, ImportError):
+            raise error.__cause__ from None
+        upstream = next(
+            (
+                exc
+                for exc in (error, error.__cause__)
+                if type(exc).__module__.split(".")[0]
+                in {"huggingface_hub", "requests", "httpx", "httpcore", "httpx2", "httpcore2"}
+            ),
+            None,
+        )
+        if upstream is None:
+            raise
+        events = module("cli_events")
+        raise events.NativeFailure(
+            events.error_record(upstream, code="checkpoint_access", phase="startup")
+        ) from error
+    result = make_plan(raw, metadata)
+    if not args.config and result["status"] == "needs_inference_contract":
+        print(json.dumps(plan_view(result, None)))
+        print(
+            "guardrail-tuner: incomplete adapter contract; use gt plan --config <baseline.json>.",
+            file=sys.stderr,
+        )
+        return 1
+    if not args.config:
+        manifest = raw.get("data", {}).get("manifest_sha256", "")
+        if not re.fullmatch("[0-9a-f]{64}", manifest) or manifest == "0" * 64:
+            print(
+                "guardrail-tuner: eval requires an indexed dataset. Set manifest_sha256 "
+                "in a local config and rebuild the plan with --config.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "guardrail-tuner: environment and evaluation data have not been verified.",
+                file=sys.stderr,
+            )
+    if args.output:
+        write_document(args.output, result)
+    shown = result if args.debug else plan_view(result, args.output)
+    print(json.dumps(shown, indent=2, ensure_ascii=False))
+    return 0
 
 
 def _print_run_result(result: dict[str, Any], debug: bool) -> None:
@@ -150,17 +191,20 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for command, help_text in (
         ("inspect", "Read model metadata"),
-        ("plan", "Create a U1 plan from config or suggest metadata-based checks"),
+        ("plan", "Create a native v2 plan from a pinned HF preset or --config (checkout)"),
     ):
         subparser = commands.add_parser(command, help=help_text)
         subparser.add_argument(
             "model",
             nargs="?" if command == "plan" else None,
-            help="Hugging Face model ID or local model directory",
+            help=(
+                "Exact Hugging Face ID of a checked-in baseline preset"
+                if command == "plan"
+                else "Hugging Face model ID or local model directory"
+            ),
         )
         subparser.add_argument("--revision", help="Hugging Face branch, tag or commit")
         if command == "plan":
-            subparser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
             subparser.add_argument("--config", help="Complete U1 baseline configuration")
             subparser.add_argument("--output", help="Write an executable version 2 plan")
             subparser.add_argument(
@@ -185,13 +229,16 @@ def main() -> int:
     run.add_argument("--debug", action="store_true", help="Include inference metadata in JSON")
     run.add_argument("--text", action="append", help="Input text; repeat for multiple inputs")
     run.add_argument("--messages", help="JSON file containing one ordered conversation")
-    run.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
+    variant_help = "Select a plan variant (default: candidate). Baseline requires a full v2 plan."
+    run.add_argument(
+        "--variant", choices=("baseline", "candidate"), default="candidate", help=variant_help
+    )
     api = commands.add_parser(
         "serve",
         help="Serve native inference via /infer, /classify and text or chat completions",
         description="Native v2 exposes /infer, /classify, /v1/completions, "
         "/v1/chat/completions and /v1/models. Completions return native guardrail verdicts. "
-        "Historical text-only/exported configurations retain /infer only. "
+        "Exported classifiers retain /infer only. "
         "Execution settings come from --config; HTTP requests cannot override them.",
     )
     api.add_argument("--config", required=True)
@@ -212,7 +259,9 @@ def main() -> int:
         help="Model loading deadline in seconds including warmup, excluding DNS and port binding",
     )
     api.add_argument("--warmup-text", help="Run one text input before accepting requests")
-    api.add_argument("--variant", choices=("baseline", "candidate"), default="candidate")
+    api.add_argument(
+        "--variant", choices=("baseline", "candidate"), default="candidate", help=variant_help
+    )
     datasets_parser = commands.add_parser(
         "datasets", help="Load and inspect quality and performance datasets"
     )
@@ -309,31 +358,22 @@ def main() -> int:
     recorder = None
     observation = None
     output_dir_was_usable = False
-    native_command = args.command in ("eval", "report") or (
-        args.command == "plan" and bool(args.config)
-    )
+    native_command = args.command in ("plan", "eval", "report")
     try:
-        if args.command == "plan" and args.config:
-            from .report_view import plan_view
-            from .u1_bridge import checkout, make_plan, read_document, sdk_metadata, write_document
-
-            checkout()
-            if args.model or args.revision:
-                raise ValueError("Use either model/revision or --config")
-            raw = read_document(args.config)
-            source = raw["baseline"]["weights"]
-            metadata = (
-                sdk_metadata(raw["baseline"])
-                if raw["baseline"].get("adapter")
-                in ("gliner", "laya", "gliclass", "gliner2_schema", "dual_head", "nandi_generation")
-                else inspect_model(source.get("repo", source.get("path")), source.get("revision"))
-            )
-            result = make_plan(raw, metadata)
-            if args.output:
-                write_document(args.output, result)
-            shown = result if args.debug else plan_view(result, args.output)
-            print(json.dumps(shown, indent=2, ensure_ascii=False))
-            return 0
+        if args.command == "plan":
+            if args.config and (args.model is not None or args.revision is not None):
+                parser.error("Use either MODEL [--revision REF] or --config, not both")
+            if not args.config and not args.model:
+                parser.error("Provide MODEL or --config")
+            try:
+                return _plan(args)
+            except ImportError as exc:
+                if not (exc.name or "").startswith("huggingface_hub"):
+                    raise
+                action = "Install the CLI Hub dependencies: uv sync --locked --extra hub"
+                print(json.dumps({"status": "failed", "code": "hub_missing", "action": action}))
+                print("guardrail-tuner: " + action, file=sys.stderr)
+                return 1
         if args.command == "eval":
             from .u1_bridge import display_report, evaluate, module
 
@@ -387,67 +427,66 @@ def main() -> int:
             )
             return 0
         if args.command in ("run", "serve"):
-            from .u1_bridge import execution, read_document, run_native, serve_native
+            from .u1_bridge import (
+                BaselineUnavailable,
+                execution,
+                read_document,
+                run_native,
+                serve_native,
+            )
 
             document = read_document(args.config)
             execution_config = document.get("execution")
-            native = document.get("plan_version") == 2 or (
+            if isinstance(execution_config, dict) and execution_config.get("version") == 1:
+                raise ValueError(
+                    "execution.version=1 is no longer supported. "
+                    "Rebuild with gt plan MODEL --output plan.json or "
+                    "gt plan --config <baseline.json> --output plan.json"
+                )
+            if document.get("plan_version") != 2 and not (
                 isinstance(execution_config, dict) and execution_config.get("version") == 2
-            )
-            if native:
-                native_command = True
+            ):
+                raise ValueError("Expected a native v2 plan or execution.version=2")
+            native_command = True
+            try:
                 selected = execution(document, args.variant, Path(args.config).resolve().parent)
-                if args.command == "serve":
-                    if not 0 <= args.port <= 65535:
-                        raise ValueError("Invalid port")
-                    serve_native(
-                        selected,
-                        args.port,
-                        queue_size=args.queue_size,
-                        host=args.host,
-                        timeout=args.timeout,
-                        inference_timeout=args.inference_timeout,
-                        load_timeout=args.load_timeout,
-                        warmup_text=args.warmup_text,
+            except BaselineUnavailable as error:
+                # Exported classifiers also run from a wheel without checkout diagnostics.
+                print(
+                    json.dumps(
+                        {
+                            "status": "failed",
+                            "code": "invalid_configuration",
+                            "command": args.command,
+                            "action": str(error),
+                        }
                     )
-                else:
-                    if args.messages and args.text:
-                        raise ValueError("Use --messages or --text, not both")
-                    inputs = (
-                        [json.loads(Path(args.messages).read_text())]
-                        if args.messages
-                        else args.text
-                        if args.text is not None
-                        else [sys.stdin.read()]
-                    )
-                    _print_run_result(run_native(selected, inputs), args.debug)
-                return 0
-            if not isinstance(execution_config, dict):
-                raise ValueError("No executable plan: expected an execution object")
-            if execution_config.get("version") == 1 and args.variant == "baseline":
-                raise ValueError("--variant baseline requires a version 2 plan")
-            if args.command == "run" and args.messages:
-                raise ValueError("Role messages require a native version 2 plan")
-        if args.command == "serve":
-            if not 0 <= args.port <= 65535:
-                raise ValueError("Invalid port")
-            serve(
-                read_execution(args.config),
-                args.port,
-                queue_size=args.queue_size,
-                host=args.host,
-                timeout=args.timeout,
-                inference_timeout=args.inference_timeout,
-                load_timeout=args.load_timeout,
-                warmup_text=args.warmup_text,
-            )
-            return 0
-        if args.command == "run":
-            config = read_execution(args.config)
-            if args.text is None and sys.stdin.isatty():
-                raise ValueError("Provide non-empty text with --text or stdin")
-            inputs = args.text if args.text is not None else [sys.stdin.read()]
-            _print_run_result(run_inference(config, inputs), args.debug)
+                )
+                parser.exit(1, f"guardrail-tuner: {error}\n")
+            if args.command == "serve":
+                if not 0 <= args.port <= 65535:
+                    raise ValueError("Invalid port")
+                serve_native(
+                    selected,
+                    args.port,
+                    queue_size=args.queue_size,
+                    host=args.host,
+                    timeout=args.timeout,
+                    inference_timeout=args.inference_timeout,
+                    load_timeout=args.load_timeout,
+                    warmup_text=args.warmup_text,
+                )
+            else:
+                if args.messages and args.text:
+                    raise ValueError("Use --messages or --text, not both")
+                inputs = (
+                    [json.loads(Path(args.messages).read_text())]
+                    if args.messages
+                    else args.text
+                    if args.text is not None
+                    else [sys.stdin.read()]
+                )
+                _print_run_result(run_native(selected, inputs), args.debug)
             return 0
         run_commands = (
             "benchmark",
@@ -602,12 +641,6 @@ def main() -> int:
             if not args.model:
                 raise ValueError("Provide a model or plan --config")
             result = inspect_model(args.model, args.revision)
-            if args.command == "plan":
-                result = plan_checks(result, args.device)
-                if args.output:
-                    from .u1_bridge import write_document
-
-                    write_document(args.output, result)
         if recorder is not None:
             manifest = recorder.build(result)
             if args.manifest or hasattr(args, "output_dir"):

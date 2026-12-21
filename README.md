@@ -11,7 +11,10 @@
 [история v5](results/u1_handoff/2026-12-10-six-models/README.md) ·
 [повторная диагностика](results/u1_handoff/2026-12-13-diagnostics/README.md) ·
 [остальные команды CLI](docs/cli-guide.md) · [разработка](CONTRIBUTING.md)
-![Демонстрация plan и run на трёх моделях](docs/assets/cli-demo.gif)
+
+Историческое демо execution v1; прежние команды больше не поддерживаются.
+
+![Историческая демонстрация plan и run на трёх моделях; прежний v1-сценарий больше не поддерживается](docs/assets/cli-demo.gif)
 
 [CPU-сервинг через Docker Compose и Helm](deploy/README.md)
 
@@ -30,6 +33,26 @@ uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 `--baseline-ref` исполняется только candidate. Confirm необязателен.
 Предложение конфигурации не означает доказанное ускорение.
 
+Короткая форма читает пресеты из коммита `HEAD`. Для локальных правок используйте `--config`:
+
+```bash
+uv run --locked --no-sync gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
+```
+
+`gt` — тот же CLI. `plan <HF-ID> [--revision sha|ref] --output plan.json`
+создаёт v2 только при единственном совпадении с верхнеуровневым baseline-only
+пресетом `configs/v4/*.json`: точное `baseline.weights.repo`, без aliases.
+По умолчанию используется закреплённая ревизия; явная ревизия обязана разрешаться
+в ту же ревизию весов. Неизвестный ID, локальный каталог, несовпадение ревизии
+или неоднозначность дают `needs_inference_contract`, ненулевой код и не создают
+файл. Используйте `inspect` и явный `plan --config`;
+[полный контракт и готовность среды/данных](docs/cli-guide.md#короткая-форма-plan-по-hf-id).
+
+**Несовместимое изменение:** execution v1 и `plan --device` удалены. Все старые
+v1-документы недопустимы до загрузки модели. Конвертера нет: создайте новый план
+через `gt plan --config <cfg> --output plan.json`. Планирование не загружает веса
+и не исполняет удалённый код; это не проверка готовности инференса или eval.
+
 ```bash
 uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
 uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
@@ -39,9 +62,11 @@ uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 Нативные plan/execution v2 в `serve` предоставляют `POST /infer`, `POST /classify`,
 `POST /v1/completions`,
 `POST /v1/chat/completions` и `GET /v1/models` через одну загруженную модель
-и общую очередь. Для v1 и экспортированных classifier остаётся `/infer`;
+и общую очередь. Экспортированный `optimize` classifier v2 поддерживает только `/infer`;
 [curl/SDK, поддерживаемые роли и ошибки](docs/u1_handoff.md#chat-completions-api).
-`--variant baseline` выбирает исходную модель. Разметка качества подключается
+`--variant baseline` выбирает исходную модель только в полном плане v2.
+В отдельном `execution.json` сохранён один вариант, запускайте его без этого флага.
+Разметка качества подключается
 отдельно; отсутствие flips не означает сохранённое safety-качество.
 
 ## Измерения и совместимость

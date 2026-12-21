@@ -15,6 +15,7 @@
 |---|---|---|
 | `inspect MODEL` | Читает архитектуру и metadata HF/local checkpoint | Нет |
 | `plan --config BASE.json --output PLAN.json` | Предлагает кандидат для нативного адаптера, показывает область применения и сохраняет полный контракт | Нет |
+| `plan HF-ID [--revision sha\|ref] --output PLAN.json` | Короткая форма v2 по единственному точному `baseline.weights.repo` в верхнеуровневых baseline-only `configs/v4/*.json`, без aliases | Нет |
 | `eval --config PLAN.json --output RUN` | Измеряет baseline, затем кандидат штатным протоколом У1 | Да, последовательно |
 | `eval ... --baseline-ref BASELINE` | Сравнивает с совместимым baseline (каталог или ZIP); в v6 пропускает только подтверждённые OOM baseline | Только candidate |
 | `tools/benchmark.py plan/run ... --resume-baseline PATH --resume-sha256 SHA256` | [Продолжение baseline v6](u1_handoff.md#продолжение-baseline) с заранее сохранённой контрольной суммой; не флаг `gt eval` | План на CPU / целиком оставшиеся ячейки |
@@ -24,8 +25,11 @@
 | `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; `/infer`, классификация, текст и чат для нативного v2, по умолчанию localhost (extra `serve`) | Да |
 
 Для планов У1 `run/serve` по умолчанию выбирают candidate, а
-`--variant baseline` выбирает baseline. План v1 содержит одну конфигурацию
-исполнения и отклоняет `--variant baseline`. `run` выводит `outputs`, а `--debug` добавляет метаданные.
+`--variant baseline` выбирает baseline только в полном плане v2.
+Для отдельного `execution.json` не указывайте `--variant baseline`: второго варианта в нём нет.
+Execution v1 удалён: все старые v1-документы
+отклоняются до загрузки модели. У `plan` больше нет `--device`. Конвертера нет:
+`gt plan --config <cfg> --output plan.json`. `run` выводит `outputs`, а `--debug` добавляет метаданные.
 `eval/report` выводят краткий пользовательский JSON `view_version=2`; их `--debug`
 возвращает полный JSON прежнего формата. Полный `report.json` на диске не сокращён.
 Прогресс `eval` идёт в stderr, `eval --quiet` скрывает только прогресс.
@@ -54,9 +58,21 @@ Inference timeout фатален: активному запросу 504, ожи�
 `model`, текстовые `messages`, только `n=1` и `stream=false`. Нативный результат
 возвращается JSON-строкой в `choices[0].message.content`, без debug metadata.
 [Примеры curl/SDK, роли и ошибки](u1_handoff.md#chat-completions-api).
-Исторические text-only и экспортированные classifier-конфиги остаются на `/infer`.
+Экспортированный `optimize` classifier v2 поддерживает только `/infer`.
 
-`plan MODEL` без `--config` — прежний metadata-only путь, не полный план У1.
+`gt` и `guardrail-tuner` — один CLI. Все формы `plan` требуют checkout.
+Короткая форма читает пресет из коммита `HEAD`. Для локальных правок нужен `--config`.
+По умолчанию берётся pinned revision пресета; явная ревизия
+должна разрешаться в ту же ревизию весов. Неизвестный HF-ID, локальный каталог,
+несовпадение или неоднозначность дают `needs_inference_contract`, ненулевой код,
+без файла. Используйте `inspect MODEL`, затем явный `plan --config`.
+Ошибки metadata не включают fallback. Текст model card не разбирается:
+пресеты подготовлены по проверенным model cards/SDK. Веса и remote code при `plan`
+не загружаются/не исполняются; `trust_remote_code` может потребоваться позже.
+Для инференса подготовьте модельную среду; для eval нужны также локальные индексы.
+У шести новых пресетов placeholder manifest требует reindex: отредактируйте
+локальную копию конфига и пересоздайте план через `--config`.
+[Полный контракт](cli-guide.md#короткая-форма-plan-по-hf-id).
 Непроверенный план не обещает ускорения. `run` не заменяет `eval`.
 Каждому запуску задавайте новый output: существующие результаты не перезаписываются.
 
@@ -96,13 +112,15 @@ hashes, PID, списки ID и повторяющиеся worker-evidence до�
 |---|---|
 | `datasets` | Проверяет загрузку quality/performance источников прежних режимов |
 | `benchmark` | Прежнее сравнение Transformers/ORT для sequence classification |
-| `optimize` | Прежний подбор конфигурации; сохраняет `execution.json` и выбранный артефакт для `run/serve` |
+| `optimize` | Прежний подбор конфигурации; сохраняет classifier v2 `execution.json` и выбранный артефакт для `run/serve`, только `/infer` |
 | `tune-model` | Отдельная проверка text-to-logits forward и compile |
 | `check-generation` | Отдельное сравнение greedy generation с KV cache и без него |
 | `compare-app` | Сравнивает два внешних приложения по JSONL-контракту |
 
 Эти команды не подменяют критерии У1: например, исторический `optimize` использует
 свой p99-критерий. [Подробные флаги и примеры](cli-guide.md).
+Самостоятельные команды, включая `inspect`, `benchmark/optimize`, доступны из wheel;
+это не отменяет требования checkout для `plan` и нативного пути У1.
 
 Низкоуровневый `tools/benchmark.py` остаётся доступен: `setup`, `auth-check`,
 `fetch-data`, `prepare-data`, `plan`, `preflight`, `run`, `quality`, `report`, `table`.

@@ -176,12 +176,18 @@ def test_tolerance_never_overrides_parity_or_bad_verdict(failure):
         execution(value, "candidate")
 
 
-def test_baseline_and_legacy_unchanged_and_quantization_keep_existing_behavior():
+def test_standalone_execution_cannot_claim_native_baseline_exemption():
+    value = saved("changed")
+    with pytest.raises(ValueError, match="agreement"):
+        execution(value, "baseline")
+    value["plan_version"] = 2
+    with pytest.raises(ValueError, match="top-level execution"):
+        execution(value, "baseline")
+
+
+def test_legacy_unchanged_and_quantization_keep_existing_behavior():
     with patch("guardrail_tuner.u1_bridge.module"):
         assert execution(saved("unchanged"), "candidate")["batch_size"] == 1
         value = saved("changed")
-        value["plan_version"] = 2
-        assert execution(value, "baseline")["batch_size"] == 1
-        value.pop("plan_version")
         value["execution"]["comparison"] = "quantization"
         assert execution(value, "candidate")["batch_size"] == 1
