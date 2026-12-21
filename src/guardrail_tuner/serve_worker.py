@@ -8,10 +8,9 @@ from typing import Any
 
 
 def _load(config: dict[str, Any]) -> Any:
-    if config["version"] == 1:
-        from guardrail_tuner.execution import load_inference
-
-        return load_inference(config)
+    adapter = config.get("variant", {}).get("adapter")
+    if config.get("version") != 2 or adapter != "exported_sequence_classification":
+        raise ValueError("The packaged worker requires an exported v2 classifier")
     from guardrail_tuner.exported_classifier import ExportedClassifier
 
     return ExportedClassifier(config)

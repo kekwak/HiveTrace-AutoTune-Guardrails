@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -187,6 +188,54 @@ def read_document(path: str) -> dict[str, Any]:
     return value
 
 
+class PresetUnavailable(ValueError):
+    """No unambiguous, pinned native contract for a positional model ID."""
+
+
+def resolve_preset(root: Path, model: str, revision: str | None) -> tuple[Path, dict[str, Any]]:
+    if Path(model).is_dir():
+        raise PresetUnavailable("Local models require an explicit contract")
+    matches = []
+    for path in sorted((root / "configs/v4").glob("*.json")):
+        raw = read_document(str(path))
+        if (
+            raw.get("schema_version") == 4
+            and raw.get("mode") == "baseline"
+            and raw.get("candidate") is None
+            and raw.get("baseline", {}).get("weights", {}).get("repo") == model
+        ):
+            matches.append((path, raw))
+    if len(matches) != 1:
+        raise PresetUnavailable("Ambiguous baseline presets" if matches else "No matching preset")
+    path, raw = matches[0]
+    pin = raw["baseline"]["weights"].get("revision")
+    if not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{40}", pin):
+        raise PresetUnavailable("Preset weights must be pinned to a full commit")
+    if revision is not None:
+        if not revision.strip():
+            raise PresetUnavailable("Specify a nonempty weights revision")
+        resolved = revision
+        if not re.fullmatch("[0-9a-fA-F]{40}", revision):
+            try:
+                from huggingface_hub import HfApi
+                from huggingface_hub.errors import RevisionNotFoundError
+            except ImportError as exc:
+                raise ValueError("Install guardrail-tuner[hub] to resolve a revision") from exc
+
+            try:
+                resolved = HfApi().model_info(repo_id=model, revision=revision).sha or ""
+            except RevisionNotFoundError as exc:
+                raise PresetUnavailable("Unknown weights revision") from exc
+            except Exception as exc:
+                events = module("cli_events")
+                raise events.NativeFailure(
+                    events.error_record(exc, code="checkpoint_access", phase="startup")
+                ) from exc
+        if resolved.lower() != pin:
+            raise PresetUnavailable(f"Requested revision does not match pinned weights {pin}")
+    return path, raw
+
+
 def write_document(path: str | Path, document: dict[str, Any]) -> None:
     with Path(path).expanduser().open("x", encoding="utf-8") as stream:
         json.dump(document, stream, indent=2, ensure_ascii=False, allow_nan=False)
@@ -194,8 +243,11 @@ def write_document(path: str | Path, document: dict[str, Any]) -> None:
 
 
 def execution(document: dict[str, Any], variant: str, base: Path | None = None) -> dict[str, Any]:
-    if document.get("execution", {}).get("version") == 2:
-        result = deepcopy(document["execution"])
+    if "execution" in document:
+        saved = document["execution"]
+        if not isinstance(saved, dict) or saved.get("version") != 2:
+            raise ValueError("Expected execution.version=2; rebuild with gt plan --config")
+        result = deepcopy(saved)
     else:
         config = validate_plan(document, execution_variant=variant)
         result = {

@@ -21,6 +21,41 @@ uv sync --locked --python 3.12 --extra hub
 CLI в модельный venv: его inventory проверяется строго. HF-токен не записывается
 в конфиг; используйте существующий кеш или переменные среды.
 
+### Короткая форма и миграция
+
+`gt` и `guardrail-tuner` запускают один CLI. После `uv sync` активируйте
+CLI-окружение (`source .venv/bin/activate`) или используйте `uv run --locked --no-sync gt`.
+Из checkout можно сохранить полный v2-план:
+
+```bash
+gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
+```
+
+`gt plan <HF-ID> [--revision sha|ref] --output plan.json` выбирает ровно один
+верхнеуровневый baseline-only пресет `configs/v4/*.json` по точному
+`baseline.weights.repo`, без aliases и поиска в подкаталогах. По умолчанию
+используется pinned revision; явный SHA/ref обязан разрешаться в ту же ревизию
+весов. Неизвестный ID, локальный каталог, другая ревизия или неоднозначность дают
+`needs_inference_contract`, ненулевой код и не создают файл. Используйте `inspect`
+и явный `gt plan --config <cfg> --output plan.json`. Ошибки metadata не включают
+fallback. Контракт взят из пресетов, подготовленных по проверенным model cards/SDK,
+а не из парсинга текста карточки во время запуска.
+
+Обе формы `plan` требуют checkout, читают metadata/SDK-assets без весов и исполнения
+remote code. При последующем инференсе `trust_remote_code` может разрешить
+исполнение кода модели: проверьте код и закреплённую ревизию заранее.
+Успешное планирование не проверяет установку модельной среды и не обещает ускорения.
+Для `run/serve` подготовьте среду и доступ к checkpoint. Для dataset eval отдельно
+нужны локальные индексы и корректный manifest. Шесть новых пресетов содержат
+placeholder manifests и требуют reindex; в локальной копии исправьте
+`environment`, `data.path`, `data.manifest_sha256`, затем регенерируйте план через
+`--config`. Короткая форма продолжает брать репозиторный пресет, а не вашу копию.
+[Подготовка шести моделей](#шесть-новых-моделей).
+
+**Несовместимое изменение:** execution v1 и `plan --device` удалены.
+Все старые v1-документы отклоняются до загрузки модели. Конвертера нет:
+`gt plan --config <cfg> --output plan.json`. Не исправляйте номер версии вручную.
+
 ProtectAI:
 
 ```bash
@@ -50,8 +85,8 @@ uv run --locked --no-sync guardrail-tuner run --config accuknox-plan.json --text
 модели, не по имени HF-репозитория. GLiNER/Laya читают свои SDK-assets без весов.
 Наборы и ограничения перечислены ниже. Native FLA D3 отмечается `already_active`.
 Применение записывается в worker-evidence, ошибки применимого правила не включают
-fallback. `plan MODEL` без полного конфига
-сохраняет старый metadata-only интерфейс и не заменяет измерительный план версии 2.
+fallback. Короткая форма `plan HF-ID` выбирает проверенный полный пресет;
+выбор пресета по HF-ID не означает выбор оптимизаций по имени модели.
 
 ### Нативные правила У3
 
@@ -212,7 +247,8 @@ Quality выполняется отдельно от latency. Для явног�
 quality-approval нет.
 
 Старый `optimize` сохраняет прежний алгоритм и `config.yaml`, дополнительно
-выдаёт `execution.json` с сохранённым артефактом для `run/serve`. ONNX external
+выдаёт classifier v2 `execution.json` с сохранённым артефактом для `run/serve`,
+HTTP только `/infer`. ONNX external
 data, provider/options и checksums сохраняются; повторного экспорта нет.
 Историческая подготовка, включая явно записанную усечку, не выдаётся за новый
 протокол без усечки. Переносите каталог артефактов вместе с execution.json;
@@ -231,8 +267,8 @@ data, provider/options и checksums сохраняются; повторного
 `serve` с нативным `plan_version=2` или документом `execution.version=2` предоставляет
 `POST /classify`, `POST /v1/completions`, `POST /v1/chat/completions`,
 `GET /v1/models` и прежний `POST /infer`.
-Исторические text-only конфиги и `exported_sequence_classification` оставляют
-только `/infer`; обращения к Chat API получают 404. Это ограниченная совместимость
+`exported_sequence_classification` v2 оставляет только `/infer`; обращения к Chat API
+получают 404. Execution v1 не принимается. Это ограниченная совместимость
 формата, не реализация всего OpenAI API, vLLM или нового chat template.
 
 ```bash
@@ -1087,8 +1123,9 @@ CPU-тесты и повторная индексация не подтверж�
 
 Новые полные baseline-конфиги: `promptguard`, `gliguard`, `opir_large`,
 `opir_multilang`, `lunaris`, `nandi` в `configs/v4`. Это не готовые GPU approvals:
-placeholder `manifest_sha256` намеренно блокирует запуск, пока не построен
-локальный индекс точной подготовки. Не подставляйте индекс другой модели.
+placeholder `manifest_sha256` намеренно блокирует dataset eval, пока не построен
+локальный индекс точной подготовки. Это отдельное требование от среды для
+инференса. Не подставляйте индекс другой модели.
 
 GLiGuard использует нативные `prompt_safety`/`response_safety`, Opir — GLiClass с
 labels `safe/unsafe`; Lunaris сохраняет обе головы, Nandi — поля авторского JSON.
@@ -1107,7 +1144,8 @@ python3.13 tools/benchmark.py setup --profile team-gliclass --environment /works
 Установку выполнять в отдельной среде; существующий venv не перезаписывать.
 При уже скачанном общем корпусе пропустить `fetch-data`. В рабочей копии конфига
 заменить `data.manifest_sha256` на SHA256 нового `manifest.json`, проверить
-`data.path` и абсолютный `environment`. Один недоступный tokenizer даёт явный
+`data.path` и абсолютный `environment`, затем заново создать план через
+`gt plan --config <cfg> --output plan.json`. Один недоступный tokenizer даёт явный
 блокер его подготовки; готовность остальных проверяется отдельно по их индексам.
 `auth-check` не даёт доступ к gated модели сам по себе: разрешение выдаёт владелец
 репозитория HF соответствующему аккаунту.

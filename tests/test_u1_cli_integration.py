@@ -546,17 +546,48 @@ def test_explicit_binary_quality_aggregation_and_mismatched_inputs(tmp_path):
     )
 
 
-def test_historical_saved_parity_failure_blocks_before_model_load(tmp_path, monkeypatch):
-    from guardrail_tuner import execution as legacy
+@pytest.mark.parametrize("command", ["run", "serve"])
+@pytest.mark.parametrize("family", ["native", "export"])
+@pytest.mark.parametrize(
+    "evidence", [{"status": "parity_failed"}, {"rules": {"parity": {"passed": False}}}]
+)
+def test_saved_parity_failure_blocks_before_model_load(
+    tmp_path, monkeypatch, capsys, command, family, evidence
+):
+    from guardrail_tuner import cli, u1_bridge
 
     load = Mock(side_effect=AssertionError("Model must not load"))
-    monkeypatch.setattr(legacy, "Inference", load)
+    serve = Mock(side_effect=AssertionError("HTTP listener must not start"))
+    monkeypatch.setattr(u1_bridge, "load_native", load)
+    monkeypatch.setattr(u1_bridge, "serve_http", serve)
+    spec = preset()["baseline"]
+    if family == "export":
+        spec = {
+            "adapter": "exported_sequence_classification",
+            "weights": {"path": "model"},
+            "tokenizer": {"path": "model"},
+            "execution": {"runtime": "pytorch", "device": "cpu"},
+        }
+    document = {
+        "execution": {"version": 2, "batch_size": 1, "variant": spec},
+        **evidence,
+    }
     target = tmp_path / "failed-plan.json"
-    for evidence in ({"status": "parity_failed"}, {"rules": {"parity": {"passed": False}}}):
-        target.write_text(json.dumps(evidence))
-        with pytest.raises(ValueError, match="failed output parity"):
-            legacy.read_execution(str(target))
+    target.write_text(json.dumps(document))
+    # Prove the same document is executable without the failed parity evidence.
+    assert execution({"execution": document["execution"]}, "candidate", tmp_path)["version"] == 2
+    with pytest.raises(ValueError, match="failed output agreement"):
+        execution(document, "candidate", tmp_path)
+    args = ["guardrail-tuner", command, "--config", str(target)]
+    if command == "run":
+        args.extend(["--text", "hello"])
+    monkeypatch.setattr("sys.argv", args)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "ValueError"
     load.assert_not_called()
+    serve.assert_not_called()
 
 
 def test_serve_loads_once_and_releases_runtime(monkeypatch):

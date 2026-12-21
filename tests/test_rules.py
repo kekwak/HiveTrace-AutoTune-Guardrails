@@ -1,12 +1,13 @@
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 
-from guardrail_tuner.cli import inspect_model, plan_checks
-from guardrail_tuner.execution import Inference, read_execution, run_inference, serve
 from guardrail_tuner.rules import RuledModel, rule_features, select_rules
+from guardrail_tuner.u1_bridge import execution as native_execution
+from guardrail_tuner.u1_bridge import make_plan
 
 DEBERTA = {"architectures": ["DebertaV2ForSequenceClassification"], "relative_attention": True}
 LINEAR = {
@@ -82,39 +83,40 @@ def test_external_runtime_gets_no_rules() -> None:
     assert plan["rules"] == []
 
 
-def test_backbone_without_task_gets_module_rules(tmp_path: Path) -> None:
+def test_backbone_without_task_gets_module_rules() -> None:
     backbone = {**LINEAR, "architectures": ["Qwen3_5Model"], "auto_map": {"AutoModel": "m.Model"}}
-    (tmp_path / "config.json").write_text(json.dumps(backbone))
-    plan = plan_checks(inspect_model(str(tmp_path), None), "cuda")
-    assert plan["execution"] is None
-    assert plan["rules"]["rules"] == ["c7", "c12"]
-    assert plan["rules"]["requires"] == ["flash-linear-attention"]
-    assert plan["rules"]["skipped"].keys() == {"u4", "u1"}
+    proposal = select_rules(rule_features(backbone), None)
+    assert proposal["rules"] == ["c7", "c12"]
+    assert proposal["requires"] == ["flash-linear-attention"]
+    assert proposal["skipped"].keys() == {"u4", "u1"}
 
 
-def test_plan_writes_rules_into_execution(tmp_path: Path) -> None:
-    (tmp_path / "config.json").write_text(json.dumps(DEBERTA))
-    plan = plan_checks(inspect_model(str(tmp_path), None), "cpu")
-    assert plan["execution"]["rules"] == ["c12", "c8"]
-    assert plan["rules"]["skipped"]["u4"] == "measured only on CUDA"
+def native_plan() -> dict:
+    preset = Path(__file__).resolve().parents[1] / "configs/v4/protectai.json"
+    return make_plan(json.loads(preset.read_text()), {"rule_features": rule_features(DEBERTA)})
 
 
-def test_direct_execution_rejects_removed_runtime() -> None:
-    config = execution("generation", runtime="vllm")
-    with pytest.raises(ValueError, match="Unsupported runtime"):
-        run_inference(config, ["hello"])
-    with pytest.raises(ValueError, match="Unsupported runtime"):
-        serve(config, 0)
+def test_native_plan_writes_rules_into_candidate_execution() -> None:
+    plan = native_plan()
+    selected = native_execution(plan, "candidate")
+    assert selected["version"] == 2
+    assert selected["variant"]["execution"]["rules"] == ["c12", "c8", "u4", "u1"]
+    assert not native_execution(plan, "baseline")["variant"]["execution"].get("rules")
 
 
-def test_unknown_rules_are_rejected(tmp_path: Path) -> None:
-    (tmp_path / "config.json").write_text(json.dumps(DEBERTA))
-    plan = plan_checks(inspect_model(str(tmp_path), None), "cpu")
-    plan["execution"]["rules"] = ["c2"]
-    path = tmp_path / "plan.json"
-    path.write_text(json.dumps(plan))
-    with pytest.raises(ValueError, match="Invalid rules"):
-        read_execution(str(path))
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ({"rules": ["c2"]}, "Invalid team rules"),
+        ({"runtime": "vllm"}, "Explicit runtime required"),
+    ],
+)
+def test_native_execution_rejects_unknown_rules_and_removed_runtime(change, error) -> None:
+    plan = native_plan()
+    assert native_execution(plan, "candidate")["version"] == 2
+    plan["config"]["candidate"]["execution"].update(change)
+    with pytest.raises(ValueError, match=error):
+        native_execution(plan, "candidate")
 
 
 def tiny_deberta(model_dir: Path, version: int) -> None:
@@ -239,29 +241,51 @@ def test_compiled_rules_keep_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_run_predicts_once_after_enabling_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    model_dir = tmp_path / "model"
-    tiny_deberta(model_dir, 2)
-    config = json.loads((model_dir / "config.json").read_text())
-    plan = plan_checks(
-        {**inspect_model(str(model_dir), None), "rule_features": rule_features(config)}, "cpu"
-    )
-    path = tmp_path / "plan.json"
-    path.write_text(json.dumps(plan))
-    predict = Inference.predict
-    calls = []
+    from copy import deepcopy
+    from io import StringIO
 
-    def predict_with_rules(inference: Inference, inputs: list[str]) -> list[dict]:
-        assert isinstance(inference.runner.model, RuledModel)
-        calls.append(inputs)
-        return predict(inference, inputs)
+    from test_u1_classifier_family import adapter
 
-    monkeypatch.setattr(Inference, "predict", predict_with_rules)
+    from u1_benchmark.cli_integration import infer_session
+    from u1_benchmark.team_rules import RuleAdapter
+
+    native = adapter(tmp_path, family="deberta", pos_att_type=["p2c", "c2p"])
+    # This CPU fixture exercises inference, not CUDA profiler evidence.
+    proof = Mock(return_value={"runtime": "eager"})
+    monkeypatch.setattr(native, "prove_batch_backend", proof)
+    spec = deepcopy(native.spec)
+    spec["execution"]["rules"] = ["c12", "c8"]
+    runtime = RuleAdapter(native, spec, ["c12", "c8"])
+    verify = Mock(wraps=runtime.verify_batch)
+    monkeypatch.setattr(runtime, "verify_batch", verify)
     inputs = ["hello world", "world hello world"]
-    result = run_inference(read_execution(str(path)), inputs)
-    assert calls == [inputs]
-    assert result["rules"]["applied"] == ["c12", "c8"]
-    assert "parity" not in result["rules"]
+    stream = StringIO(
+        json.dumps({"operation": "load"})
+        + "\n"
+        + json.dumps({"operation": "predict", "inputs": inputs})
+        + "\n"
+    )
+    output = StringIO()
+    with (
+        patch("u1_benchmark.v4_evidence.configure_gpu"),
+        patch("u1_benchmark.v4_adapters.load_adapter", return_value=runtime) as load,
+    ):
+        infer_session(
+            {"variant": spec, "environment": "/fixture", "batch_size": 2},
+            stream,
+            output,
+            tmp_path,
+        )
+    ready, result = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert ready["status"] == "ready"
+    assert result["status"] == "passed"
+    load.assert_called_once_with(spec, tmp_path)
+    proof.assert_called_once_with(inputs)
+    verify.assert_called_once()
+    assert verify.call_args.args[0] == inputs
+    assert result["metadata"]["team_rules"]["applied"] == ["c12", "c8"]
     assert len(result["outputs"]) == 2
+    assert runtime.closed
 
 
 def tiny_decoder(name: str) -> Any:
