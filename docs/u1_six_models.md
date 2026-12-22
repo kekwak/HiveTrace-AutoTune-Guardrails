@@ -86,9 +86,9 @@ stream within one `TensorPath`, not across models or processes. Each call
 replays only its own graph and copies outputs before the next replay, as required
 for [independent inference graphs](https://docs.pytorch.org/docs/2.11/notes/cuda.html#sharing-memory-across-captures).
 Preparation prioritizes larger shapes; the measurement order remains unchanged.
-A CUDA regression test alone does not establish that all model shapes fit on a 5090.
-No fresh model GPU results verify that the archived OOMs are resolved. This pool
-change does not remove the separate Nandi C12 verdict-drift exclusion above.
+[RTX 5090 replay checks](../results/u1_handoff/2026-12-20-graph-replay.md) prepared
+all shapes in the four previously failing batch=1 candidate cells. This was not
+a timing run and does not remove the separate Nandi C12 verdict-drift exclusion.
 Skipping U1 at batch>1 is team integration policy, not a CUDA Graphs restriction.
 
 An empty rule plan bypasses candidate evaluation and uses the existing
