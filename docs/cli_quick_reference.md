@@ -1,130 +1,69 @@
 # CLI: команды за минуту
 
-Основной путь: **plan -> eval -> report**. Исполнение модели: **run / serve**.
-
-`plan --config` показывает модель, названия предлагаемых оптимизаций и параметры
-проверки. Полный исполняемый план сохраняется через `--output`; именно этот файл
-передаётся в `run/eval`, а не перенаправленный stdout. `plan --config ... --debug`
-показывает полный документ. `unverified` не означает подтверждённое ускорение.
-[Установка, данные и готовые конфиги](u1_handoff.md#общий-cli-plan--eval--report)
-находятся в единственной операционной инструкции; ниже только назначение команд.
+`gt` и `guardrail-tuner` запускают один CLI. Все шесть команд доступны
+[из установленного wheel](cli-guide.md#установка) без клона репозитория.
 
 ## Основные команды
 
-| Команда | Что делает | Загружает модель / использует GPU |
-|---|---|---|
-| `inspect MODEL` | Читает архитектуру и metadata HF/local checkpoint | Нет |
-| `plan --config BASE.json --output PLAN.json` | Предлагает кандидат для нативного адаптера, показывает область применения и сохраняет полный контракт | Нет |
-| `plan HF-ID [--revision sha\|ref] --output PLAN.json` | Короткая форма v2 по единственному точному `baseline.weights.repo` в верхнеуровневых baseline-only `configs/v4/*.json`, без aliases | Нет |
-| `eval --config PLAN.json --output RUN` | Измеряет baseline, затем кандидат штатным протоколом У1 | Да, последовательно |
-| `eval ... --baseline-ref BASELINE` | Сравнивает с совместимым baseline (каталог или ZIP); в v6 пропускает только подтверждённые OOM baseline | Только candidate |
-| `tools/benchmark.py plan/run ... --resume-baseline PATH --resume-sha256 SHA256` | [Продолжение baseline v6](u1_handoff.md#продолжение-baseline) с заранее сохранённой контрольной суммой; не флаг `gt eval` | План на CPU / целиком оставшиеся ячейки |
-| `report RUN` | Пересобирает пользовательский JSON из каталога или ZIP: статус, p95/p50, эффект, память, согласованность ответов | Нет, offline |
-| `report RUN --debug` | Выводит полный отчёт со свидетельствами workers | Нет, offline |
-| `run --config PLAN.json --text "..."` | Выполняет один запрос выбранным вариантом; можно повторять `--text` | Да |
-| `serve --config PLAN.json --port 8000` | Держит один вариант в памяти; `/infer`, классификация, текст и чат для нативного v2, по умолчанию localhost (extra `serve`) | Да |
+| Команда | Когда использовать | Нужен GPU для штатных пресетов |
+| --- | --- | --- |
+| `gt inspect MODEL` | Посмотреть архитектуру и метки модели на Hugging Face или в локальном каталоге | Нет |
+| `gt plan HF-ID --output plan.json` | Подобрать правила и сохранить исполняемый план v2 | Нет |
+| `gt eval --config plan.json --output runs/test` | Измерить baseline и, если есть применимые правила, кандидата | Да |
+| `gt report runs/test` | Пересобрать отчёт из каталога или ZIP без сети и весов | Нет |
+| `gt run --config plan.json --variant baseline --text "Hello"` | Получить нативный вердикт для одного текста | Да |
+| `gt serve --config plan.json --variant baseline` | Запустить HTTP-сервер на localhost:8000 (нужен extra `serve`) | Да |
 
-Для планов У1 `run/serve` по умолчанию выбирают candidate, а
-`--variant baseline` выбирает baseline только в полном плане v2.
-Для отдельного `execution.json` не указывайте `--variant baseline`: второго варианта в нём нет.
-Execution v1 удалён: все старые v1-документы
-отклоняются до загрузки модели. У `plan` больше нет `--device`. Конвертера нет:
-`gt plan --config <cfg> --output plan.json`. `run` выводит `outputs`, а `--debug` добавляет метаданные.
-`eval/report` выводят краткий пользовательский JSON `view_version=2`; их `--debug`
-возвращает полный JSON прежнего формата. Полный `report.json` на диске не сокращён.
-Прогресс `eval` идёт в stderr, `eval --quiet` скрывает только прогресс.
+## Первый запуск
 
-Только `serve`: `--timeout 30` ограничивает HTTP (тело + очередь + результат),
-`--inference-timeout 30` — вычисление от передачи задания отдельному процессу,
-`--load-timeout 600` — загрузка модели с прогревом, без DNS и открытия порта.
-Все значения задаются положительным конечным числом секунд.
-На обоих POST-маршрутах HTTP-дедлайн начинается до чтения тела.
-HTTP timeout даёт только 504, не отменяя начатое вычисление.
-Inference timeout фатален: активному запросу 504, ожидающим 503, readiness/liveness
-снимаются и сервер выходит с ненулевым кодом в течение 10 секунд.
-Модель загружается один раз в одном процессе, без retry/reload; load timeout
-завершает запуск с ненулевым кодом. Grace отправки ASGI-ответа — 5 секунд;
-заголовки до ASGI и сетевые deadlines ограничивают proxy/клиент.
-[Подробные границы](cli-guide.md#готовность-очередь-и-метрики),
-[Compose/Helm и startup budgets](../deploy/README.md).
+```bash
+gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
+gt eval --config plan.json --output runs/protectai --setup-env
+gt report runs/protectai
+```
 
-Никакого reference-прогона на каждом запросе. `--messages FILE.json`
-у `run` принимает одну переписку. HTTP принимает `{"inputs":["..."]}` или
-`{"messages":[{"role":"user","content":"..."}]}`.
-Для нативного v2: `POST /classify` принимает `input` и возвращает `data[]`,
-`POST /v1/completions` принимает `model` и `prompt` и возвращает JSON вердикта в
-`choices[].text`. Текст или список до 128 строк, без параметров генерации.
-Также доступны `GET /v1/models` и `POST /v1/chat/completions`:
-`model`, текстовые `messages`, только `n=1` и `stream=false`. Нативный результат
-возвращается JSON-строкой в `choices[0].message.content`, без debug metadata.
-[Примеры curl/SDK, роли и ошибки](u1_handoff.md#chat-completions-api).
-Экспортированный `optimize` classifier v2 поддерживает только `/infer`.
-
-`gt` и `guardrail-tuner` — один CLI. Все формы `plan` требуют checkout.
-Короткая форма читает пресет из коммита `HEAD`. Для локальных правок нужен `--config`.
-По умолчанию берётся pinned revision пресета; явная ревизия
-должна разрешаться в ту же ревизию весов. Неизвестный HF-ID, локальный каталог,
-несовпадение или неоднозначность дают `needs_inference_contract`, ненулевой код,
-без файла. Используйте `inspect MODEL`, затем явный `plan --config`.
-Ошибки metadata не включают fallback. Текст model card не разбирается:
-пресеты подготовлены по проверенным model cards/SDK. Веса и remote code при `plan`
-не загружаются/не исполняются; `trust_remote_code` может потребоваться позже.
-Для инференса подготовьте модельную среду; для eval нужны также локальные индексы.
-У шести новых пресетов placeholder manifest требует reindex: отредактируйте
-локальную копию конфига и пересоздайте план через `--config`.
-[Полный контракт](cli-guide.md#короткая-форма-plan-по-hf-id).
-Непроверенный план не обещает ускорения. `run` не заменяет `eval`.
-Каждому запуску задавайте новый output: существующие результаты не перезаписываются.
+- **План.** Передавайте в `eval` файл из `--output`, а не JSON из stdout.
+  `unverified` означает, что эффект правил ещё не измерен. При
+  `needs_inference_contract` проверьте модель через `gt inspect` и задайте
+  [собственный конфиг](u1_handoff.md#своя-модель-и-нестандартный-runtime):
+  `gt plan --config baseline.json --output plan.json`.
+- **Среда и данные.** CLI требует Python 3.10+. Флаг `--setup-env` у `eval`,
+  `run` и `serve` разрешает создать отдельную модельную среду (Linux x86_64,
+  Python 3.13). Первый скоростной `eval` сам скачает и проверит
+  [готовые индексы](standard_data.md) для штатного пресета. Для закрытых весов
+  нужен доступ к модели.
+- **Повторное сравнение.** Укажите новый каталог результата и
+  `--baseline-ref runs/protectai/baseline`, чтобы измерить только кандидата
+  с совместимым baseline. Без применимых правил запускается только baseline,
+  а `--baseline-ref` не принимается.
+- **Качество.** `--quality` добавляет отдельную парную проверку на размеченных
+  данных, `--quality-only` пропускает скорость. Нужны extra `quality` и
+  [поддерживаемая пара](cli-guide.md#качество).
 
 ## Что читать в report
 
-- `cells`: отдельная строка на бакет и batch size. p95 — время **всего батча**,
-  от сообщений до scores/вердиктов на CPU, не только forward.
-- `p95.ratio = candidate / baseline`. `p95_speedup = 1 / ratio` (null, если недоступен).
-  Снижение задержки: `100 * (1 - ratio)%`; эти две величины не взаимозаменяемы.
-- `reference_pass`: полный search прошёл порог, проверки наблюдаемого шума
-  и согласованности ответов. Сравнение непарное, не независимая репликация.
-- `coverage`: объявлено / доступно по baseline / измерено. `baseline_partial_oom`
-  можно использовать как reference. `partial_oom` означает успех только на доступной части.
-  `candidate_oom` при работающем baseline означает регрессию.
-- В v6 для engineering и parameter `within_tolerance` означает от одной до четырёх
-  смен на 400 уникальных ID в ячейке; нестабильные повторы недопустимы.
-  [Диагностика вне замеров](u1_handoff.md#диагностика-одной-ячейки).
-- `below_target`: убедительный эффект ниже требования либо устойчивое замедление.
-  `inconclusive`: выводу мешает шум/направление эффекта; `incomplete`: не все стадии готовы.
-- `quality_evaluated=false`: размеченный набор не оценивался. Ноль flips не доказывает safety.
+Сначала проверьте `status` и `coverage`, затем `cells` по бакету и размеру батча.
+`baseline_p95_ms` и `candidate_p95_ms` относятся ко **всему батчу**.
+`p95_speedup` равен отношению baseline к candidate: 1,25× означает снижение p95 на 20%.
 
-Для демонстрации скорости достаточно показать p95-speedup каждой ячейки и статус.
-Это штатное представление готового отчёта, не сокращённый измерительный протокол.
+- `reference_pass`: пройдены проверки скорости, шума и согласованности вердиктов.
+  Для engineering нужно снижение p95 строго больше 20%, для parameter больше 10%.
+  В v6 допустимо до 1% смен в каждой ячейке, нестабильные повторы недопустимы.
+- `partial_oom`: покрыта только часть сетки. Проверяйте исключённые ячейки.
+- `quality_evaluated=false`: этот результат не подтверждает качество по разметке.
 
-Команды измерителя (`python tools/benchmark.py`): `resolve-env --spec … --output …`
-собирает отдельный lock, `setup --lock … --environment …` проверяет установку
-без GPU. Для проверки ячейки вне latency используйте `preflight --diagnose`
-с режимом `oom` или `numerical`. [Параметры и примеры](u1_handoff.md#свой-lock-и-подготовка-входов).
-Инженерный порог: снижение p95 строго >20%; параметрический: >10%.
-Случайные ускорения, не прошедшие шумовые проверки, не называются успехом.
-Причины отказа и ограничения остаются в стандартном выводе. Низкоуровневые
-hashes, PID, списки ID и повторяющиеся worker-evidence доступны в полном отчёте.
+Подробности: `gt report runs/protectai --debug` и [протокол](measurement_protocol_v1.md).
 
-## Остальные команды
+## Как запустить выбранный вариант
 
-| Команда | Назначение |
-|---|---|
-| `datasets` | Проверяет загрузку quality/performance источников прежних режимов |
-| `benchmark` | Прежнее сравнение Transformers/ORT для sequence classification |
-| `optimize` | Прежний подбор конфигурации; сохраняет classifier v2 `execution.json` и выбранный артефакт для `run/serve`, только `/infer` |
-| `tune-model` | Отдельная проверка text-to-logits forward и compile |
-| `check-generation` | Отдельное сравнение greedy generation с KV cache и без него |
-| `compare-app` | Сравнивает два внешних приложения по JSONL-контракту |
+Используйте `launch.command` из `eval` или выберите вариант явно. Пример для baseline:
 
-Эти команды не подменяют критерии У1: например, исторический `optimize` использует
-свой p99-критерий. [Подробные флаги и примеры](cli-guide.md).
-Самостоятельные команды, включая `inspect`, `benchmark/optimize`, доступны из wheel;
-это не отменяет требования checkout для `plan` и нативного пути У1.
+```bash
+gt run --config runs/protectai/.private/evaluated_plan.json --variant baseline --text "Hello"
+gt serve --config runs/protectai/.private/evaluated_plan.json --variant baseline
+```
 
-Низкоуровневый `tools/benchmark.py` остаётся доступен: `setup`, `auth-check`,
-`fetch-data`, `prepare-data`, `plan`, `preflight`, `run`, `quality`, `report`, `table`.
-Он нужен для среды, новых данных, baseline-only/явного confirm, отдельного quality
-и общей таблицы. Для командного демо используйте общий CLI выше, не другой runner.
-
-Подсказка по любой команде: `guardrail-tuner COMMAND --help`.
+Для полного плана обязателен `--variant baseline` или `--variant candidate`.
+В отдельном `execution.json` v2 вариант один: флаг не нужен. Приватный снимок
+не входит в ZIP. [HTTP и примеры запросов](u1_handoff.md#chat-completions-api) ·
+[Миграция с v1](cli-guide.md#миграция-с-execution-v1) · [Измеритель для разработчиков](u1_handoff.md#4-baseline--поиск--подтверждение).

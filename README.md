@@ -1,102 +1,62 @@
 # HiveTrace AutoTune Guardrails
 
-Общий CLI для выбора конфигурации, измерения эффекта и запуска guardrail-моделей.
+Guardrail Tuner подбирает оптимизации для guardrail-моделей, сравнивает их
+с исходной конфигурацией и запускает выбранный вариант из командной строки или по HTTP.
 
-**[Запуск plan → eval → report](docs/u1_handoff.md#общий-cli-plan--eval--report)** ·
-[команды за минуту](docs/cli_quick_reference.md) ·
-[протокол измерений](docs/measurement_protocol_v1.md) ·
-[полные конфиги моделей](configs/v4) ·
-[подключение шести новых моделей](docs/u1_handoff.md#шесть-новых-моделей) ·
-[результаты RTX 5090 v6](results/u1_handoff/2026-12-15-v6/README.md) ·
-[история v5](results/u1_handoff/2026-12-10-six-models/README.md) ·
-[повторная диагностика](results/u1_handoff/2026-12-13-diagnostics/README.md) ·
-[остальные команды CLI](docs/cli-guide.md) · [разработка](CONTRIBUTING.md)
-
-Историческое демо execution v1; прежние команды больше не поддерживаются.
-
-![Историческая демонстрация plan и run на трёх моделях; прежний v1-сценарий больше не поддерживается](docs/assets/cli-demo.gif)
+[Команды за минуту](docs/cli_quick_reference.md) · [Установка](docs/cli-guide.md#установка) ·
+[Протокол измерений](docs/measurement_protocol_v1.md) · [Результаты RTX 5090](results/u1_handoff/2026-12-15-v6/README.md) ·
+[Разработка](CONTRIBUTING.md)
 
 ## Основной сценарий
 
-CLI требует Python 3.10+. Все шесть команд доступны из установленного wheel без
-клона. Базовая поставка включает `huggingface-hub`; extras `serve` (FastAPI/Uvicorn)
-и `quality` (PyArrow для Parquet) подключаются отдельно. Штатные модельные среды
-требуют Linux/Python 3.13 и отделены от CLI. В checkout подготовьте CLI:
+После [установки wheel](docs/cli-guide.md#установка) доступны две равнозначные команды:
+`gt` и `guardrail-tuner`. Клон репозитория не нужен. Для разработки из клона выполните
+`uv sync --locked --extra serve --extra quality` и активируйте `.venv`.
+
+**1. Получить план.** CLI (Python 3.10+) читает метаданные без весов и GPU.
+Для модели из [16 пресетов](docs/standard_data.md) укажите точный Hugging Face ID:
 
 ```bash
-uv sync --locked --extra serve --extra quality
+gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
 ```
 
-Пример со штатным пресетом ProtectAI:
+`plan.json` содержит исполняемый план. Вывод терминала показывает предложенные
+правила, но не доказывает ускорение. Для [своей модели](docs/u1_handoff.md#своя-модель-и-нестандартный-runtime)
+используйте `gt inspect` и `gt plan --config baseline.json --output plan.json`.
+
+**2. Измерить эффект.** Для штатных моделей нужны Linux x86_64, Python 3.13
+и совместимая GPU. `--setup-env` разрешает создать отдельную модельную среду
+по закреплённому списку зависимостей. Первый скоростной `eval` сам скачает и
+проверит [снимок данных и индексы](docs/standard_data.md).
 
 ```bash
-uv run --locked --no-sync guardrail-tuner plan protectai/deberta-v3-base-prompt-injection-v2 --output protectai-plan.json
-uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval --setup-env
-uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
+gt eval --config plan.json --output runs/protectai --setup-env
+gt report runs/protectai
 ```
 
-`plan` предлагает одного кандидата по правилам команды, без весов и GPU.
-`eval` использует измеритель У1: baseline один раз, затем candidate; с
-`--baseline-ref` исполняется только candidate. Если применимых правил нет,
-обычный `eval` автоматически измеряет только baseline без фиктивного сравнения.
-Confirm необязателен.
-Предложение конфигурации не означает доказанное ускорение.
+`eval` последовательно измеряет baseline и кандидата. Если применимых правил
+нет, измеряет только baseline. Для повторных сравнений можно указать
+[совместимый baseline](docs/cli-guide.md#основной-путь-plan-eval-report)
+через `--baseline-ref`. `report` читает каталог или ZIP офлайн.
+[Качество по разметке](docs/cli-guide.md#качество) проверяется отдельно.
 
-Короткая форма читает пресеты из поставки, не Git `HEAD` или текущего каталога.
-Для локальных правок используйте `--config`:
+**3. Запустить вариант.** В `launch.command` выводится рекомендация, когда
+для неё достаточно данных. Решение остаётся за пользователем: для полного плана
+обязателен `--variant baseline` или `--variant candidate`. Пример для baseline:
 
 ```bash
-uv run --locked --no-sync gt plan --config /absolute/path/protectai-local.json --output plan.json
+gt run --config runs/protectai/.private/evaluated_plan.json --variant baseline --text "The meeting starts at noon."
+gt serve --config runs/protectai/.private/evaluated_plan.json --variant baseline
 ```
 
-`gt` — тот же CLI. `plan <HF-ID> [--revision sha|ref] --output plan.json`
-создаёт v2 только при единственном совпадении с верхнеуровневым baseline-only
-поставляемым пресетом: точное `baseline.weights.repo`, без aliases.
-По умолчанию используется закреплённая ревизия; явная ревизия обязана разрешаться
-в ту же ревизию весов. Неизвестный ID, локальный каталог, несовпадение ревизии
-или неоднозначность дают `needs_inference_contract`, ненулевой код и не создают
-файл. Используйте `inspect` и явный `plan --config`;
-[полный контракт и готовность среды/данных](docs/cli-guide.md#короткая-форма-plan-по-hf-id).
-
-**Несовместимое изменение:** execution v1 и `plan --device` удалены. Все старые
-v1-документы недопустимы до загрузки модели. Конвертера нет: создайте новый план
-через `gt plan --config <cfg> --output plan.json`. Планирование не загружает веса
-и не исполняет удалённый код; это не проверка готовности инференса или eval.
-
-```bash
-uv run --locked --no-sync guardrail-tuner run --config runs/protectai-eval/.private/evaluated_plan.json --variant baseline --text "The meeting starts at noon."
-uv run --locked --no-sync guardrail-tuner serve --config runs/protectai-eval/.private/evaluated_plan.json --variant baseline
-```
-
-`run/serve` исполняют выбранный вариант через тот же нативный адаптер.
-Нативные plan/execution v2 в `serve` предоставляют `POST /infer`, `POST /classify`,
-`POST /v1/completions`,
-`POST /v1/chat/completions` и `GET /v1/models` через одну загруженную модель
-и общую очередь;
-[curl/SDK, поддерживаемые роли и ошибки](docs/u1_handoff.md#chat-completions-api).
-Для полного плана обязателен `--variant baseline|candidate`: рекомендация не
-применяется автоматически. `eval` показывает `plan_file` и `launch` с готовой
-командой для сохранённого снимка `.private/evaluated_plan.json`. При техническом
-сбое код ненулевой, исправный baseline сохраняется. Без снимка подсказки нет.
-В отдельном `execution.json` сохранён один вариант, запускайте его без этого флага.
-Разметка качества подключается
-отдельно; отсутствие flips не означает сохранённое safety-качество.
-
-`--setup-env` у `run`, `serve`, `eval` явно разрешает создание отдельной среды
-по lock. Без флага установки нет: отсутствующая среда даёт ошибку и подсказку.
-Совместимая проверенная среда используется повторно, без скрытой смены версий.
-
-**Данные скорости:** для 16 пресетов опубликованы [снимки на Hugging Face](https://huggingface.co/datasets/vXofi/guardrails-speed-en-ru/tree/cfba7373eda9ec65f59a48d50e15f866c0572b6c/snapshots):
-39 модельных бакетов по 400 входов. Первый скоростной `eval` скачивает нужный
-снимок автоматически, проверяет контрольные суммы и сохраняет его в кеше.
-В пользовательском конфиге через `--config` задайте проверенные `data.path`,
-`data.manifest_sha256` и `environment`.
-[Готовность снимков и офлайн-подготовка](docs/standard_data.md).
+Для `serve` установите extra `serve`. [HTTP API и примеры запросов](docs/u1_handoff.md#chat-completions-api).
+Храните `.private` локально: исполняемый снимок не входит в публичный ZIP.
+[Переход с execution v1](docs/cli-guide.md#миграция-с-execution-v1).
 
 ## Измерения и совместимость
 
 - ProtectAI: HF sequence classifier; AccuKnox: нативный D3 probabilities/readout, не vLLM/generate.
-- Среды моделей: Linux/Python 3.13, закреплённые `team-rtx` и `team-d3`. Основной CLI не меняет их зависимости.
+- [Конфиги моделей](configs/v4) задают профиль среды или собственный lock. [Шесть дополнительных моделей](docs/u1_handoff.md#шесть-новых-моделей) используют в том числе GLiClass и отдельный lock Nandi.
 - Модельные бакеты и батчи задаются JSON-конфигом. Память собирается со скоростью; основные метрики p95/p50 полного батча.
 - Конфиги измерителя: schema 4. Результаты v6: фиксированная сетка, до 1% смен вердиктов в каждой ячейке и отсутствие нестабильных повторов. Для совместимых полных baseline v4/v5 миграция не нужна.
 - Подтверждённый OOM baseline ограничивает покрытие, а не меняет размер батча. `partial_oom` не означает успех на всей сетке. [Подключение моделей, lock и диагностика](docs/u1_handoff.md#диагностика-одной-ячейки).
@@ -108,19 +68,23 @@ uv run --locked --no-sync guardrail-tuner serve --config runs/protectai-eval/.pr
 - Самостоятельный измеритель `tools/benchmark.py` сохранён для разработки и подготовки данных.
 - Завершённые результаты v4/v5/v6 читаются офлайн; совместимые baseline переиспользуются.
 
-[Полные baseline ProtectAI и AccuKnox](results/u1_handoff/2026-11-26-new-families-baseline/README.md):
-10/10 ячеек комплектны на RTX 5090. Эти результаты не подтверждают новые правила
-общего CLI. [Новый полный eval](results/u1_handoff/2026-11-26-cli-eval/README.md):
-ProtectAI прошёл обе ячейки. Полный повтор AccuKnox комплектен (8/8), но кандидат
-не прошёл критерии ускорения; flips нет. `run/serve` проверены на GPU для обеих
-моделей. Актуальный статус интеграции указан в операционной инструкции.
-
 ## Исторические результаты
+
+26 ноября 2026 года на RTX 5090 измерили [baseline ProtectAI и AccuKnox](results/u1_handoff/2026-11-26-new-families-baseline/README.md)
+во всех 10 ячейках. В [полном eval с этими baseline](results/u1_handoff/2026-11-26-cli-eval/README.md)
+ProtectAI прошёл обе ячейки. Повторный прогон AccuKnox завершился во всех восьми
+ячейках, но кандидат не прошёл критерии ускорения. Смен вердиктов не было.
+Эти результаты и GPU-проверка `run` и `serve` относятся к ноябрьской сборке,
+а не к текущему пакету.
+
+[Демо старого CLI (GIF)](docs/assets/cli-demo.gif) показывает execution v1.
+Команды из этой записи больше не поддерживаются.
 
 [Архив результатов: сводки, SHA256 и ссылки на оригиналы](docs/results_archive.md).
 Тяжёлые артефакты истории не следует считать доступными в текущем дереве.
 
-[Карта документов](docs/README.md) · [статусы проверок У1](docs/u1_handoff_readiness.md) ·
+[Карта документов](docs/README.md) · [проверки v5](results/u1_handoff/2026-12-10-six-models/README.md) ·
+[диагностика](results/u1_handoff/2026-12-13-diagnostics/README.md) ·
 [HaloGuard: профилирование](results/profiling/HaloGuard1-Gen-0.8B/README.md) ·
 [GLiNER: профилирование](results/profiling/GLiNER-Guard-Omni/README.md) ·
 [GLiNER ONNX/compile](results/comparison/gliner/REPORT.md) ·
