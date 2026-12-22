@@ -51,9 +51,16 @@ not replace the per-model interpreter selected below.
 
 The default sequence is `promptguard`, `gliguard`, `opir_multilang`, `opir_large`,
 `lunaris`, `nandi`, using `configs/v4/NAME.json`. Select a subset with `--models`
-or an alternate config directory with `--config-dir`. The config's absolute
-`environment` selects its `venv/bin/python`; there is no environment replacement,
-CPU runtime fallback, batch/dtype reduction, rule removal, or credential precheck.
+or an alternate config directory with `--config-dir`. For this checkout harness,
+copy each config and set `environment` to the absolute directory of the prepared
+environment, not a shipped `/workspace/u1-six-*` placeholder. Preflight opens
+`<environment>/venv/bin/python` directly. The CLI resolves shipped placeholders
+to its managed cache, and this harness calls `eval` without `--setup-env`.
+With a placeholder, preflight can therefore succeed while evaluation fails
+because its managed environment is missing. The [installed CLI](cli-guide.md)
+can instead create managed environments with `--setup-env`.
+
+There is no CPU runtime fallback, batch/dtype reduction, rule removal, or credential precheck.
 Normal access mechanisms of the existing CLI apply; no rigid token requirement
 is added. No Runpod API credentials are read or required.
 
@@ -74,11 +81,15 @@ planning reports `no_applicable_rules`. A historical plan still permits
 `run` or `serve --variant baseline`, but not execution of the excluded candidate.
 The historical results are unchanged.
 
-Prepared CUDA graphs share a pool and a stream within one tensor path. Each call
+PR #24, merged 20 December 2026, makes prepared CUDA graphs share a pool and a
+stream within one `TensorPath`, not across models or processes. Each call
 replays only its own graph and copies outputs before the next replay, as required
 for [independent inference graphs](https://docs.pytorch.org/docs/2.11/notes/cuda.html#sharing-memory-across-captures).
 Preparation prioritizes larger shapes; the measurement order remains unchanged.
-A CUDA regression test alone does not establish that all model shapes fit on a 5090.
+[RTX 5090 replay checks](../results/u1_handoff/2026-12-20-graph-replay.md) prepared
+all shapes in the four previously failing batch=1 candidate cells. This was not
+a timing run and does not remove the separate Nandi C12 verdict-drift exclusion.
+Skipping U1 at batch>1 is team integration policy, not a CUDA Graphs restriction.
 
 An empty rule plan bypasses candidate evaluation and uses the existing
 `tools/benchmark.py run --mode baseline` behavior through a baseline-only config.

@@ -49,7 +49,8 @@ def scope(adapter, rules, batch_size, length):
     skipped = {}
     for rule in rules:
         if rule == "u1" and batch_size != 1:
-            skipped[rule] = "CUDA graphs require batch_size=1"
+            skipped[rule] = "Guardrail Tuner enables CUDA Graphs only for batch_size=1"
+            continue
         if rule == "u6" and batch_size == 1:
             skipped[rule] = "Packing needs padded batches (batch_size > 1)"
         if (
@@ -126,7 +127,10 @@ def propose(spec, features, comparison, grid, bounds):
         "source": dict(SOURCE),
         "applicability": {"adapter": spec["adapter"], "target": cap.target, "cells": cells},
         "warnings": (
-            ["Historical runs contained verdict changes; v6 engineering/parameter allows at most 1% per cell and no unstable repeats"]
+            [
+                "Historical runs contained verdict changes; v6 engineering/parameter allows "
+                "at most 1% per cell and no unstable repeats"
+            ]
             if spec["adapter"] in ("laya", "shield", "hive")
             else ["Historical Halo combination also included C2; this plan excludes it"]
             if spec["adapter"] == "halo"

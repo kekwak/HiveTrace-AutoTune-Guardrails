@@ -7,11 +7,14 @@
 
 CLI поддерживает Python 3.10+. Установленный wheel предоставляет одинаковые
 `gt` и `guardrail-tuner` с шестью командами: `inspect`, `plan`, `eval`, `report`,
-`run`, `serve`. Клон и Git для исполнения не нужны. Установка локального wheel
-в отдельную CLI-среду (путь замените на фактический):
+`run`, `serve`. Клон и Git для исполнения не нужны. Для установки из
+[GitHub Releases](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/releases)
+скачайте wheel и `SHA256SUMS` одной версии. Из каталога загрузки в отдельной
+CLI-среде на Linux:
 
 ```bash
-python -m pip install '/absolute/path/guardrail_tuner-0.1.0-py3-none-any.whl[serve,quality]'
+sha256sum -c SHA256SUMS
+python -m pip install './guardrail_tuner-0.1.0-py3-none-any.whl[serve,quality]'
 gt --help
 ```
 
@@ -179,6 +182,10 @@ baseline независима от исполнимости правил кан�
 
 Это ограниченная совместимость форматов, не полный OpenAI API: текст/чат
 возвращают JSON нативного вердикта, не свободную генерацию.
+`prompt` и `input` принимают строку либо список из 1–128 непустых строк;
+`messages` — один упорядоченный диалог. Для completions допустимы только
+`n=1` и `stream=false`; поля генерации вроде `temperature` и `max_tokens`
+не поддерживаются. Используйте точный ID из `GET /v1/models`.
 [curl/SDK, роли и ошибки](u1_handoff.md#chat-completions-api).
 
 ### Готовность, очередь и метрики

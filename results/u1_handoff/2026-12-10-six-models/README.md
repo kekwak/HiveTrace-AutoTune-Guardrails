@@ -43,6 +43,7 @@ and CPU scores/verdicts. Values are baseline -> candidate.
 [GLiGuard report](gliguard.report.json): all speed/noise/verdict criteria passed.
 Applied rules: C12 projection fusion, C8 relative-position projection cache, U4
 compile; U1 CUDA graphs only at batch 1. U1 is explicitly skipped at batch 256.
+This is the team's U1 policy, not a CUDA Graphs batch-size restriction.
 
 [Lunaris report](lunaris.report.json): speed and noise criteria passed throughout
 the grid, but the **whole candidate is rejected**. B3/64 changes safety UNSAFE ->
@@ -70,6 +71,11 @@ warmup, Torch allocated/reserved, size and per-series noise are in the reports.
 | Lunaris B3/64 | 5.06 -> 7.08 | 231.03 |
 
 ## Blockers And Provenance
+
+Historical blockers below describe December 10, not the current implementation.
+See the [December 13 diagnostics](../2026-12-13-diagnostics/README.md) and
+[December 15 v6 results and December 20 update](../2026-12-15-v6/README.md).
+These follow-ups do not revise the v5 numbers or statuses above.
 
 - PromptGuard: HF 403/GatedRepoError with the supplied local credential; no GPU
   run. [Input manifest](input-manifest.json) records the blocked preparation.

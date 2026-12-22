@@ -29,8 +29,8 @@ selections as 8,000 globally distinct conversations or as real production traffi
 ## Native Preparation
 
 This table describes the pinned dataset snapshot, not the current execution
-presets. In particular, its Open index uses native0124. Current Open measurements
-use the 0124 mirror with task2510 and require a separately rebuilt input index.
+presets. In particular, its Open index uses native0124. The packaged CLI instead
+uses the 0124 mirror with task2510 and a separately published input index.
 The original snapshot is unchanged; follow the operational guide below.
 
 Model | Input policy | Required buckets
@@ -46,11 +46,10 @@ and CPU parity checks are pinned in `manifest.json`. Llama uses the explicitly
 selected hipocap mirror; equivalence to the original Meta checkpoint is not claimed.
 Technical acceptance by a template does not establish classification quality.
 
-This table describes the **published v4 snapshot**, not a new approval of its
-OpenGuardrails preparation. The current U1 script uses the separately agreed
-0124 weights + 2510 task-prompt contract. Its Open index must be rebuilt locally;
-the published native-v4 index is not silently reused or overwritten. See the
-[U1 instructions](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/results/haloguard-gliner-u1/docs/u1_handoff.md#2-получение-данных-и-open-индекс).
+Do not replace the packaged Open index with the native-v4 index. The first
+speed evaluation downloads the appropriate [standard snapshot](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/main/docs/standard_data.md)
+and verifies it automatically. The original manifest applies only to
+the historical dataset, not to these derived snapshots.
 
 ## Model-Specific Buckets
 
@@ -98,33 +97,25 @@ The U1 repository pins the immutable HF commit in `configs/data/role_speed_v4.js
 
 ## Using the U1 Measurement Script
 
-The console entry point is `tools/benchmark.py` in the
-[U1 Git branch](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/tree/results/haloguard-gliner-u1).
-Use the [operational guide](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/results/haloguard-gliner-u1/docs/u1_handoff.md)
-for environment setup, HF authorization, verified corpus loading, Open reindexing,
-preflight/pilot, baseline or candidate runs, and offline reports. A notebook or
-separate source bundle is not required. Record the Git commit used for a run.
-
-The current CLI uses config schema 4, result version 5 and speed protocol
-`u1-static-batch-v4-reuse-v1`; these are independent of dataset version v4.
-Use `prepare-data` with the complete model config to obtain compatible local indices.
-Run a full baseline once, then candidates with `--baseline-ref` (directory or ZIP).
-Complete compatible v4 baselines are accepted without migration, with lifecycle
-differences reported. Search runs only the candidate; paired `confirm` is optional.
-Baseline/search load once per bucket/batch cell; quality loads once per variant
-for all requested sizes. GPU compatibility of the new reuse lifecycle is unverified.
+Use the [installed CLI](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/main/docs/cli-guide.md):
+`gt plan` writes an executable plan with `--output`, `gt eval` measures it,
+and `gt report` reads results offline. A compatible `--baseline-ref` (directory
+or ZIP) avoids rerunning the baseline. Config schema 4, result version 6 and
+speed protocol `u1-static-batch-v4-reuse-v1` are independent of dataset version v4.
+For custom indices, optional paired confirmation and standalone quality runs,
+use the [development runner](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/main/docs/u1_handoff.md)
+(`tools/benchmark.py` in a checkout). Record the revision used for each run.
 
 - **Speed:** `batch_sizes_by_bucket` selects sizes for each model-specific bucket.
   Baseline and candidate receive the same IDs and batches. Padding extends each
   batch only to its longest native input; it does not change bucket membership.
   The current speed grids are provisional, not established maximum-safe sizes.
-- **Quality:** use a separate labeled dataset via `quality_data` and explicit label
+- **Standalone quality runner:** use a separate labeled dataset via `quality_data` and explicit label
   mapping. `quality_batch_sizes` selects sizes independently, defaults to `[1]`, and
   has no artificial upper bound. Each size processes the same labeled set, including
   its partial final batch. No speed buckets or 400-example quotas are imposed.
-- `quality` does not need this speed corpus. `report` rebuilds a run's summary;
-  `table` collects complete saved reports, including their quality sections,
-  without pooling different runs into one quality score. OOM never silently
+- The runner's `quality` and the CLI's `gt eval --quality-only` do not need
+  this speed corpus. OOM never silently
   reduces a batch size or changes precision. Native batch capability and GPU support
   still require validation for the selected model and configuration.
 

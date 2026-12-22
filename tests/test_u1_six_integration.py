@@ -96,6 +96,18 @@ def test_presets_validate_and_make_complete_native_plans(name, adapter, target, 
             assert ("u1" in evidence["eligible"]) == (cell.rsplit("x", 1)[1] == "1")
 
 
+def test_cuda_graph_batch_policy_is_explanatory_not_a_plan_identity():
+    plan = u1_bridge.make_plan(preset("promptguard"), {"rule_features": FEATURES})
+    cells = plan["rules"]["applicability"]["cells"]
+    assert "u1" in cells["B1x1"]["eligible"]
+    batch = cells["B1x256"]
+    assert "u1" not in batch["eligible"] and "u4" in batch["eligible"]
+    assert "Guardrail Tuner" in batch["skipped"]["u1"]
+    expected = u1_bridge.validate_plan(plan)
+    batch["skipped"]["u1"] = "CUDA graphs require batch_size=1"
+    assert u1_bridge.validate_plan(plan) == expected
+
+
 @pytest.mark.parametrize("name,adapter,target,rules", CASES)
 def test_capabilities_follow_contract_not_checkpoint_name(name, adapter, target, rules):
     config = validate_config(preset(name))
@@ -387,7 +399,9 @@ def test_complete_noop_report_is_successful_but_never_speed_approval(
 def test_noop_does_not_hide_verdict_rejection_or_incomplete_run(tmp_path, failure):
     from test_u1_v4_report import Archive, answer
 
-    archive = Archive(tmp_path / "result", "confirm", gain=.10 if failure == "below_target" else .30)
+    archive = Archive(
+        tmp_path / "result", "confirm", gain=.10 if failure == "below_target" else .30
+    )
     archive.cfg["candidate"]["execution"]["rules"] = ["c12"]
     changed_score = answer("class_b")
     changed_score["scores"] = {"class_a": .3, "class_b": .6, "class_c": .1}
