@@ -15,46 +15,66 @@
 - `ci` — настройки CI.
 - `chore` — остальные задачи сопровождения.
 
-Примеры: `feat(cli): load datasets`, `fix(runtime): handle missing CUDA`.
+Примеры: `feat(cli): explain baseline-only plans`, `fix(runtime): handle missing CUDA`.
 
 Для несовместимого изменения добавьте `!` после типа или scope и опишите
 изменение в теле коммита через `BREAKING CHANGE:`.
 
 ## Разработка и проверки
 
-Для разработки по умолчанию используется Python 3.12. Выбирайте окружение
-явно при каждом запуске. Для CPU:
+CLI поддерживает Python 3.10+, проверки CLI выполняются на 3.10/3.12.
+Для разработки по умолчанию используется Python 3.12 и uv 0.9.10.
+Базовая поставка включает `huggingface-hub`; `serve` добавляет FastAPI/Uvicorn,
+`quality` — PyArrow. Модельные зависимости не устанавливаются в CLI-среду:
 
 ```bash
-uv run --extra inference --extra inference-cpu guardrail-tuner --help
-uv run --extra inference --extra inference-cpu ruff check src tests/test_u1_cli_integration.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/team_rules.py
-uv run --extra inference --extra inference-cpu ruff format --check src tests/test_u1_cli_integration.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/team_rules.py
-uv run --extra inference --extra inference-cpu mypy
-PYTHONPATH=src:.:tests uv run --extra inference --extra inference-cpu pytest tests/test_{application_workload,benchmark,cli,datasets,generation,manifest,new_modes,optimize,quality,rules,workload,u1_cli_integration,export_execution}.py
+uv sync --locked --extra serve --extra quality
+uv run --locked --no-sync guardrail-tuner --help
+uv run --locked --no-sync ruff check src
+uv run --locked --no-sync ruff format --check src
+uv run --locked --no-sync mypy
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:.:tests uv run --locked --no-sync pytest -p no:cacheprovider tests/test_cli.py tests/test_quality.py tests/test_new_modes.py tests/test_serving.py tests/test_serve_process.py tests/test_eval_quality_cli.py tests/test_model_env.py tests/test_standard_data.py
 ```
 
-Для CUDA замените `inference-cpu` на `inference-cuda` во всех командах.
-Варианты ONNX Runtime взаимоисключающие.
+Полный набор У1 использует отдельное Python 3.13 CPU-окружение с Transformers 5.20.1,
+GLiNER2 2.1.0, GLiClass 0.1.22 и Laya 0.3.20. Рецепт и команда находятся в job
+`u1-cpu` [CI](.github/workflows/ci.yml). Не устанавливайте их поверх CLI или GPU lock.
+После явной подготовки этой среды полный runner-набор запускается отдельно:
 
-Полный набор У1 использует отдельное CPU-окружение с Transformers 5.20.1,
-GLiNER2 2.1.0 и Laya 0.3.20. Рецепт и команда находятся в job `u1-cpu`
-[CI](.github/workflows/ci.yml). Не устанавливайте их поверх CLI Transformers 4.x
-или GPU lock. Новые интеграционные тесты выполняются в обоих стеках.
+```bash
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:.:tests HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 USE_HUB_KERNELS=NO .venv-u1/bin/python -m pytest -p no:cacheprovider -q -rs tests
+```
+
+Штатные модельные профили требуют Linux/Python 3.13. CPU-фикстуры и wheel-smoke
+не доказывают совместимость GPU. Изолированные SDK- и wheel-проверки описаны в CI;
+они не заменяются запуском только справки из checkout.
 Проверка закреплённых gated-шаблонов требует заранее заполненного HF-кеша;
 без него тест явно пропускается, это не GPU-приёмка. Остальные CPU-фикстуры
 не скачивают веса и не запускают платные ресурсы.
 
 Исторические исходники У1 добавлены без массового форматирования. Проверка
 ruff охватывает ядро CLI и новые integration-модули; старые результаты и approvals
-не перезаписываются. Новые У1-команды запускаются из checkout, а wheel сохраняет
-старые самостоятельные команды.
+не перезаписываются. Все шесть публичных команд проверяются также из wheel вне
+клона и без `PYTHONPATH`; исполняемый код, пресеты и lock берутся из поставки,
+не из текущего каталога. Самостоятельный `tools/benchmark.py` использует тот же
+источник runner-кода, а не вручную синхронизируемую копию.
 
 Контракт CLI v2: execution v1 и `plan --device` удалены; все старые v1-документы
 отклоняются до загрузки модели. Конвертера нет — регенерируйте план:
-`gt plan --config <cfg> --output plan.json`. Обе формы `plan` требуют checkout;
+`gt plan --config <cfg> --output plan.json`. Обе формы `plan` доступны из wheel;
 `plan HF-ID` — строгая короткая форма по проверенному пресету, не metadata fallback.
 При изменении пресетов сохраняйте точное сопоставление `baseline.weights.repo`,
 закреплённую ревизию и отсутствие aliases/парсинга текста model card.
 [Контракт, отказы и подготовка среды/данных](docs/cli-guide.md#короткая-форма-plan-по-hf-id).
-`optimize` по-прежнему экспортирует classifier v2 для `run/serve` с одним `/infer`;
-самостоятельные команды из wheel не требуют измерительного checkout.
+Удалены `datasets`, `benchmark`, `optimize`, `tune-model`, `check-generation`,
+`compare-app` и экспортированный CPU-classifier; скрытых aliases нет.
+Для планов `run/serve` требуют `--variant baseline|candidate`. `eval` при отсутствии
+правил автоматически измеряет baseline; технический сбой кандидата остаётся
+ошибкой, не успешным fallback. Установка модельной среды допустима только с
+`--setup-env` у `run/serve/eval`, без скрытого изменения существующих venv.
+
+Публикация HF-индексов не согласована. Не удаляйте необходимые локальные снимки
+ради предполагаемой будущей загрузки. [Готовность данных](docs/standard_data.md)
+описывает блокеры; пользовательский конфиг через `--config` задаёт локальные пути
+и проверенный manifest. [Архив результатов](docs/results_archive.md) хранит ссылки
+по SHA и контрольные суммы; исторические измерения не становятся новыми approvals.

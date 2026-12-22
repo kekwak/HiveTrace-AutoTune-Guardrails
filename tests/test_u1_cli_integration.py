@@ -117,20 +117,11 @@ def test_eval_rejects_mixed_document_before_runtime(tmp_path, quality, null_exec
 
 
 @pytest.mark.parametrize("command", ["run", "serve"])
-@pytest.mark.parametrize("exported", [False, True])
-def test_standalone_has_no_baseline(tmp_path, monkeypatch, capsys, command, exported):
+def test_standalone_has_no_baseline(tmp_path, monkeypatch, capsys, command):
     from guardrail_tuner import cli, u1_bridge
 
     native = plan()
     saved = execution(native, "candidate")
-    if exported:
-        saved["variant"] = {
-            "adapter": "exported_sequence_classification",
-            "weights": {"path": "model"},
-            "tokenizer": {"path": "model"},
-            "execution": {"runtime": "pytorch", "device": "cpu"},
-        }
-        monkeypatch.setattr(u1_bridge, "module", lambda *_: pytest.fail("unexpected checkout"))
     document = {"execution": saved}
     assert (
         execution(document, "candidate", tmp_path)["variant"]["adapter"]
@@ -188,15 +179,20 @@ def test_eval_runs_one_baseline_then_one_candidate(tmp_path):
     assert calls[0]["batch_sizes_by_bucket"] == calls[1]["batch_sizes_by_bucket"]
 
 
-def test_reference_never_runs_baseline(tmp_path):
+@pytest.mark.parametrize("compatible", [False, True])
+def test_reference_never_runs_baseline(tmp_path, compatible):
     calls = []
+    status = {"status": "failed"}
+    if compatible:
+        status["reference_compatibility"] = {"status": "compatible"}
     with patch.object(cli_integration, "report", fake_report):
         cli_integration.evaluate(
             plan(),
             tmp_path / "eval",
             "/saved/reference.zip",
-            runner=lambda cfg, out: calls.append(cfg) or {"status": "inconclusive"},
+            runner=lambda cfg, out: calls.append(cfg) or status,
         )
+    assert read(tmp_path / "eval/status.json")["baseline_reused"] is compatible
     assert len(calls) == 1
     assert calls[0]["mode"] == "search"
     assert calls[0]["baseline_ref"] == "/saved/reference.zip"
@@ -327,6 +323,9 @@ def test_archive_does_not_contain_private_plan(tmp_path):
     import zipfile
 
     value = plan("accuknox")
+    value["private_annotation"] = "private_instruction_123"
+    value["rules"]["annotation"] = "private_instruction_123"
+    value["config"]["data"]["token"] = "private_instruction_123"
     value["config"]["baseline"]["preparation"]["questions"]["user"]["instructions"] = (
         "private_instruction_123"
     )
@@ -344,6 +343,32 @@ def test_archive_does_not_contain_private_plan(tmp_path):
         )
 
 
+def test_external_settings_stay_in_private_plan(tmp_path):
+    import zipfile
+
+    cfg = preset()
+    spec = cfg["baseline"]
+    spec["adapter"] = {
+        "module": "/tmp/custom.py",
+        "source_sha256": "a" * 64,
+        "dependencies": {},
+    }
+    sentinel = "EXTERNAL_PRIVATE_SENTINEL"
+    spec["execution"]["hf_token"] = sentinel
+    spec["quantization"] = {"baseline_identity": {"hf_token": sentinel}}
+    spec["scoring"]["custom"] = {"annotation": sentinel}
+    spec["preparation"]["prefix"] = sentinel
+    document = make_plan(cfg, {"rule_features": {}})
+    target = tmp_path / "eval"
+    with patch.object(cli_integration, "report", fake_report):
+        cli_integration.evaluate(document, target, runner=lambda *_: {"status": "failed"})
+    private = read(target / ".private/evaluated_plan.json")
+    assert private["config"]["baseline"]["execution"]["hf_token"] == sentinel
+    with zipfile.ZipFile(tmp_path / "eval.zip") as archive:
+        assert "requested_plan.json" in archive.namelist()
+        assert all(sentinel.encode() not in archive.read(name) for name in archive.namelist())
+
+
 def test_external_adapter_no_invented_rules():
     cfg = preset()
     cfg["baseline"]["adapter"] = {
@@ -352,7 +377,8 @@ def test_external_adapter_no_invented_rules():
         "dependencies": {},
     }
     value = make_plan(cfg, {"rule_features": {}})
-    assert value["status"] == "needs_inference_contract"
+    assert value["status"] == "no_applicable_rules"
+    assert "candidate" not in validate_plan(value)
 
 
 def test_invalid_rule_combinations_rejected():
@@ -397,6 +423,7 @@ def test_cli_plan_and_eval_dispatch(tmp_path, monkeypatch, capsys):
     assert cli.main() == 0
 
 
+@pytest.mark.model_runtime
 def test_native_classifier_rules_keep_scores_and_release_activations(tmp_path):
     from test_u1_classifier_family import adapter
 
@@ -424,6 +451,7 @@ def test_native_classifier_rules_keep_scores_and_release_activations(tmp_path):
         assert model.forward == original_forward
 
 
+@pytest.mark.model_runtime
 def test_fused_forward_does_not_reuse_same_input_buffer(tmp_path):
     import torch
     from transformers import DebertaV2Config, DebertaV2ForSequenceClassification
@@ -451,6 +479,7 @@ def test_fused_forward_does_not_reuse_same_input_buffer(tmp_path):
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.model_runtime
 def test_fullgraph_compiles_relative_projection_rules(tmp_path, monkeypatch):
     import torch
     from test_u1_classifier_family import adapter
@@ -617,13 +646,12 @@ def test_explicit_binary_quality_aggregation_and_mismatched_inputs(tmp_path):
 
 
 @pytest.mark.parametrize("command", ["run", "serve"])
-@pytest.mark.parametrize("family", ["native", "export"])
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize(
     "evidence", [{"status": "parity_failed"}, {"rules": {"parity": {"passed": False}}}]
 )
 def test_saved_parity_failure_blocks_before_model_load(
-    tmp_path, monkeypatch, capsys, command, family, mixed, evidence
+    tmp_path, monkeypatch, capsys, command, mixed, evidence
 ):
     from guardrail_tuner import cli, u1_bridge
 
@@ -632,13 +660,6 @@ def test_saved_parity_failure_blocks_before_model_load(
     monkeypatch.setattr(u1_bridge, "load_native", load)
     monkeypatch.setattr(u1_bridge, "serve_http", serve)
     spec = preset()["baseline"]
-    if family == "export":
-        spec = {
-            "adapter": "exported_sequence_classification",
-            "weights": {"path": "model"},
-            "tokenizer": {"path": "model"},
-            "execution": {"runtime": "pytorch", "device": "cpu"},
-        }
     document = {
         "execution": {"version": 2, "batch_size": 1, "variant": spec},
         **evidence,
@@ -710,3 +731,234 @@ def test_serve_loads_once_and_releases_runtime(monkeypatch):
     assert load.call_args.args[0] == config
     assert runtime.predict.call_count == 2
     runtime.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "status,complete,effect,verdict,expected",
+    [
+        ("reference_pass", True, "applied", "unchanged", "candidate"),
+        ("confirm_pass", True, "applied", "within_tolerance", "candidate"),
+        ("reference_pass", True, None, "unchanged", "baseline"),
+        ("reference_pass", True, "applied", "unstable", "baseline"),
+        ("reference_pass", False, "applied", "unchanged", "baseline"),
+        ("rejected", True, "applied", "changed", "baseline"),
+        ("no_changes", True, "no_changes", "unchanged", "baseline"),
+        ("inconclusive", True, "applied", "unchanged", "baseline"),
+        ("partial_oom", False, "applied", "unchanged", "baseline"),
+    ],
+)
+def test_launch_requires_applied_and_accepted(
+    tmp_path, status, complete, effect, verdict, expected
+):
+    import argparse
+    import shlex
+
+    from guardrail_tuner.cli import _launch_info
+
+    output = tmp_path / "eval with spaces"
+    path = output / ".private/evaluated_plan.json"
+    write(
+        path,
+        {
+            **plan(),
+            "evaluation": {
+                "status": status,
+                "verdict_status": verdict,
+                "result_version": 6,
+                "acceptance_version": 1,
+            },
+        },
+    )
+    result = {
+        "status": status,
+        "complete": complete,
+        "verdict_status": verdict,
+        "baseline": {"status": "baseline_complete"},
+        "candidate": {"optimization_status": effect},
+    }
+    hint = _launch_info(argparse.Namespace(output=output, baseline_ref=None), result)
+    assert shlex.split(hint["launch"]["command"]) == [
+        "gt",
+        "serve",
+        "--config",
+        str(path),
+        "--variant",
+        expected,
+    ]
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+@pytest.mark.parametrize("code", ["worker_exit", "timeout"])
+def test_interrupted_eval_keeps_original_baseline_plan(tmp_path, monkeypatch, capsys, reuse, code):
+    from test_u1_v4_report import Archive
+
+    from guardrail_tuner import cli, u1_bridge
+    from u1_benchmark import cli_events
+    from u1_benchmark.v4_evidence import check_reference, read_reference
+    from u1_benchmark.v4_report import build
+
+    path = tmp_path / "plan.json"
+    output = tmp_path / "eval"
+    ref = tmp_path / "base"
+    if reuse:
+        baseline = Archive(ref)
+        baseline.state["status"] = build(ref)["status"]
+        write(ref / "status.json", baseline.state)
+        saved = read_reference(ref)
+        snapshot = saved["resolved"]
+        document = make_plan({**baseline.cfg, "environment": "fixture"}, {"rule_features": {}})
+        verified = check_reference(
+            document["config"],
+            saved,
+            snapshot["source_inventory"],
+            snapshot["input_indices"],
+            snapshot["environment"],
+        )
+    write(path, document if reuse else plan())
+    stages = [] if reuse else [{"name": "baseline", "status": "baseline_complete"}]
+
+    def interrupt(*args):
+        write(output / ".private/evaluated_plan.json", read(path))
+        write(path, {"PRIVATE": "replaced input"})
+        write(output / "status.json", {"baseline_reused": False, "stages": stages})
+        if reuse:
+            write(output / "candidate/status.json", {"reference_compatibility": verified})
+        raise cli_events.NativeFailure(cli_events.error_record(code=code, phase="candidate"))
+
+    monkeypatch.setattr(u1_bridge, "evaluate", interrupt)
+    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    argv = ["gt", "eval", "--config", str(path), "--output", str(output)]
+    monkeypatch.setattr("sys.argv", argv + (["--baseline-ref", str(ref)] if reuse else []))
+    with pytest.raises(SystemExit) as failure:
+        cli.main()
+    assert failure.value.code == 1
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["plan_file"] == str(output / ".private/evaluated_plan.json")
+    assert execution(read(shown["plan_file"]), "baseline")
+    assert shown["launch"]["variant"] == "baseline"
+    assert "archive" not in shown
+    if reuse:
+        assert read_reference(ref)["sha256"] == saved["sha256"]
+
+
+def test_private_launch_snapshot_exists_before_measurement(tmp_path):
+    import stat
+
+    document = plan()
+    output = tmp_path / "eval"
+
+    def runner(config, directory):
+        assert read(output / ".private/evaluated_plan.json") == document
+        assert stat.S_IMODE((output / ".private").stat().st_mode) == 0o700
+        raise KeyboardInterrupt()
+
+    with patch.object(cli_integration, "report", fake_report):
+        result = cli_integration.evaluate(document, output, runner=runner)
+    assert result["status"] == "interrupted" and result["complete"] is False
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize(
+    "baseline_status", ["running", "baseline_complete", "baseline_partial_oom"]
+)
+def test_interrupted_launch_requires_snapshot_and_completed_baseline(
+    tmp_path, snapshot, baseline_status
+):
+    from argparse import Namespace
+
+    from guardrail_tuner.cli import _launch_info
+
+    source = tmp_path / "mutable.json"
+    write(source, plan())
+    output = tmp_path / "eval"
+    write(output / "status.json", {"stages": [{"name": "baseline", "status": baseline_status}]})
+    if snapshot:
+        write(output / ".private/evaluated_plan.json", plan())
+    hint = _launch_info(
+        Namespace(output=output, baseline_ref=None, config=source), {}, interrupted=True
+    )
+    assert bool(hint) == (snapshot and baseline_status != "running")
+    if hint:
+        assert hint["plan_file"] != str(source)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("evidence", [None, {}, "compatible", {"status": "incompatible"}])
+def test_unverified_reference_never_recommends_baseline(tmp_path, interrupted, evidence):
+    from argparse import Namespace
+
+    from guardrail_tuner.cli import _launch_info
+
+    doc = plan()
+    path = tmp_path / "plan.json"
+    write(path, doc)
+    output = tmp_path / "eval"
+    args = Namespace(output=output, baseline_ref="missing.zip", config=path)
+    # Old parents marked reuse from argument presence, even on a missing ZIP.
+    write(output / "status.json", {"baseline_reused": True, "stages": []})
+    if not interrupted:
+        write(output / ".private/evaluated_plan.json", doc)
+    if evidence is not None:
+        write(output / "candidate/status.json", {"reference_compatibility": evidence})
+    assert _launch_info(args, {"status": "failed"}, interrupted=interrupted) == {}
+
+
+def test_interrupted_eval_ignores_existing_output(tmp_path, monkeypatch, capsys):
+    from guardrail_tuner import cli, u1_bridge
+    from u1_benchmark import cli_events
+
+    path = tmp_path / "plan.json"
+    write(path, plan())
+    output = tmp_path / "old"
+    write(output / "candidate/status.json", {"reference_compatibility": {"status": "compatible"}})
+    write(output / "status.json", {"baseline_reused": True, "stages": []})
+    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(u1_bridge, "evaluate", Mock(side_effect=KeyboardInterrupt()))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "gt",
+            "eval",
+            "--config",
+            str(path),
+            "--output",
+            str(output),
+            "--baseline-ref",
+            "unverified.zip",
+        ],
+    )
+    with pytest.raises(SystemExit) as failure:
+        cli.main()
+    shown = json.loads(capsys.readouterr().out)
+    assert failure.value.code == 1 and shown["code"] == "interrupted"
+    assert "launch" not in shown
+
+
+def test_verified_reference_survives_candidate_failure(tmp_path):
+    from argparse import Namespace
+
+    from guardrail_tuner.cli import _launch_info
+
+    write(tmp_path / ".private/evaluated_plan.json", plan())
+    args = Namespace(output=tmp_path, baseline_ref="base.zip")
+    result = {
+        "status": "failed",
+        "candidate": {"reference_compatibility": {"status": "compatible"}},
+    }
+    assert _launch_info(args, result)["launch"]["variant"] == "baseline"
+
+
+def test_external_adapter_plan_without_hf_config(tmp_path, monkeypatch, capsys):
+    from guardrail_tuner import cli
+
+    cfg = preset()
+    cfg["baseline"]["adapter"] = {
+        "module": "/tmp/example.py",
+        "source_sha256": "a" * 64,
+        "dependencies": {},
+    }
+    write(tmp_path / "config.json", cfg)
+    monkeypatch.setattr(cli, "inspect_model", lambda *a: pytest.fail("unexpected HF access"))
+    monkeypatch.setattr("sys.argv", ["gt", "plan", "--config", str(tmp_path / "config.json")])
+    assert cli.main() == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "no_applicable_rules"

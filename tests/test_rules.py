@@ -115,6 +115,8 @@ def test_native_execution_rejects_unknown_rules_and_removed_runtime(change, erro
     plan = native_plan()
     assert native_execution(plan, "candidate")["version"] == 2
     plan["config"]["candidate"]["execution"].update(change)
+    if "rules" in change:
+        plan["rules"]["rules"] = change["rules"]
     with pytest.raises(ValueError, match=error):
         native_execution(plan, "candidate")
 

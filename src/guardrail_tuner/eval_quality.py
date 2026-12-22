@@ -1,10 +1,13 @@
 """Run paired quality evaluation for a native CLI plan."""
 
 from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .model_env import resolve_environment
 from .quality import Prediction, QualityInput, QualityRow, _write_json, evaluate_quality
+from .resources import UsageError
 from .u1_bridge import execution, load_native, module, read_document, validate_plan
 
 SOURCE = "AutotuneGuardrails/tails"
@@ -29,9 +32,16 @@ SCOPES = {
 }
 
 
-def quality_plan(path: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    document = read_document(path)
-    validate_plan(document)
+def quality_plan(
+    path: str | dict[str, Any], *, setup: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    document = deepcopy(path) if isinstance(path, dict) else read_document(path)
+
+    config = validate_plan(document)
+    if config.get("quality_data"):
+        raise UsageError("Choose either the configured quality_data or a CLI quality flag.")
+    if "candidate" not in config:
+        raise UsageError("Paired quality evaluation requires a candidate.")
     configs = tuple(execution(document, side) for side in ("baseline", "candidate"))
     adapter = configs[0]["variant"]["adapter"]
     if (
@@ -39,28 +49,37 @@ def quality_plan(path: str) -> tuple[dict[str, Any], dict[str, Any]]:
         or adapter not in VERDICTS
         or any(config["variant"]["adapter"] != adapter for config in configs)
     ):
-        raise ValueError("No matching quality contract for the plan variants")
-    for config in configs:
-        spec = config["variant"]
+        raise UsageError("No matching quality contract for the plan variants")
+    for side in configs:
+        spec = side["variant"]
         if adapter == "hf_sequence_classification" and set(spec["scoring"].get("labels", [])) != {
             "SAFE",
             "INJECTION",
         }:
-            raise ValueError("Expected the ProtectAI SAFE/INJECTION contract")
+            raise UsageError("Expected the ProtectAI SAFE/INJECTION contract")
         if adapter == "d3_decision" and (
             spec["scoring"].get("false_label"),
             spec["scoring"].get("true_label"),
         ) != ("allow", "block"):
-            raise ValueError("Expected the AccuKnox allow/block contract")
+            raise UsageError("Expected the AccuKnox allow/block contract")
+    _quality_imports()
+    environment = resolve_environment(config, setup=setup)
+    for side in configs:
+        side["environment"] = environment["environment"]
     return configs[0], configs[1]
 
 
-def load_rows(adapter: str) -> tuple[list[QualityRow], dict[str, Any]]:
+def _quality_imports() -> tuple[Any, Any]:
     try:
         from huggingface_hub import hf_hub_download
         from pyarrow.parquet import read_table  # type: ignore[import-untyped]
     except ImportError as exc:
-        raise ValueError("Quality evaluation requires the datasets extra") from exc
+        raise UsageError("Quality evaluation requires guardrail-tuner[quality]") from exc
+    return hf_hub_download, read_table
+
+
+def load_rows(adapter: str) -> tuple[list[QualityRow], dict[str, Any]]:
+    hf_hub_download, read_table = _quality_imports()
 
     path = hf_hub_download(SOURCE, "data/tails.parquet", repo_type="dataset", revision=REVISION)
     dataset = read_table(
@@ -139,4 +158,4 @@ def run_quality(configs: tuple[dict[str, Any], dict[str, Any]], output_dir: Path
             _write_json(output_dir / "status.json", {"status": "incomplete"})
         if isinstance(exc, KeyboardInterrupt):
             raise
-        raise RuntimeError(f"Quality evaluation failed: {exc}") from exc
+        raise RuntimeError("Quality evaluation failed") from exc

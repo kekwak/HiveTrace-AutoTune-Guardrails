@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import importlib.metadata
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import tempfile
 import time
 import zipfile
 
-from .core import ROOT, digest, read, sha, write
+from .core import CLI_PACKAGE, ROOT, digest, read, sha, write
 from .v4_config import MONITOR_VERSION, PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, ConfigurationError, supported_result
 
 
@@ -54,16 +55,25 @@ def immutable(path, value):
     return sha(path)
 
 
+def source_path(name):
+    prefix = "src/guardrail_tuner/"
+    if name.startswith(prefix):
+        return CLI_PACKAGE / name[len(prefix):]
+    return ROOT / name
+
+
 def source_inventory():
     paths = [ROOT / "tools/benchmark.py", ROOT / "tools/check_v4_monitoring.py"]
-    paths.extend((ROOT / 'src/guardrail_tuner').glob('*.py'))
     paths.append(ROOT / 'tools/u1_cli_worker.py')
     for directory in ("u1_benchmark", "experiments", "speed_dataset"):
         paths.extend((ROOT / directory).rglob("*.py"))
     paths.extend(ROOT / "followup" / name for name in (
         "__init__.py", "onnx_service.py", "prepare.py", "runtime.py", "team_halo.py",
         "team_lock.py", "team_skeleton.py", "team_smoke.py"))
-    return {str(p.relative_to(ROOT)): sha(p) for p in sorted(set(paths)) if p.is_file() and "__pycache__" not in p.parts}
+    inventory = {str(p.relative_to(ROOT)): sha(p) for p in sorted(set(paths))
+                 if p.is_file() and "__pycache__" not in p.parts}
+    inventory.update({f"src/guardrail_tuner/{p.name}": sha(p) for p in sorted(CLI_PACKAGE.glob("*.py"))})
+    return inventory
 
 
 def check_sources(expected):
@@ -209,9 +219,85 @@ def _read_reference(path):
                     or ("resume" in resolved and rel in PARENT_FILES)
                     or rel.startswith("jobs/") and p.name in {"job.json", "result.json"}):
                 evidence[rel] = p.read_text()
+        identity = sha(path) if Path(path).is_file() else digest(evidence)
+        _project_reference(evidence, resolved)
         return {"resolved": resolved, "files": evidence, "excluded_cells": verified.get("excluded_cells", []),
                 "resume": verified.get("resume"),
-                "sha256": sha(path) if Path(path).is_file() else digest(evidence)}
+                "sha256": identity}
+
+
+def _project_reference(files, resolved):
+    """Sanitize the verified legacy copy only. Keep the original reference identity."""
+    from .v4_privacy import clean_evidence, private_values, public_external, public_monitoring
+    from .v4_resume import PARENT_FILES
+
+    private = private_values([], resolved["config"]["baseline"])
+
+    def project(snapshot):
+        cfg = snapshot["config"]
+        baseline = public_external(cfg["baseline"], archived=True)
+        check = snapshot.get("monitoring_validation")
+        monitoring = public_monitoring(check, environment_identity(snapshot["environment"]))
+        if baseline == cfg["baseline"] and monitoring == check:
+            return False
+        cfg["baseline"] = baseline
+        snapshot["monitoring_validation"] = monitoring
+        return True
+
+    # Changing a snapshot changes the hashes in its jobs and preflight proofs.
+    # Rebind only these links, never the measurements or original files.
+    def save(name, value):
+        files[name] = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+        return hashlib.sha256(files[name].encode()).hexdigest()
+
+    def rebind(snapshot, ledger, job_names):
+        state = json.loads(files[ledger])
+        state["resolved_sha256"] = snapshot
+        proofs = {}
+        for name in sorted(job_names):
+            job = json.loads(files[name])
+            result_name = name.removesuffix("job.json") + "result.json"
+            result = json.loads(files[result_name])
+            for field in ("metadata", "backend_proof", "size"):
+                if field in result and private:
+                    result[field] = clean_evidence(result[field], private)
+            old_hash = hashlib.sha256(files[result_name].encode()).hexdigest()
+            job["resolved_sha256"] = result["resolved_sha256"] = snapshot
+            for record in (job, result):
+                if record.get("preflight_sha256") in proofs:
+                    record["preflight_sha256"] = proofs[record["preflight_sha256"]]
+            result["job"] = job
+            save(name, job)
+            new_hash = save(result_name, result)
+            if job["stage"] == "preflight":
+                proofs[old_hash] = new_hash
+            stage = state["stages"][int(Path(name).parent.name)]
+            if "result_sha256" in stage:
+                stage["result_sha256"] = new_hash
+        return save(ledger, state)
+
+    changed = project(resolved)
+    jobs = {name for name in files if name.endswith("/job.json")}
+    if "resume" in resolved:
+        resume = resolved["resume"]
+        jobs.difference_update(resume["files"])
+        parent = json.loads(files[PARENT_FILES[0]])
+        private.extend(private_values([], parent["config"]["baseline"]))
+        if project(parent):
+            changed = True
+            resume["parent_sha256"] = save(PARENT_FILES[0], parent)
+            inherited = [name for name in resume["files"] if name.endswith("/job.json")]
+            resume["state_sha256"] = rebind(resume["parent_sha256"], PARENT_FILES[1], inherited)
+            resume["files"] = {k: hashlib.sha256(files[k].encode()).hexdigest() for k in resume["files"]}
+    if changed:
+        snapshot = save("resolved_run.json", resolved)
+        rebind(snapshot, "status.json", jobs)
+        summary = json.loads(files["summary.json"])
+        for worker in summary.get("worker_evidence", []):
+            if "size" in worker and private:
+                worker["size"] = clean_evidence(worker["size"], private)
+        summary["resolved_sha256"] = snapshot
+        save("summary.json", summary)
 
 
 class ReferenceMismatch(ConfigurationError):

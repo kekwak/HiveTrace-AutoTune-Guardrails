@@ -124,6 +124,8 @@ def validate_config(raw):
         raise ConfigurationError("Unsupported schema; v4 requires explicit migration")
     if set(cfg) - allowed:
         raise ConfigurationError("Unknown configuration fields")
+    from .v4_privacy import validate_public_metadata
+    validate_public_metadata(cfg)
     if "environment_lock" in cfg:
         lock = cfg["environment_lock"]
         if (not isinstance(lock, dict) or set(lock) != {"path", "sha256"}

@@ -78,8 +78,8 @@ AccuKnox: `team-d3`, Transformers 5.17.0, native BF16 backbone + FP32 readout,
 
 ## Файлы
 
-- [ProtectAI: полный архив](protectai-baseline.zip), [JSON-отчёт](protectai-baseline.zip.report.json).
-- [AccuKnox: полный архив](accuknox-baseline.zip), [JSON-отчёт](accuknox-baseline.zip.report.json).
+- [ProtectAI: полный архив](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/60093f4350c4ffc055786aa89c63c9a36c1ad85d/results/u1_handoff/2026-11-26-new-families-baseline/protectai-baseline.zip), [JSON-отчёт](protectai-baseline.zip.report.json).
+- [AccuKnox: полный архив](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/60093f4350c4ffc055786aa89c63c9a36c1ad85d/results/u1_handoff/2026-11-26-new-families-baseline/accuknox-baseline.zip), [JSON-отчёт](accuknox-baseline.zip.report.json).
 - [Offline-валидация и компактные числа](validation.json), [журнал последовательного запуска](baseline-launcher.json).
 - [Планы, общий лимит и launcher](../2026-11-26-d3-reindex/run_baselines.py).
 

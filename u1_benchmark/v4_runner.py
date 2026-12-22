@@ -9,9 +9,9 @@ from .core import ROOT, digest, read, sha, write
 from .process import check_archive_target, finish_archive, invoke
 from .v4_config import ACCEPTANCE_VERSION, PROTOCOL_VERSION, RESULT_VERSION, validate_config
 from .v4_data import DataError, load_speed, verified
-from .v4_evidence import check_reference, check_requested_lock, copy_reference, immutable, read_reference, source_inventory, ReferenceMismatch
+from .v4_evidence import check_reference, check_requested_lock, copy_reference, immutable, read_reference, source_inventory, source_path, ReferenceMismatch
 from .v4_planning import cells, execution_plan, group_identity
-from .v4_privacy import public_config
+from .v4_privacy import public_config, public_monitoring
 
 
 def input_indices(data):
@@ -136,8 +136,8 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         launch_command([python, ROOT / "tools/benchmark.py", "_runtime_v4", "--environment", cfg["environment"],
                         "--output", private / "runtime.json"], private / "runtime.log")
         environment = read(private / "runtime.json")
+        from .v4_evidence import environment_identity
         if resume:
-            from .v4_evidence import environment_identity
             if environment_identity(previous_env) != environment_identity(environment):
                 raise ReferenceMismatch("reference_environment_differs")
             state["stages"] = previous_stages
@@ -178,13 +178,13 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
             resolved["quality_rows"] = [{k: row[k] for k in fields if k in row} for row in data]
         if cfg.get("monitor_validation"):
             check = read(cfg["monitor_validation"])
-            resolved["monitoring_validation"] = check
+            resolved["monitoring_validation"] = public_monitoring(check, environment_identity(environment))
         state["resolved_sha256"] = immutable(directory / "resolved_run.json", resolved)
         write(directory / "status.json", state)
         for name in sources:
             target = directory / "sources" / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
+            shutil.copyfile(source_path(name), target)
         for name in ("baseline", "candidate"):
             spec = cfg.get(name, {})
             adapter = spec.get("adapter")

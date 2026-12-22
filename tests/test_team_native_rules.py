@@ -60,17 +60,18 @@ def test_all_native_plans(name, rules):
     assert not value["rules"]["source"]["integration_gpu_verified"]
 
 
-def test_noop_plan_does_not_start_eval(tmp_path):
+def test_noop_plan_has_only_baseline_and_rejects_reference(tmp_path):
     from u1_benchmark.cli_integration import evaluate
 
     value = plan("open", batch_sizes_by_bucket={b: [2] for b in ("B1", "B2", "B3", "B4")})
     assert value["status"] == "no_applicable_rules"
-    assert "rules" not in execution(value, "candidate")["variant"]["execution"]
-    with pytest.raises(ValueError, match="No applicable"):
-        validate_plan(value)
+    assert "rules" not in execution(value, "baseline")["variant"]["execution"]
+    assert "candidate" not in validate_plan(value)
+    with pytest.raises(ValueError, match="No candidate"):
+        execution(value, "candidate")
     runner = Mock()
-    with pytest.raises(ValueError, match="applicable"):
-        evaluate(value, tmp_path / "not-created", runner=runner)
+    with pytest.raises(ValueError, match="baseline-ref"):
+        evaluate(value, tmp_path / "not-created", baseline_ref="unused", runner=runner)
     runner.assert_not_called()
     assert not (tmp_path / "not-created").exists()
 

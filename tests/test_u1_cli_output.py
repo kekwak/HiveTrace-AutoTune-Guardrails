@@ -7,6 +7,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -215,7 +216,7 @@ def test_quality_coverage_denominator_and_slices_without_predictions():
 def test_cli_eval_progress_stdout_debug_and_quiet(monkeypatch, tmp_path, capsys, debug, quiet):
     full = {"status": "below_target", "complete": True, "worker_evidence": ["technical"]}
 
-    def evaluate(*args):
+    def evaluate(*args, **kwargs):
         cli_events.stage("load", variant="candidate", bucket="B1", batch_size=16)
         cli_events.stage("warmup")
         return deepcopy(full)
@@ -321,12 +322,18 @@ def test_worker_failure_has_no_private_exception_in_output(monkeypatch):
     assert "PRIVATE" not in output.getvalue()
 
 
-def test_archive_view_keeps_original_source_not_extraction_directory():
-    source = EVIDENCE / "protectai-eval.zip"
-    full = json.loads((EVIDENCE / "protectai-validation.report.json").read_text())
+def test_archive_view_keeps_original_source_not_extraction_directory(tmp_path):
+    source = tmp_path / "eval.zip"
+    full = {"status": "reference_pass", "complete": True, "cells": {}}
+    with ZipFile(source, "w") as archive:
+        archive.writestr("report.json", json.dumps(full))
+        archive.writestr(
+            "requested_plan.json",
+            json.dumps({"config": {"baseline": {"weights": {"repo": "test/model"}}}}),
+        )
     view = u1_bridge.display_report(full, source)
     assert view["details"]["report.json"] == {"archive": str(source), "member": "report.json"}
-    assert view["model"].startswith("protectai/")
+    assert view["model"] == "test/model"
     assert "u1-reference-" not in json.dumps(view)
 
 
@@ -499,6 +506,12 @@ def test_worker_exception_takes_precedence_over_transport_eof():
     ],
 )
 def test_evaluate_subprocess_early_exit_and_timeout(monkeypatch, tmp_path, behavior, expected):
+    monkeypatch.setattr(
+        "guardrail_tuner.model_env.resolve_environment", lambda config, **kwargs: config
+    )
+    monkeypatch.setattr(
+        "guardrail_tuner.standard_data.prepare_data", lambda config, **kwargs: config
+    )
     monkeypatch.setattr(u1_bridge, "read_document", lambda _: {})
     monkeypatch.setattr(
         u1_bridge, "validate_plan", lambda _: {"environment": "fake", "timeout_seconds": 0.1}

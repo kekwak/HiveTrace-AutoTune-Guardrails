@@ -26,8 +26,18 @@ def report(directory, *, save=True):
         "stages": state["stages"],
         "requested_config_sha256": state["requested_config_sha256"],
     }
+    # CLI --quality is a separate paired report added after the speed ZIP.
+    # Older native runs can lack a stage list, so also check the requested inputs.
+    requested = root / "requested_plan.json"
+    native_quality = (root / "quality/resolved_run.json").is_file() or any(
+        stage["name"] == "quality" for stage in state["stages"]
+    )
+    if requested.is_file():
+        native_quality |= bool(read(requested).get("config", {}).get("quality_data"))
     for name in ("baseline", "candidate", "quality"):
         target = root / name
+        if name == "quality" and not native_quality and requested.is_file():
+            continue
         if (target / "status.json").is_file():
             result[name] = build(target, save=False)
     candidate = result.get("candidate", {})
@@ -52,6 +62,32 @@ def report(directory, *, save=True):
         ):
             if candidate.get("result_version") == 6 and key in candidate:
                 result[key] = deepcopy(candidate[key])
+    elif result.get("baseline") and state.get("baseline_only"):
+        baseline = result["baseline"]
+        result.update(
+            baseline_only=True,
+            comparison_design="baseline_only",
+            **{
+                key: deepcopy(baseline[key])
+                for key in (
+                    "status",
+                    "complete",
+                    "cells",
+                    "speed_status",
+                    "memory_status",
+                    "result_version",
+                    "acceptance_version",
+                    "coverage",
+                    "excluded_cells",
+                )
+                if key in baseline
+            },
+        )
+        # The native baseline report includes self-agreement diagnostics. Retain
+        # those in the nested evidence, not as an optimization comparison.
+        for cell in result.get("cells", {}).values():
+            for key in ("verdicts", "verdict_status", "faster"):
+                cell.pop(key, None)
     result["rule_evidence"] = []
     for path in sorted(root.glob("*/jobs/*/result.json")):
         saved = read(path)
@@ -85,12 +121,12 @@ def report(directory, *, save=True):
             }
         )
     quality = result.get("quality", {}).get("quality", {})
-    if result.get("quality") and not result["quality"].get("complete"):
+    if (native_quality or "quality" in result) and not result.get("quality", {}).get("complete"):
         result.update(complete=False)
         if result.get("result_version") != 6 or result["status"] not in ("rejected", "partial_oom"):
             result["status"] = "incomplete"
     result["quality_evaluated"] = quality.get("quality_evaluated", False)
-    if quality:
+    if quality.get("quality_by_batch_size") and not result.get("baseline_only"):
         result["team_quality"] = team_quality(root / "quality", quality)
     if state["status"] in ("failed", "timeout", "interrupted"):
         result.update(status=state["status"], complete=False, error_type=state.get("error_type"))
@@ -100,18 +136,22 @@ def report(directory, *, save=True):
             "# CLI evaluation",
             "",
             "Status: " + result["status"],
-            "Comparison: unpaired reference; no independent replication.",
+            "Comparison: baseline only; no candidate."
+            if result.get("baseline_only")
+            else "Comparison: unpaired reference; no independent replication.",
             "Quality evaluated: " + str(result["quality_evaluated"]),
             "",
-            "Cell | Status | Baseline p95 ms | Candidate p95 ms",
-            "--- | --- | --- | ---",
+            "Cell | Status | Baseline p95 ms"
+            if result.get("baseline_only")
+            else "Cell | Status | Baseline p95 ms | Candidate p95 ms",
+            "--- | --- | ---" if result.get("baseline_only") else "--- | --- | --- | ---",
         ]
         for key, value in result.get("cells", {}).items():
             p95 = value.get("p95", {})
-            lines.append(
-                f"{key} | {value['status']} | {p95.get('baseline_ms', '-')} | "
-                f"{p95.get('candidate_ms', '-')}"
-            )
+            line = f"{key} | {value['status']} | {p95.get('baseline_ms', '-')}"
+            if not result.get("baseline_only"):
+                line += f" | {p95.get('candidate_ms', '-')}"
+            lines.append(line)
         (root / "report.md").write_text("\n".join(lines) + "\n")
     return result
 
@@ -170,23 +210,45 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     from .v4_evidence import immutable
     from .v4_runner import run
 
-    if document.get("status") in ("no_applicable_rules", "needs_inference_contract"):
+    baseline_only = document.get("status") == "no_applicable_rules"
+    if document.get("status") == "needs_inference_contract":
         raise ValueError("Evaluation requires an applicable native optimization plan")
+    if baseline_only:
+        from guardrail_tuner.u1_bridge import validate_plan
+
+        # Validate the original declaration and candidate before discarding it.
+        # A status edit alone must never turn a comparison into a baseline run.
+        cfg = validate_plan(document)
+        if "candidate" in cfg:
+            raise ValueError("A no_applicable_rules plan cannot contain an optimization")
+        if baseline_ref is not None:
+            raise ValueError("Baseline-only evaluation does not accept baseline-ref")
+    else:
+        cfg = deepcopy(document["config"])
     runner = runner or run
     root = Path(output).resolve()
     check_archive_target(root)
-    root.mkdir(parents=True, exist_ok=False)
-    cfg = deepcopy(document["config"])
     cfg.pop("baseline_ref", None)
     cfg["pilot"] = False
+    public = public_config(cfg)
+    root.mkdir(parents=True, exist_ok=False)
+    # Retain the exact launch contract even if the outer worker is killed mid-run.
+    private = root / ".private"
+    private.mkdir(mode=0o700)
+    write(private / "evaluated_plan.json", document)
+    external_reference = baseline_ref is not None
     state = {
         "status": "running",
-        "baseline_reused": bool(baseline_ref),
+        "baseline_reused": False,
         "stages": [],
         "requested_config_sha256": digest(cfg),
     }
+    if baseline_only:
+        state["baseline_only"] = True
     write(root / "status.json", state)
-    immutable(root / "requested_plan.json", {**document, "config": public_config(cfg)})
+    # The local plan is executable and may contain user annotations and secrets.
+    # Archive the measurement config, not arbitrary caller-supplied plan metadata.
+    immutable(root / "requested_plan.json", {"plan_version": 2, "config": public})
     deadline = time.monotonic() + cfg["timeout_seconds"]
 
     def stage(name, config):
@@ -196,7 +258,24 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             raise TimeoutError("Evaluation deadline exhausted")
         config["timeout_seconds"] = remaining
         value = runner(validate_config(config), root / name)
-        state["stages"].append({"name": name, "status": value["status"]})
+        if name == "candidate" and external_reference:
+            evidence = value.get("reference_compatibility")
+            state["baseline_reused"] = (
+                isinstance(evidence, dict) and evidence.get("status") == "compatible"
+            )
+        record = {"name": name, "status": value["status"]}
+        state["stages"].append(record)
+        if value.get("archive_status") == "failed":
+            # A failed status write can leave successful measurements on disk.
+            # The runner's return value is authoritative for packaging failures.
+            record["archive_status"] = "failed"
+            state.update(
+                status=value["status"]
+                if value["status"] in ("timeout", "interrupted")
+                else "failed",
+                error_type=value.get("error_type") or value.get("archive_error_type", "OSError"),
+            )
+            raise OSError("Stage archive unavailable")
         write(root / "status.json", state)
         return value
 
@@ -211,8 +290,9 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             ):
                 raise ValueError("Baseline did not complete; candidate was not started")
             baseline_ref = root / "baseline"
-        candidate = {**cfg, "mode": "search", "baseline_ref": str(baseline_ref)}
-        stage("candidate", candidate)
+        if not baseline_only:
+            candidate = {**cfg, "mode": "search", "baseline_ref": str(baseline_ref)}
+            stage("candidate", candidate)
         if cfg.get("quality_data"):
             quality = {**cfg, "mode": "quality"}
             quality.pop("data", None)
@@ -220,14 +300,15 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
         state["status"] = "completed"
     except BaseException as error:
         cli_events.failure(error)
-        state.update(
-            status="timeout"
-            if isinstance(error, TimeoutError)
-            else "interrupted"
-            if isinstance(error, KeyboardInterrupt)
-            else "failed",
-            error_type=type(error).__name__,
-        )
+        if state["status"] == "running":
+            state.update(
+                status="timeout"
+                if isinstance(error, TimeoutError)
+                else "interrupted"
+                if isinstance(error, KeyboardInterrupt)
+                else "failed",
+                error_type=type(error).__name__,
+            )
     finally:
         write(root / "status.json", state)
         try:
@@ -237,8 +318,6 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             cli_events.failure(error)
             result = {**state, "report_error_type": type(error).__name__, "complete": False}
             write(root / "report.json", result)
-        private = root / ".private"
-        private.mkdir(mode=0o700, exist_ok=True)
         evaluation = {
             "verdict_status": result.get("verdict_status", "incomplete"),
             "status": result["status"],
@@ -253,7 +332,13 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             },
         )
         cli_events.stage("archive")
-        finish_archive(root, state, root / "status.json")
+        if not finish_archive(root, state, root / "status.json"):
+            # finish_archive's status write is best effort. Do not re-read a stale
+            # success after an I/O failure: persist the failure or fail the worker.
+            write(root / "status.json", state)
+            result = report(root)
+            evaluation["status"] = result["status"]
+            write(private / "evaluated_plan.json", {**document, "evaluation": evaluation})
     return result
 
 

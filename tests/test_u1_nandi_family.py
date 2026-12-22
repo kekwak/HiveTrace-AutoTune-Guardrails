@@ -136,14 +136,17 @@ class NandiContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 nandi.validate(broken)
 
-    def test_preset_full_buckets_reserve_and_explicit_not_ready(self):
+    def test_preset_full_buckets_reserve_and_verified_manifest(self):
         cfg = json.loads((ROOT / 'configs/v4/nandi.json').read_text())
         self.assertEqual(cfg['buckets'], {'B1': {'min': 1, 'max': 512},
                                          'B2': {'min': 513, 'max': 1024}})
         self.assertEqual(set(cfg['batch_sizes_by_bucket']), {'B1', 'B2'})
         self.assertEqual(cfg['environment'], '/workspace/u1-six-nandi-env')
         self.assertEqual(cfg['data']['path'], 'data/speed/six-models-v4')
-        self.assertIn('NOT_READY', cfg['data']['manifest_sha256'])
+        catalog = json.loads((ROOT / 'configs/standard_data.json').read_text())
+        snapshot = catalog['snapshots'][catalog['presets']['nandi']]
+        self.assertRegex(cfg['data']['manifest_sha256'], r'^[0-9a-f]{64}$')
+        self.assertEqual(cfg['data']['manifest_sha256'], snapshot['manifest_sha256'])
         self.assertEqual(nandi.LIMIT + nandi.MAX_NEW_TOKENS, nandi.CONTEXT)
 
     def test_strict_json_preserves_all_native_fields_in_canonical_label(self):

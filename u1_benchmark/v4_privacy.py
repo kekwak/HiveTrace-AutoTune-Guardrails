@@ -1,16 +1,107 @@
 """Public identities for configurable prompts; executable settings stay private."""
+import re
 from copy import deepcopy
 
 from .core import digest
 from .messages import payload, private_strings
+from .quality import validate_mapping
 
 PROMPT_KEYS = {"text", "system_prompt", "prompt", "cue", "guideline", "response_guideline",
                "instructions", "criteria", "api_key", "token", "password", "secret"}
 RESPONSE_KEYS = {"label", "scores", "score_type", "category", "generated_tokens",
                  "p_safe", "p_unsafe", "logit_margin", "public_confidence"}
 
+# External adapters own the contents of these dictionaries. Public reports only
+# need the contract fields below and equality of the remaining settings.
+EXTERNAL_FIELDS = {
+    "preparation": ("limit",),
+    "scoring": (),
+    "execution": ("runtime", "dtype"),
+    "quantization": ("baseline_identity",),
+}
+SETTINGS_HASH = "private_settings_sha256"
+
+
+def _public_field(section, field, value):
+    if field == "baseline_identity":
+        return section == "quantization" and isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
+    return field in EXTERNAL_FIELDS[section]
+
+
+def external_section(name, settings, *, archived=False):
+    if not isinstance(settings, dict):
+        raise ValueError("External adapter settings must be objects")
+    public = {key: value for key, value in settings.items() if _public_field(name, key, value)}
+    opaque = {key: value for key, value in settings.items() if key not in public}
+    if (archived and set(opaque) == {SETTINGS_HASH} and isinstance(opaque[SETTINGS_HASH], str)
+            and re.fullmatch("[0-9a-f]{64}", opaque[SETTINGS_HASH])):
+        return settings
+    if opaque:
+        public[SETTINGS_HASH] = digest(opaque)
+    return public
+
+
+def public_external(spec, *, archived=False):
+    if not isinstance(spec.get("adapter"), dict):
+        return spec
+    return {key: external_section(key, value, archived=archived) if key in EXTERNAL_FIELDS else value
+            for key, value in spec.items()}
+
+
+def public_monitoring(value, environment):
+    """Keep only inputs to the offline monitoring check, never the supplied JSON."""
+    if not isinstance(value, dict):
+        return None
+    statuses = ("passed", "failed", "unvalidated")
+    inventory = value.get("source_inventory_sha256")
+    result = {
+        "status": value.get("status") if value.get("status") in statuses else "unknown",
+        "source_inventory_sha256": inventory if isinstance(inventory, str) and re.fullmatch(
+            "[0-9a-f]{64}", inventory) else None,
+        "environment": environment if value.get("environment") == environment else None,
+        "monitor_method": environment.get("monitor_method") if value.get("monitor_method")
+                          == environment.get("monitor_method") else None,
+        "checks": {},
+    }
+    checks = value.get("checks")
+    if not isinstance(checks, dict) or set(checks) != {"gliner", "open"}:
+        return result
+    for name, check in checks.items():
+        if not isinstance(check, dict):
+            continue
+        saved = {"status": check.get("status") if check.get("status") in statuses else "unknown"}
+        if "memory_available" in check:
+            saved["memory_available"] = check["memory_available"] is True
+        for metric in ("p50", "p95"):
+            measurement = check.get(metric)
+            if not isinstance(measurement, dict):
+                continue
+            interval = measurement.get("ratio_interval_95")
+            if (isinstance(interval, list) and len(interval) == 2 and
+                    all(type(v) in (int, float) and 0 < v < float("inf") for v in interval)):
+                saved[metric] = {"ratio_interval_95": interval}
+        result["checks"][name] = saved
+    return result
+
+
+def validate_public_metadata(config):
+    for name in ("data", "quality_data"):
+        if name not in config:
+            continue
+        ref = config[name]
+        if (not isinstance(ref, dict) or not isinstance(ref.get("path"), str) or not ref["path"].strip()
+                or not isinstance(ref.get("manifest_sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", ref["manifest_sha256"])):
+            raise ValueError("Expected data reference with path and manifest_sha256")
+    for name in ("monitor_validation", "environment"):
+        if name in config and (not isinstance(config[name], str) or not config[name].strip()):
+            raise ValueError(f"Expected {name} path")
+    if "label_mapping" in config or "quality_data" in config:
+        validate_mapping([], config.get("label_mapping"))
+
 
 def public_config(config):
+    validate_public_metadata(config)
     def visit(value, hidden=False):
         if isinstance(value, dict):
             return {k: visit(v, hidden or k in PROMPT_KEYS) for k, v in value.items()}
@@ -19,10 +110,20 @@ def public_config(config):
         if hidden and isinstance(value, str):
             return "[private-sha256:" + digest(value) + "]"
         return deepcopy(value)
-    result = deepcopy(config)
-    for name in ("baseline", "candidate"):
-        if name in result:
-            result[name] = visit(result[name])
+    # Labels are data, not configuration keys: "prompt" can be a legitimate class.
+    result = {k: visit(v, k in PROMPT_KEYS) for k, v in config.items()
+              if k not in ("data", "quality_data", "label_mapping")}
+    for side in ("baseline", "candidate"):
+        spec = result.get(side)
+        if isinstance(spec, dict):
+            result[side] = public_external(spec)
+    if "label_mapping" in config:
+        result["label_mapping"] = deepcopy(config["label_mapping"])
+    for name in ("data", "quality_data"):
+        if name not in config:
+            continue
+        ref = config[name]
+        result[name] = {"path": ref["path"], "manifest_sha256": ref["manifest_sha256"]}
     return result
 
 
@@ -31,13 +132,27 @@ def private_values(rows, config=None):
 
     def visit(value, hidden=False):
         if isinstance(value, dict):
+            external = isinstance(value.get("adapter"), dict)
             for key, item in value.items():
-                visit(item, hidden or key in PROMPT_KEYS)
+                if external and key in EXTERNAL_FIELDS and isinstance(item, dict):
+                    for field, setting in item.items():
+                        # Native response labels are part of the public task.
+                        if key == "scoring" and field == "labels" and isinstance(setting, list):
+                            continue
+                        if key == "execution" and field == "attention" and setting == item.get("runtime"):
+                            continue
+                        if not _public_field(key, field, setting):
+                            visit(setting, True)
+                else:
+                    visit(item, hidden or key in PROMPT_KEYS)
         elif isinstance(value, list):
             for item in value:
                 visit(item, hidden)
         elif hidden and isinstance(value, str) and value:
             values.add(value)
+    if config and "label_mapping" in config:
+        validate_mapping([], config["label_mapping"])
+        config = {k: v for k, v in config.items() if k != "label_mapping"}
     visit(config or {})
     return sorted(values, key=len, reverse=True)
 

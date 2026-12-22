@@ -151,9 +151,15 @@ def frozen_config(cfg, variant_identities=None):
                 "invalid_frozen_bounds")
     if "candidate" in cfg:
         a, b = cfg["baseline"], cfg["candidate"]
-        keys = ("tokenizer", "sdk_assets", "template", "preparation")
+        from .v4_privacy import external_section
+        keys = ("tokenizer", "sdk_assets", "template")
+        # A built-in and an external adapter may share the exact same contract.
+        # Compare both in the public form without altering the frozen variants.
         require({k: a[k] for k in keys if k in a} == {k: b[k] for k in keys if k in b}
-                and a["scoring"] == b["scoring"],
+                and all(a[k] == b[k] or (
+                    external_section(k, a[k], archived=isinstance(a["adapter"], dict))
+                    == external_section(k, b[k], archived=isinstance(b["adapter"], dict))
+                ) for k in ("preparation", "scoring")),
                 "frozen_preparation_mismatch")
         if cfg["comparison"] == "engineering":
             require(a["weights"] == b["weights"] and a["execution"]["dtype"] == b["execution"]["dtype"],
