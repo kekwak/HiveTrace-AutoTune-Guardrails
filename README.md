@@ -10,7 +10,8 @@ Guardrail Tuner подбирает оптимизации для guardrail-мо�
 ## Основной сценарий
 
 После [установки wheel](docs/cli-guide.md#установка) доступны две равнозначные команды:
-`gt` и `guardrail-tuner`. Клон репозитория не нужен. Для разработки из клона выполните
+`gt` и `guardrail-tuner`. Для HTTP API установите пакет с extra `serve`.
+Клон репозитория не нужен. Для разработки из клона выполните
 `uv sync --locked --extra serve --extra quality` и активируйте `.venv`.
 
 **1. Получить план.** CLI (Python 3.10+) читает метаданные без весов и GPU.
@@ -49,7 +50,7 @@ gt run --config runs/protectai/.private/evaluated_plan.json --variant baseline -
 gt serve --config runs/protectai/.private/evaluated_plan.json --variant baseline
 ```
 
-Для `serve` установите extra `serve`. [HTTP API и примеры запросов](docs/u1_handoff.md#chat-completions-api).
+[HTTP API и примеры запросов](docs/u1_handoff.md#chat-completions-api).
 Храните `.private` локально: исполняемый снимок не входит в публичный ZIP.
 [Переход с execution v1](docs/cli-guide.md#миграция-с-execution-v1).
 
@@ -61,7 +62,11 @@ gt serve --config runs/protectai/.private/evaluated_plan.json --variant baseline
 - Конфиги измерителя: schema 4. Результаты v6: фиксированная сетка, до 1% смен вердиктов в каждой ячейке и отсутствие нестабильных повторов. Для совместимых полных baseline v4/v5 миграция не нужна.
 - Подтверждённый OOM baseline ограничивает покрытие, а не меняет размер батча. `partial_oom` не означает успех на всей сетке. [Подключение моделей, lock и диагностика](docs/u1_handoff.md#диагностика-одной-ячейки).
 - [Прерванный baseline v6](docs/u1_handoff.md#продолжение-baseline) можно продолжить с первой незавершённой ячейки. До завершения он не подходит для `--baseline-ref`.
-- Новый CLI-план имеет `plan_version=2`; это не изменение версии протокола измерений.
+- Исполняемый CLI-план имеет `plan_version=2`; это не версия протокола измерений.
+- Guardrail Tuner применяет CUDA Graphs (`u1`) только при `batch=1` вместе с `u4`.
+  В [PR #24](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/pull/24) изменили
+  управление памятью. [Замеры 15 декабря](results/u1_handoff/2026-12-15-v6/README.md)
+  предшествуют исправлению и не показывают, поместятся ли те же формы после него.
 - Публичный CLI: только `inspect`, `plan`, `eval`, `report`, `run`, `serve`.
 - `datasets`, `benchmark`, `optimize`, `tune-model`, `check-generation`, `compare-app`
   и экспортированный CPU-classifier удалены; скрытых aliases нет.

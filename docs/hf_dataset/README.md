@@ -43,7 +43,7 @@ configs:
 
 Декодеры: HaloGuard1-Gen-0.8B, HiveTraceGuard-Pro, OpenGuardrails-Text-4B-0124, ShieldGemma-2b.
 Энкодеры: GLiNER Guard Omni, KoalaAI/Text-Moderation, Laya English, Llama Prompt Guard 2 22M.
-Ревизии и ограничения закреплены в [contracts.json](contracts.json).
+Ревизии и ограничения закреплены в [contracts.json](https://huggingface.co/datasets/vXofi/guardrails-speed-en-ru/blob/49c2c0b069290c29d45c9c42e41cac4bea344649/contracts.json).
 Для Llama явно выбрано публичное зеркало `hipocap/Llama-Prompt-Guard-2-22M`;
 тождество оригиналу Meta и историческому запуску коллеги не установлено.
 
@@ -51,7 +51,7 @@ configs:
 Никакого padding ради бакета, скрытой усечки или переписывания текста под модель.
 Распределение не равномерное: из-за длинных политик декодеров B1 содержит короткие
 пользовательские тексты. Например, у Llama выбранные полные входы имеют **13–89 токенов**.
-Это не проверка всего encoder-диапазона до 512. Распределения: [REPORT.md](REPORT.md).
+Это не проверка всего encoder-диапазона до 512. Распределения: [REPORT.md](https://huggingface.co/datasets/vXofi/guardrails-speed-en-ru/blob/49c2c0b069290c29d45c9c42e41cac4bea344649/REPORT.md).
 
 В каждом бакете: 150 Wikipedia EN + 150 Wikipedia RU + 50 synthetic EN + 50 synthetic RU.
 Между бакетами нет повторов. Не следует сравнивать latency разных моделей как сравнение
