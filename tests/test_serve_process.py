@@ -66,8 +66,6 @@ class Runtime:
             hang()
         if inputs == ["slow"]:
             time.sleep(7)
-        if inputs == ["large"]:
-            return [{"text": "a" * (4 * 1024 * 1024 + 1)}]
         if isinstance(inputs[0], list):
             return [{"label": "OK"}]
         return [{"label": "OK", "logits": [1.0, 0.0]} for _ in inputs]
@@ -93,9 +91,6 @@ def load(config):
 _SITECUSTOMIZE = (
     _RUNTIME
     + """
-import guardrail_tuner.exported_classifier as exported
-exported.ExportedClassifier = load
-
 if os.environ["GT_PROCESS_MODE"] == "no_threads":
     import threading
     start = threading.Thread.start
@@ -108,18 +103,7 @@ if os.environ["GT_PROCESS_MODE"] == "no_threads":
 )
 
 
-def _v2_config(fixture, family):
-    if family == "export":
-        return {
-            "version": 2,
-            "batch_size": 1,
-            "variant": {
-                "adapter": "exported_sequence_classification",
-                "weights": {"path": "model"},
-                "tokenizer": {"path": "model"},
-                "execution": {"runtime": "pytorch", "device": "cpu"},
-            },
-        }
+def _v2_config(fixture):
     # Replace only the locked interpreter with a CPU fixture speaking native JSONL.
     interpreter = fixture / "venv/bin/python"
     interpreter.parent.mkdir(parents=True)
@@ -246,13 +230,12 @@ def _serve(
     load_timeout=5,
     mode="normal",
     warmup=None,
-    family="native",
 ):
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     (fixture / "sitecustomize.py").write_text(_SITECUSTOMIZE)
     config = tmp_path / "plan.json"
-    config.write_text(json.dumps({"execution": _v2_config(fixture, family)}))
+    config.write_text(json.dumps({"execution": _v2_config(fixture)}))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -314,17 +297,9 @@ def _serve(
             process.wait(timeout=5)
 
 
-@pytest.mark.parametrize(
-    "family,mode",
-    [
-        ("export", "normal"),
-        ("native", "normal"),
-        ("export", "no_threads"),
-        ("native", "no_threads"),
-    ],
-)
-def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, family, mode):
-    with _serve(tmp_path, warmup="warmup", family=family, mode=mode) as server:
+@pytest.mark.parametrize("mode", ["normal", "no_threads"])
+def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, mode):
+    with _serve(tmp_path, warmup="warmup", mode=mode) as server:
         server.wait_for(server.ready)
         assert json.loads(server.request("/readyz")[1])["rules"]["applied"] == ["c8"]
         assert server.request("/livez")[0] == 200
@@ -375,7 +350,7 @@ def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, 
 
 @pytest.mark.parametrize("path", ["/infer", "/v1/chat/completions"])
 def test_native_slow_upload_never_dispatches_and_worker_recovers(tmp_path, path):
-    with _serve(tmp_path, family="native", http_timeout=0.75) as server:
+    with _serve(tmp_path, http_timeout=0.75) as server:
         server.wait_for(server.ready)
         model = json.loads(server.request("/v1/models")[1])["data"][0]["id"]
         with socket.create_connection(("127.0.0.1", server.port), timeout=4) as upload:
@@ -394,7 +369,7 @@ def test_native_slow_upload_never_dispatches_and_worker_recovers(tmp_path, path)
 
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions", "/classify"])
 def test_api_timeout_drains_shared_infer_queue_and_reaps_worker(tmp_path, path):
-    with _serve(tmp_path, family="native") as server:
+    with _serve(tmp_path) as server:
         server.wait_for(server.ready)
         model = json.loads(server.request("/v1/models")[1])["data"][0]["id"]
         body = {
@@ -423,22 +398,8 @@ def test_api_timeout_drains_shared_infer_queue_and_reaps_worker(tmp_path, path):
         assert sum(e["kind"] == "predict" for e in server.events()) == 1
 
 
-def test_packaged_worker_keeps_large_outputs(tmp_path):
-    with _serve(tmp_path, family="export") as server:
-        server.wait_for(server.ready)
-        status, body = server.request("/infer", ["large"])
-        assert status == 200
-        assert len(json.loads(body)["outputs"][0]["text"]) > 4 * 1024 * 1024
-        server.assert_single_load()
-        deadline = time.monotonic() + 10
-        server.process.terminate()
-        server.process.wait(timeout=10)
-        server.assert_children_stopped(deadline)
-
-
-@pytest.mark.parametrize("family", ["native", "export"])
-def test_idle_worker_exit_is_visible_on_probes(tmp_path, family):
-    with _serve(tmp_path, mode="idle_child", family=family) as server:
+def test_idle_worker_exit_is_visible_on_probes(tmp_path):
+    with _serve(tmp_path, mode="idle_child") as server:
         server.wait_for(server.ready)
         server.wait_event("descendant")
         loaded = next(event for event in server.events() if event["kind"] == "load")
@@ -457,9 +418,8 @@ def test_idle_worker_exit_is_visible_on_probes(tmp_path, family):
         server.assert_children_stopped(deadline)
 
 
-@pytest.mark.parametrize("family", ["native", "export"])
-def test_sigterm_drains_only_dispatched_request(tmp_path, family):
-    with _serve(tmp_path, http_timeout=30, inference_timeout=30, family=family) as server:
+def test_sigterm_drains_only_dispatched_request(tmp_path):
+    with _serve(tmp_path, http_timeout=30, inference_timeout=30) as server:
         server.wait_for(server.ready)
         with ThreadPoolExecutor(max_workers=2) as clients:
             active = clients.submit(server.request, "/infer", ["slow"])
@@ -477,9 +437,8 @@ def test_sigterm_drains_only_dispatched_request(tmp_path, family):
         assert [e["inputs"] for e in server.events() if e["kind"] == "predict"] == [["slow"]]
 
 
-@pytest.mark.parametrize("family", ["native", "export"])
-def test_second_interrupt_ends_drain_and_reaps_hung_worker(tmp_path, family):
-    with _serve(tmp_path, http_timeout=60, inference_timeout=60, family=family) as server:
+def test_second_interrupt_ends_drain_and_reaps_hung_worker(tmp_path):
+    with _serve(tmp_path, http_timeout=60, inference_timeout=60) as server:
         server.wait_for(server.ready)
         with ThreadPoolExecutor(max_workers=2) as clients:
             active = clients.submit(server.request, "/infer", ["hang"])
@@ -501,9 +460,8 @@ def test_second_interrupt_ends_drain_and_reaps_hung_worker(tmp_path, family):
 
 
 @pytest.mark.parametrize("sigterm", [False, True])
-@pytest.mark.parametrize("family", ["native", "export"])
-def test_shutdown_rejects_unfinished_upload_and_preserves_fatal_deadline(tmp_path, sigterm, family):
-    with _serve(tmp_path, http_timeout=60, inference_timeout=2, family=family) as server:
+def test_shutdown_rejects_unfinished_upload_and_preserves_fatal_deadline(tmp_path, sigterm):
+    with _serve(tmp_path, http_timeout=60, inference_timeout=2) as server:
         server.wait_for(server.ready)
         with socket.create_connection(("127.0.0.1", server.port), timeout=10) as upload:
             upload.sendall(
@@ -527,11 +485,8 @@ def test_shutdown_rejects_unfinished_upload_and_preserves_fatal_deadline(tmp_pat
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
-@pytest.mark.parametrize("family", ["native", "export"])
-def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(
-    tmp_path, disconnect, family
-):
-    with _serve(tmp_path, http_timeout=1.5, inference_timeout=3, family=family) as server:
+def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(tmp_path, disconnect):
+    with _serve(tmp_path, http_timeout=1.5, inference_timeout=3) as server:
         server.wait_for(server.ready)
         if disconnect:
             connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
@@ -558,12 +513,9 @@ def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(
         server.assert_children_stopped(deadline)
 
 
-@pytest.mark.parametrize("family", ["export", "native"])
 @pytest.mark.parametrize("mode,warmup", [("load_hang", None), ("normal", "hang")])
-def test_serve_startup_deadline_includes_loading_and_warmup(tmp_path, mode, warmup, family):
-    with _serve(
-        tmp_path, mode=mode, warmup=warmup, load_timeout=2, family=family, inference_timeout=30
-    ) as server:
+def test_serve_startup_deadline_includes_loading_and_warmup(tmp_path, mode, warmup):
+    with _serve(tmp_path, mode=mode, warmup=warmup, load_timeout=2, inference_timeout=30) as server:
         server.wait_event("descendant")
         loaded = next(event["at"] for event in server.events() if event["kind"] == "load")
         assert not server.ready()
@@ -575,10 +527,9 @@ def test_serve_startup_deadline_includes_loading_and_warmup(tmp_path, mode, warm
         assert predictions == ([] if mode == "load_hang" else [["hang"]])
 
 
-@pytest.mark.parametrize("family", ["export", "native"])
 @pytest.mark.parametrize("mode,warmup", [("load_hang", None), ("normal", "hang")])
-def test_sigterm_interrupts_startup(tmp_path, mode, warmup, family):
-    with _serve(tmp_path, mode=mode, warmup=warmup, load_timeout=600, family=family) as server:
+def test_sigterm_interrupts_startup(tmp_path, mode, warmup):
+    with _serve(tmp_path, mode=mode, warmup=warmup, load_timeout=600) as server:
         server.wait_event("descendant")
         assert not server.ready()
         deadline = time.monotonic() + 10

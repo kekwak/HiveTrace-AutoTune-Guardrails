@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(ROOT))
 
 
 def main():
@@ -33,6 +33,9 @@ def main():
             TRITON_CACHE_DIR=str(Path(cache) / "triton"),
             CUDA_CACHE_PATH=str(Path(cache) / "cuda"),
         )
+        from u1_benchmark.core import load_cli
+
+        load_cli()
         from u1_benchmark.cli_integration import evaluate, infer_session
 
         if args.command == "eval":

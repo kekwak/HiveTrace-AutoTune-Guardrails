@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from copy import deepcopy
@@ -110,75 +111,55 @@ def test_contract_required_without_guessing_or_writing(tmp_path, kind, monkeypat
     assert "--config" in captured.err and not output.exists()
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        "modified",
-        "staged",
-        "rename",
-        "assume-unchanged",
-        "skip-worktree",
-        "replace",
-    ],
-)
-def test_implicit_contract_uses_only_committed_bytes(tmp_path, monkeypatch, change):
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-        monkeypatch.delenv(name, raising=False)
+def _copy_presets(root):
+    shutil.copytree(ROOT / "configs/v4", root / "configs/v4")
+    return root / "configs/v4/protectai.json"
 
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
 
-    git("init", "--template=")
-    folder = tmp_path / "configs/v4"
-    folder.mkdir(parents=True)
-    original = folder / "preset.json"
-    source = PRESETS["protectai"]
-    original.write_text(json.dumps(source, indent=2))
-    (folder / "link.json").symlink_to("preset.json")
+@pytest.mark.parametrize("change", ["modified", "invalid_json", "missing", "symlink"])
+def test_implicit_contract_rejects_damaged_pinned_files(tmp_path, monkeypatch, change):
+    original = _copy_presets(tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: pytest.fail("unexpected Git"))
+    if change == "modified":
+        modified = deepcopy(PRESETS["protectai"])
+        modified["baseline"]["weights"]["repo"] = "local/other"
+        original.write_text(json.dumps(modified))
+    elif change == "invalid_json":
+        original.write_text("invalid JSON")
+    elif change == "missing":
+        original.unlink()
+    else:
+        copy = tmp_path / "copy.json"
+        copy.write_bytes(original.read_bytes())
+        original.unlink()
+        original.symlink_to(copy)
+    with pytest.raises(u1_bridge.PresetUnavailable):
+        u1_bridge._preset_documents(tmp_path)
+    with pytest.raises(u1_bridge.PresetUnavailable):
+        u1_bridge.resolve_preset(
+            tmp_path, PRESETS["protectai"]["baseline"]["weights"]["repo"], None
+        )
+
+
+def test_implicit_contract_ignores_unlisted_files(tmp_path, monkeypatch):
+    original = _copy_presets(tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: pytest.fail("unexpected Git"))
+    expected = {
+        tmp_path / path.relative_to(ROOT): raw
+        for path, raw in u1_bridge._preset_documents(ROOT).items()
+    }
+    folder = original.parent
+    (folder / "unlisted.json").write_text("invalid JSON")
+    (folder / "duplicate.json").write_bytes(original.read_bytes())
+    (folder / "link.json").symlink_to(original)
     (folder / "nested").mkdir()
-    (folder / "nested/copy.json").write_text(json.dumps(source))
-    git("add", "configs")
-    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "preset")
-    name = "configs/v4/preset.json"
-    if change == "rename":
-        git("mv", name, "configs/v4/renamed.json")
-    elif change in {"assume-unchanged", "skip-worktree"}:
-        git("update-index", "--" + change, name)
-    modified = deepcopy(source)
-    modified["baseline"]["weights"]["repo"] = "local/other"
-    original.write_text(json.dumps(modified))
-    (folder / "untracked.json").write_text("invalid JSON")
-    if change == "staged":
-        git("add", name)
-    elif change == "replace":
-        git("replace", git("rev-parse", "HEAD:" + name), git("hash-object", "-w", name))
-    assert u1_bridge._preset_documents(tmp_path) == {original: source}
+    (folder / "nested/copy.json").write_bytes(original.read_bytes())
+    assert u1_bridge._preset_documents(tmp_path) == expected
+    source = PRESETS["protectai"]
     assert u1_bridge.resolve_preset(tmp_path, source["baseline"]["weights"]["repo"], None) == (
         original,
         source,
     )
-    with pytest.raises(u1_bridge.PresetUnavailable, match="No matching"):
-        u1_bridge.resolve_preset(tmp_path, "local/other", None)
-
-
-@pytest.mark.parametrize(
-    "batch",
-    [
-        b"",
-        b"other blob 2\n{}\n",
-        b"abc tree 2\n{}\n",
-        b"abc blob 5\n{}\n",
-        b"abc blob 2\n{}",
-        b"abc blob 2\n{}\nextra",
-    ],
-)
-def test_damaged_git_response_does_not_fall_back(tmp_path, monkeypatch, batch):
-    results = iter([b"100644 blob abc\tpreset.json\0", batch])
-    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: next(results))
-    with pytest.raises(u1_bridge.PresetUnavailable):
-        u1_bridge._preset_documents(tmp_path)
 
 
 @pytest.mark.parametrize("preset", ["protectai", "laya"])
@@ -227,7 +208,7 @@ def test_explicit_config_does_not_need_git(tmp_path, monkeypatch, capsys):
 def test_revision_checks_weights_not_backbone(monkeypatch):
     from huggingface_hub import HfApi
 
-    root = u1_bridge.checkout()
+    root = u1_bridge.runtime_root()
     path = root / "configs/v4/lunaris.json"
     raw = PRESETS["lunaris"]
     spec = raw["baseline"]
@@ -307,6 +288,10 @@ def test_sdk_dependency_and_chained_errors(monkeypatch, capsys, tmp_path, missin
 
 @pytest.mark.parametrize("debug", [False, True])
 def test_run_outputs_metadata_only_in_debug(tmp_path, monkeypatch, capsys, debug):
+    from guardrail_tuner import model_env
+
+    monkeypatch.setattr(model_env, "resolve_environment", lambda config, **kwargs: config)
+    monkeypatch.setattr(cli, "resolve_environment", model_env.resolve_environment)
     version = 2
     metadata = {"metadata": {"runtime": "native"}, "quality_evaluated": False}
     plan_path = tmp_path / "plan.json"

@@ -23,22 +23,34 @@ jobs:
         with:
           version: "0.9.10"
       - name: Install dependencies
-        run: uv sync --locked --extra hub --extra datasets --extra inference --extra inference-cpu --extra serve
+        run: uv sync --locked --extra serve --extra quality
       - name: Lint and format
+        env:
+          LINT_PATHS: >-
+            src tests/test_cli.py tests/test_eval_quality_cli.py
+            tests/test_new_modes.py tests/test_quality.py tests/test_u1_cli_integration.py
+            tests/test_u1_cli_output.py tests/test_u1_chat_api.py tests/test_serving.py
+            tests/test_serve_process.py tests/test_model_env.py tests/test_standard_data.py
+            tests/test_archive_compatibility.py tests/test_baseline_only_reports.py tests/test_u1_chat_sdk.py
+            tests/test_team_chat_native.py tests/fixtures/chat_external_adapter.py tests/fixtures/wheel
+            tests/wheel_smoke.py tools/u1_cli_worker.py tools/model_env_worker.py
+            tools/prepare_standard_data.py u1_benchmark/cli_integration.py u1_benchmark/cli_events.py
+            u1_benchmark/team_rules.py
         run: |
-          uv run --locked --no-sync ruff check src tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_u1_chat_api.py tests/test_u1_chat_sdk.py tests/test_team_chat_native.py tests/fixtures/chat_external_adapter.py tests/test_serving.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/cli_events.py u1_benchmark/team_rules.py
-          uv run --locked --no-sync ruff format --check src tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_u1_chat_api.py tests/test_u1_chat_sdk.py tests/test_team_chat_native.py tests/fixtures/chat_external_adapter.py tests/test_serving.py tests/test_export_execution.py tools/u1_cli_worker.py u1_benchmark/cli_integration.py u1_benchmark/cli_events.py u1_benchmark/team_rules.py
+          uv run --locked --no-sync ruff check $LINT_PATHS
+          uv run --locked --no-sync ruff format --check $LINT_PATHS
       - name: Type check
         run: uv run --locked --no-sync mypy
       - name: Test
         env:
           PYTHONPATH: src:.:tests
         run: >-
-          uv run --locked --no-sync pytest
-          tests/test_application_workload.py tests/test_benchmark.py tests/test_cli.py
-          tests/test_datasets.py tests/test_generation.py tests/test_manifest.py
-          tests/test_new_modes.py tests/test_optimize.py tests/test_quality.py
-          tests/test_rules.py tests/test_workload.py tests/test_u1_cli_integration.py tests/test_u1_cli_output.py tests/test_u1_chat_api.py tests/test_serving.py tests/test_serve_process.py tests/test_export_execution.py
+          uv run --locked --no-sync pytest -m "not model_runtime"
+          tests/test_cli.py tests/test_eval_quality_cli.py tests/test_new_modes.py
+          tests/test_quality.py tests/test_u1_cli_integration.py tests/test_u1_cli_output.py
+          tests/test_u1_chat_api.py tests/test_serving.py tests/test_serve_process.py
+          tests/test_model_env.py tests/test_standard_data.py tests/test_archive_compatibility.py
+          tests/test_baseline_only_reports.py
       - name: OpenAI SDK integration (isolated development environment)
         env:
           PYTHONPATH: src:.:tests
@@ -52,32 +64,11 @@ jobs:
       - name: Test wheel installation
         run: |
           uv venv /tmp/guardrail-wheel-env --python "${{ matrix.python }}"
-          uv pip install --python /tmp/guardrail-wheel-env/bin/python /tmp/guardrail-dist/*.whl
+          wheels=(/tmp/guardrail-dist/*.whl)
+          uv pip install --python /tmp/guardrail-wheel-env/bin/python \
+            "guardrail-tuner[serve,quality] @ file://${wheels[0]}"
           cd /tmp
-          /tmp/guardrail-wheel-env/bin/guardrail-tuner --help
-          /tmp/guardrail-wheel-env/bin/gt plan --help
-          /tmp/guardrail-wheel-env/bin/python - <<'PY'
-          import json
-          import subprocess
-          import sys
-          from pathlib import Path
-          from guardrail_tuner.u1_bridge import execution
-
-          variant = {
-              "adapter": "exported_sequence_classification",
-              "weights": {"path": "weights"},
-              "tokenizer": {"path": "weights"},
-              "execution": {"runtime": "pytorch", "device": "cpu"},
-          }
-          doc = {"execution": {"version": 2, "batch_size": 1, "variant": variant}}
-          selected = execution(doc, "candidate", Path.cwd())
-          assert selected["variant"]["weights"]["path"] == str(Path.cwd() / "weights")
-          result = subprocess.run(
-              [sys.executable, "-m", "guardrail_tuner.cli", "plan", "org/model"],
-              capture_output=True, text=True,
-          )
-          assert result.returncode == 1 and json.loads(result.stdout)["code"] == "checkout_required"
-          PY
+          env -u PYTHONPATH /tmp/guardrail-wheel-env/bin/python "$GITHUB_WORKSPACE/tests/wheel_smoke.py"
 
   u1-cpu:
     runs-on: ubuntu-latest
@@ -92,11 +83,11 @@ jobs:
           uv pip install --python .venv-u1/bin/python pip==25.3
           uv pip install --python .venv-u1/bin/python torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
           uv pip install --python .venv-u1/bin/python transformers==5.20.1 gliner2==2.1.0 gliclass==0.1.22 laya==0.3.20 pytest==9.0.2 nbformat==5.11.1 psutil==7.2.2
-          uv pip install --python .venv-u1/bin/python '.[serve]' httpx==0.28.1
+          uv pip install --python .venv-u1/bin/python '.[serve,quality]' httpx==0.28.1 openai==2.8.1
       - name: U1 CPU tests (no weights, no CUDA)
         env:
           PYTHONPATH: src:.:tests
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
           USE_HUB_KERNELS: "NO"
-        run: .venv-u1/bin/python -m pytest -q -rs tests/test_u1* tests/test_d3* tests/test_speed* tests/test_team* tests/test_diagnostics_v6.py tests/test_rule_boundary_v6.py tests/test_env_lock.py tests/test_verdict_policy.py
+        run: .venv-u1/bin/python -m pytest -q -rs tests

@@ -988,11 +988,20 @@ class RealReportRunnerTests(Fixture):
 
     def test_inline_prompt_stays_private_but_adapter_receives_full_config(self):
         cfg = self.cfg("smoke", pilot=False)
+        credential = "PRIVATE-EXTERNAL-SETTING-4830"
+        cfg["baseline"]["execution"]["hf_token"] = credential
+        self.adapter_hook = lambda a: a.metadata["backend_proof"].update(
+            annotation=a.spec["execution"]["hf_token"])
+        monitor = self.root / "monitor.json"
+        write(monitor, {"status": "passed", "annotation": PRIVATE_PROMPT})
+        cfg["monitor_validation"] = str(monitor)
         cfg["baseline"]["template"] = {"text": PRIVATE_PROMPT}
         target, summary = self.run_real(cfg, "private-prompt-smoke", input_rows())
         self.assertEqual(summary["status"], "preflight_passed", summary["errors"])
         self.assertEqual(len(self.adapters), 1)
         self.assertEqual(self.adapters[0].spec["template"], {"text": PRIVATE_PROMPT})
+        self.assertEqual(self.adapters[0].spec["execution"]["hf_token"], credential)
+        self.assertNotIn(credential, self.archive_text(target))
         resolved = read(target / "resolved_run.json")
         full = read(target / ".private/config.json")
         self.assertEqual(full["baseline"]["template"]["text"], PRIVATE_PROMPT)

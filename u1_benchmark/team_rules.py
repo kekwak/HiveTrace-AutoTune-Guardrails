@@ -2,12 +2,11 @@
 
 import inspect
 import re
-import sys
 from copy import deepcopy
 from functools import wraps
 from types import SimpleNamespace
 
-from .core import ROOT, digest
+from .core import digest
 from .rule_capabilities import CAPABILITIES, capability, contract_exclusions, scope
 
 RULES = tuple(dict.fromkeys(r for cap in CAPABILITIES.values() for r in cap.rules))
@@ -43,11 +42,9 @@ def split_rules(spec):
 def rules_module():
     import importlib
 
-    path = ROOT / "src"
-    if not (path / "guardrail_tuner/rules.py").is_file():
-        raise ValueError("Team rules require the integrated repository checkout")
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
+    from .core import load_cli
+
+    load_cli()
     return importlib.import_module("guardrail_tuner.rules")
 
 

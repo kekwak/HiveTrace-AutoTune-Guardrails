@@ -230,8 +230,9 @@ def test_nandi_plan_declares_c12_but_excludes_it_by_v6_evidence(tmp_path, monkey
     scope = plan["rules"]["applicability"]
     assert (scope["adapter"], scope["target"]) == ("nandi_generation", "cached_generation")
     assert all(not cell["eligible"] for cell in scope["cells"].values())
-    with pytest.raises(ValueError, match="No applicable rules"):
-        u1_bridge.validate_plan(plan)
+    assert u1_bridge.validate_plan(plan)["mode"] == "baseline"
+    with pytest.raises(ValueError, match="No candidate"):
+        u1_bridge.execution(plan, "candidate")
 
 
 def test_saved_nandi_c12_plan_allows_only_the_original_baseline(monkeypatch):

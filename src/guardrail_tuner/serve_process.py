@@ -2,12 +2,10 @@
 
 import asyncio
 import queue
-import sys
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from pathlib import Path
 from typing import Any
 
 from .jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded
@@ -91,33 +89,3 @@ class WorkerControl:
             self._thread.join(timeout=1)
         finally:
             self._stopped.set_result(None)
-
-
-class LocalInference:
-    """Serve a v1 model or an exported v2 classifier in the current Python environment."""
-
-    def __init__(self, config: dict[str, Any], control: WorkerControl) -> None:
-        # Local models previously returned their full outputs without the native 4 MiB cap.
-        # Resolve the same installation as the parent, not a package in the caller's cwd.
-        worker = Path(__file__).resolve().with_name("serve_worker.py")
-        self.runner = PersistentJSONLRunner(
-            [sys.executable, str(worker)],
-            timeout=0,
-            response_limit=None,
-        )
-        control.attach(self.runner)
-        ready = self.runner.run({"operation": "load", "config": config})
-        if ready.get("status") != "ready":
-            raise ValueError("Model initialization failed")
-        self.rules = ready.get("rules")
-
-    def predict(self, inputs: list[Any]) -> list[Any]:
-        result = self.runner.run({"operation": "predict", "inputs": inputs})
-        outputs = result.get("outputs")
-        if result.get("status") != "passed" or not isinstance(outputs, list):
-            raise ValueError("Invalid inference response")
-        self.rules = result.get("rules")
-        return outputs
-
-    def rule_report(self) -> Any:
-        return self.rules

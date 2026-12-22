@@ -1,6 +1,6 @@
-"""Checkout-only orchestration; model runtimes stay in their pinned environments."""
+"""Native orchestration; model runtimes stay in their pinned environments."""
 
-import importlib
+import hashlib
 import json
 import os
 import re
@@ -11,18 +11,15 @@ import tempfile
 import threading
 import zipfile
 from copy import deepcopy
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from .chat_api import ChatAPI, InputRejected
 from .jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded, drain_diagnostics
-from .serve_process import LocalInference, WorkerControl
+from .resources import UsageError, module
+from .resources import root as runtime_root
+from .serve_process import WorkerControl
 from .serving import serve_http
-
-
-class CheckoutRequired(ValueError):
-    pass
 
 
 class PinnedEnvironmentMissing(ValueError):
@@ -31,22 +28,6 @@ class PinnedEnvironmentMissing(ValueError):
 
 class BaselineUnavailable(ValueError):
     """A standalone execution has no separate baseline to select."""
-
-
-def checkout() -> Path:
-    root = Path(__file__).resolve().parents[2]
-    if not (root / "tools/benchmark.py").is_file() or not (root / "u1_benchmark").is_dir():
-        raise CheckoutRequired(
-            "U1 commands require a repository checkout; use its documented entry point"
-        )
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    return root
-
-
-def module(name: str) -> Any:
-    checkout()
-    return importlib.import_module("u1_benchmark." + name)
 
 
 def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
@@ -94,11 +75,18 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
         config["buckets"],
     )
     if proposal is None:
+        proposal = {
+            "rules": [],
+            "skipped": {},
+            "warnings": ["No rule capability for this adapter."],
+        }
+    if not proposal["rules"]:
         return {
             "plan_version": 2,
-            "status": "needs_inference_contract",
-            "missing": ["team_rule_capabilities"],
+            "status": "no_applicable_rules",
             "config": config,
+            "rules": proposal,
+            "quality_evaluated": False,
         }
     candidate = deepcopy(config["baseline"])
     candidate["execution"]["rules"] = proposal["rules"]
@@ -110,7 +98,7 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     checked["mode"] = "search"
     return {
         "plan_version": 2,
-        "status": "unverified" if proposal["rules"] else "no_applicable_rules",
+        "status": "unverified",
         "config": checked,
         "rules": proposal,
         "comparison_design": "unpaired_reference",
@@ -126,37 +114,50 @@ def validate_plan(
     if document.get("plan_version") != 2 or not isinstance(document.get("config"), dict):
         raise ValueError("eval requires a version 2 plan from plan --config")
     if document.get("status") == "needs_inference_contract":
-        raise ValueError("Complete the native inference contract before eval")
-    if execution_variant is None and document.get("status") == "no_applicable_rules":
-        raise ValueError("No applicable rules; eval would compare unchanged configurations")
+        raise UsageError("Complete the native inference contract before eval")
     config = deepcopy(document["config"])
-    candidate = config.get("candidate")
-    if not isinstance(candidate, dict):
-        raise ValueError("Plan must contain a complete candidate")
     config.pop("baseline_ref", None)
-    config["mode"] = "smoke"
-    config["pilot"] = False
-    # Historical Nandi plans predate the C12 exclusion. Check their original
-    # scope below, but never validate the retired rule as executable for baseline.
-    runtime = candidate.get("execution", {})
-    if not isinstance(runtime, dict):
-        raise ValueError("Invalid candidate execution")
-    saved_rules = runtime.get("rules", [])
-    if (
-        execution_variant == "baseline"
-        and candidate.get("adapter") == "nandi_generation"
-        and runtime.get("runtime") == "eager"
-        and saved_rules == ["c12"]
-    ):
-        runtime.pop("rules")
+    config.update(mode="smoke", pilot=False)
+    candidate = config.get("candidate")
+    baseline_only = document.get("status") == "no_applicable_rules"
+    proposal = document.get("rules", {})
+    if not isinstance(proposal, dict):
+        raise ValueError("Invalid rule declaration")
+    saved_rules = []
+    if candidate is not None:
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("execution"), dict):
+            raise ValueError("Invalid candidate execution")
+        module("v4_config").variant(candidate)
+        saved_rules = candidate["execution"].get("rules", [])
+        if not isinstance(saved_rules, list) or not all(isinstance(r, str) for r in saved_rules):
+            raise ValueError("Invalid candidate rules")
+    elif not baseline_only:
+        raise ValueError("Plan must contain a complete candidate")
+    if proposal.get("rules", []) != saved_rules:
+        raise ValueError("Saved rules differ from candidate execution")
+    if baseline_only:
+        # Early v2 plans encoded an empty proposal as a duplicate of baseline.
+        if saved_rules or proposal.get("rules") != []:
+            raise ValueError("Baseline-only plan cannot declare optimizations")
+        if candidate is not None:
+            candidate["execution"].pop("rules", None)
+            if candidate != config["baseline"]:
+                raise ValueError("Baseline-only plan contains a distinct candidate")
+        if execution_variant == "candidate":
+            raise BaselineUnavailable("No candidate. Use --variant baseline.")
+        config["mode"] = "baseline"
+    if baseline_only or execution_variant == "baseline":
+        config.pop("candidate", None)
     checked = module("v4_config").validate_config(config)
-    declared = document.get("rules", {}).get("applicability")
+    declared = proposal.get("applicability")
     if declared is not None:
         caps = module("rule_capabilities")
-        spec = checked["candidate"]
+        spec = candidate if candidate is not None else checked["baseline"]
         cap = caps.capability(spec["adapter"])
         if (
-            cap is None
+            not isinstance(declared, dict)
+            or not isinstance(declared.get("cells"), dict)
+            or cap is None
             or declared.get("adapter") != spec["adapter"]
             or declared.get("target") != cap.target
         ):
@@ -171,7 +172,8 @@ def validate_plan(
         for key, cell in declared.get("cells", {}).items():
             bucket, size = key.rsplit("x", 1)
             if (
-                bucket not in checked["buckets"]
+                not isinstance(cell, dict)
+                or bucket not in checked["buckets"]
                 or int(size) not in checked["batch_sizes_by_bucket"][bucket]
             ):
                 raise ValueError("Saved rule scope differs from configured grid")
@@ -183,12 +185,10 @@ def validate_plan(
             )
             if active != cell["eligible"]:
                 raise ValueError("Saved rule scope differs from requested rules")
-    if execution_variant == "baseline":
-        del checked["candidate"]
     return checked
 
 
-def read_document(path: str) -> dict[str, Any]:
+def read_document(path: str | Path) -> dict[str, Any]:
     return _parse_document(Path(path).expanduser().read_text(encoding="utf-8"))
 
 
@@ -204,43 +204,18 @@ class PresetUnavailable(ValueError):
 
 
 def _preset_documents(root: Path) -> dict[Path, dict[str, Any]]:
-    """Read committed regular JSON files from one tree, never from the working copy."""
-    git = ["git", "--git-dir=.git", "--no-replace-objects"]
-    entries = []
-    try:
-        tree = subprocess.check_output(
-            [*git, "ls-tree", "-z", "HEAD:configs/v4"], cwd=root, stderr=subprocess.DEVNULL
-        )
-        for record in tree.split(b"\0"):
-            if not record:
-                continue
-            info, name = record.split(b"\t", 1)
-            mode, kind, oid = info.split()
-            if mode in (b"100644", b"100755") and kind == b"blob" and name.endswith(b".json"):
-                entries.append((root / "configs/v4" / os.fsdecode(name), oid))
-        # Read the exact object IDs even if HEAD changes after ls-tree.
-        blobs = subprocess.check_output(
-            [*git, "cat-file", "--batch"],
-            input=b"".join(oid + b"\n" for _, oid in entries),
-            cwd=root,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise PresetUnavailable("Automatic preset selection requires a Git checkout") from exc
-
-    stream = BytesIO(blobs)
+    """Read only files listed and pinned by this release, without consulting Git."""
+    pins = read_document(Path(__file__).with_name("presets.json"))
+    folder = root / "configs/v4"
     documents = {}
-    for path, oid in entries:
-        header = stream.readline().split()
-        if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
-            raise PresetUnavailable("Invalid Git preset object")
-        size = int(header[2])
-        content = stream.read(size)
-        if len(content) != size or stream.read(1) != b"\n":
-            raise PresetUnavailable("Incomplete Git preset object")
-        documents[path] = _parse_document(content.decode("utf-8"))
-    if stream.read(1):
-        raise PresetUnavailable("Unexpected Git preset data")
+    for name, checksum in pins.items():
+        path = folder / name
+        if path.parent != folder or not path.is_file() or path.is_symlink():
+            raise PresetUnavailable("Missing or invalid preset file")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != checksum:
+            raise PresetUnavailable("Preset checksum mismatch")
+        documents[path] = _parse_document(raw.decode("utf-8"))
     return documents
 
 
@@ -337,23 +312,7 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
     if type(result.get("batch_size")) is not int or result["batch_size"] < 1:
         raise ValueError("Execution batch_size must be positive")
     if result.get("variant", {}).get("adapter") == "exported_sequence_classification":
-        if result.get("comparison", "engineering") not in {
-            "engineering",
-            "parameter",
-            "quantization",
-        }:
-            raise ValueError("Unknown comparison class")
-        if result["variant"]["execution"].get("rules"):
-            raise ValueError("Exported classifiers execute the saved artifact without native rules")
-        if base is None:
-            raise ValueError("Artifact document location is required")
-        for field in ("weights", "tokenizer"):
-            source = result["variant"][field]
-            path = (base / source["path"]).resolve()
-            if not path.is_relative_to(base.resolve()):
-                raise ValueError("Export artifact must stay inside its output directory")
-            source["path"] = str(path)
-        return result
+        raise ValueError("Exported classifiers are no longer supported")
     module("v4_config").validate_rule_comparison(
         result["variant"], result.get("comparison", "engineering")
     )
@@ -439,16 +398,50 @@ def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]
     return report_summary(report_view(report, artifacts=artifacts, identity=identity))
 
 
-def evaluate(path: str, output: str, baseline_ref: str | None) -> dict[str, Any]:
+def evaluation_destination(output: str, *, quality_only: bool = False) -> Path:
+    destination = Path(output).expanduser().resolve()
+    if destination.exists():
+        raise UsageError("Output directory already exists")
+    if any(parent.exists() and not parent.is_dir() for parent in destination.parents):
+        raise UsageError("Output parent is not a directory")
+    if not quality_only:
+        module("process").check_archive_target(destination)
+    return destination
+
+
+def evaluate(
+    path: str | dict[str, Any], output: str, baseline_ref: str | None, setup: bool = False
+) -> dict[str, Any]:
     events = module("cli_events")
     events.stage("environment")
-    document = read_document(path)
+    document = deepcopy(path) if isinstance(path, dict) else read_document(path)
     cfg = validate_plan(document)
-    root = checkout()
-    destination = Path(output).expanduser().resolve()
-    module("process").check_archive_target(destination)
-    if destination.exists():
-        raise ValueError("Output directory already exists")
+    destination = evaluation_destination(output)
+    from .model_env import resolve_environment
+    from .standard_data import prepare_data
+
+    if document.get("status") == "no_applicable_rules" and baseline_ref is not None:
+        raise UsageError("No candidate to compare. Omit --baseline-ref to measure baseline only.")
+    if not baseline_ref and document.get("status") == "no_applicable_rules":
+        print(
+            "guardrail-tuner: no applicable optimizations; measuring baseline only.",
+            file=sys.stderr,
+        )
+    cfg = resolve_environment(cfg, setup=setup)
+    cfg = prepare_data(cfg)
+    cfg["mode"] = "search" if "candidate" in cfg else "baseline"
+    # Pass the validated snapshot to the isolated interpreter, never re-read the caller's file.
+    with tempfile.TemporaryDirectory(prefix="gt-plan-") as tmp:
+        snapshot = Path(tmp) / "plan.json"
+        write_document(snapshot, {**document, "config": cfg})
+        return _evaluate_worker(snapshot, destination, baseline_ref, cfg)
+
+
+def _evaluate_worker(
+    path: Path, destination: Path, baseline_ref: str | None, cfg: dict[str, Any]
+) -> dict[str, Any]:
+    events = module("cli_events")
+    root = runtime_root()
     command = [
         _python(cfg["environment"]),
         str(root / "tools/u1_cli_worker.py"),
@@ -511,7 +504,12 @@ def evaluate(path: str, output: str, baseline_ref: str | None) -> dict[str, Any]
         raise events.NativeFailure(
             events.error_record(code="worker_exit", phase="unknown", returncode=process.returncode)
         )
-    return read_document(str(report))
+    result = read_document(report)
+    if process.returncode and result.get("complete"):
+        raise events.NativeFailure(
+            events.error_record(code="worker_exit", phase="unknown", returncode=process.returncode)
+        )
+    return result
 
 
 class NativeInference:
@@ -526,7 +524,7 @@ class NativeInference:
             self.runner = PersistentJSONLRunner(
                 [
                     _python(config["environment"]),
-                    str(checkout() / "tools/u1_cli_worker.py"),
+                    str(runtime_root() / "tools/u1_cli_worker.py"),
                     "infer",
                     "--config",
                     str(path),
@@ -637,17 +635,15 @@ def serve_native(
     warmup_text: str | None = None,
 ) -> None:
     spec = config["variant"]
-    chat = None
-    if spec["adapter"] != "exported_sequence_classification":
-        chat = ChatAPI(
-            model_id=spec.get("weights", {}).get("repo", "guardrail"),
-            messages=module("messages").messages,
-            response=module("contracts").validate_response,
-        )
+    chat = ChatAPI(
+        model_id=spec.get("weights", {}).get("repo", "guardrail"),
+        messages=module("messages").messages,
+        response=module("contracts").validate_response,
+    )
     serve_http(
         lambda control: load_native(config, control),
         port,
-        allow_messages=chat is not None,
+        allow_messages=True,
         chat=chat,
         host=host,
         queue_size=queue_size,
@@ -659,10 +655,4 @@ def serve_native(
 
 
 def load_native(config: dict[str, Any], control: WorkerControl | None = None) -> Any:
-    if config["variant"]["adapter"] == "exported_sequence_classification":
-        if control is not None:
-            return LocalInference(config, control)
-        from .exported_classifier import ExportedClassifier
-
-        return ExportedClassifier(config)
     return NativeInference(config, control)

@@ -741,6 +741,55 @@ class V4ReportTests(unittest.TestCase):
         path.write_text(path.read_text() + " ")
         self.assertIn("reference_file_hash_mismatch", build(search.root, save=False)["errors"])
 
+    def test_legacy_private_settings_removed_only_from_verified_reference_copy(self):
+        from u1_benchmark.v4_evidence import copy_reference, read_reference, check_reference, ReferenceMismatch
+        from u1_benchmark.v4_privacy import public_config
+        base = Archive(self.root / "base")
+        original = base.cfg["baseline"]
+        original["adapter"] = {"module": "/missing/adapter.py", "source_sha256": digest("adapter"), "dependencies": {}}
+        original["execution"]["hf_token"] = "LEGACY_PRIVATE_SENTINEL"
+        base.mutate(base.worker("preflight"), lambda v: v["metadata"].update(
+            backend_proof={"annotation": "echo LEGACY_PRIVATE_SENTINEL"}))
+        base.resolved["monitoring_validation"]["checks"]["open"]["note"] = "LEGACY_PRIVATE_SENTINEL"
+        base.refreeze()
+        base.state["status"] = build(base.root)["status"]
+        write(base.root / "status.json", base.state)
+        before = sha(base.root / "resolved_run.json")
+        ref = read_reference(base.root)
+        search = Archive(self.root / "search", "search", pilot=True)
+        search.cfg["baseline"] = deepcopy(original)
+        search.resolved["config"] = public_config(search.cfg)
+        search.refreeze()
+        args = ref, {"test": "source"}, base.resolved["input_indices"]
+        check_reference(search.cfg, *args)
+        search.cfg["baseline"]["execution"]["hf_token"] += "-different"
+        with self.assertRaises(ReferenceMismatch):
+            check_reference(search.cfg, *args)
+        copy_reference(ref, search.root)
+        self.assertEqual(before, sha(base.root / "resolved_run.json"))
+        self.assertNotIn("LEGACY_PRIVATE_SENTINEL", json.dumps(ref["files"]))
+        result = build(search.root, save=False)
+        self.assertEqual(result["status"], "pilot_complete", result["errors"])
+
+    def test_monitor_projection_does_not_promote_invalid_checks(self):
+        from u1_benchmark.v4_privacy import public_monitoring
+        from u1_benchmark.v4_report import _monitoring
+        snapshot = Archive(self.root).resolved
+        value = snapshot["monitoring_validation"]
+        value["checks"]["gliner"]["p50"]["note"] = "PRIVATE_SENTINEL"
+        for problem in ("valid", "memory", "extra", "interval"):
+            raw = deepcopy(value)
+            if problem == "memory":
+                raw["checks"]["gliner"]["memory_available"] = "PRIVATE_SENTINEL"
+            if problem == "extra":
+                raw["checks"]["unexpected"] = "PRIVATE_SENTINEL"
+            if problem == "interval":
+                raw["checks"]["open"]["p95"]["ratio_interval_95"] = [1, "PRIVATE_SENTINEL"]
+            public = public_monitoring(raw, environment_identity(snapshot["environment"]))
+            self.assertNotIn("PRIVATE_SENTINEL", json.dumps(public))
+            self.assertEqual(_monitoring({**snapshot, "monitoring_validation": public}) == "passed",
+                             problem == "valid")
+
     def test_real_reference_copy_and_pilot_reuse(self):
         from u1_benchmark.v4_evidence import copy_reference, read_reference
         baseline = Archive(self.root / "base")

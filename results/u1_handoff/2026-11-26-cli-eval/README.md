@@ -110,15 +110,15 @@ SDK отклонил его в preflight (`OfflineModeIsEnabled`), до изме
 
 ## Артефакты
 
-- [Полный архив ProtectAI](protectai-eval.zip), включая reference-evidence.
+- [Полный архив ProtectAI](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/60093f4350c4ffc055786aa89c63c9a36c1ad85d/results/u1_handoff/2026-11-26-cli-eval/protectai-eval.zip), включая reference-evidence.
 - [Offline JSON-отчёт](protectai-validation.report.json), включая память и подготовку по worker.
 - [CRC/SHA256, сверка отчёта и компактные числа](protectai-validation.json).
-- [Полный повтор AccuKnox](accuknox-repeat-eval.zip),
+- [Полный повтор AccuKnox](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/60093f4350c4ffc055786aa89c63c9a36c1ad85d/results/u1_handoff/2026-11-26-cli-eval/accuknox-repeat-eval.zip),
   [offline-отчёт](accuknox-repeat-validation.report.json),
   [проверка целостности](accuknox-repeat-validation.json),
   [время и неизменённый хеш плана](accuknox-repeat-status.json).
 - Первая завершённая попытка AccuKnox с оговоркой:
-  [архив](accuknox-eval.zip), [отчёт](accuknox-validation.report.json),
+  [архив](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/60093f4350c4ffc055786aa89c63c9a36c1ad85d/results/u1_handoff/2026-11-26-cli-eval/accuknox-eval.zip), [отчёт](accuknox-validation.report.json),
   [проверка](accuknox-validation.json).
 - [Диагностика неудачной offline-mode попытки](accuknox-offline-failed-validation.json).
   Её полный архив сохранён локально, не дублируется здесь.

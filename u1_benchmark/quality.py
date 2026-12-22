@@ -32,11 +32,14 @@ def agreement(baseline, candidate):
 def validate_mapping(rows, mapping):
     if not isinstance(mapping, dict) or set(mapping) - {"targets", "verdicts", "labels", "positive_label"}:
         raise ValueError("Explicit targets/verdicts mapping required")
-    labels = mapping["labels"]
-    if len(labels) < 2 or len(set(labels)) != len(labels) or any(not isinstance(x, str) or not x for x in labels):
+    labels = mapping.get("labels")
+    if (not isinstance(labels, list) or len(labels) < 2
+            or any(not isinstance(x, str) or not x for x in labels) or len(set(labels)) != len(labels)):
         raise ValueError("Invalid quality label universe")
     for kind in ("targets", "verdicts"):
-        if not isinstance(mapping[kind], dict) or not mapping[kind] or not set(mapping[kind].values()) <= set(labels):
+        table = mapping.get(kind)
+        if (not isinstance(table, dict) or not table
+                or any(not isinstance(k, str) or not k or v not in labels for k, v in table.items())):
             raise ValueError("Invalid label mapping")
     if not {r["target"] for r in rows} <= mapping["targets"].keys():
         raise ValueError("Unmapped dataset target")

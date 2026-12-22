@@ -5,6 +5,30 @@ import random
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CLI_PACKAGE = ROOT.parent if ROOT.name == "_runtime" else ROOT / "src/guardrail_tuner"
+
+
+def load_cli():
+    """Expose only the matching CLI package to workers, not the host site-packages."""
+    import importlib.util
+    import sys
+
+    name = "guardrail_tuner"
+    source = CLI_PACKAGE / "__init__.py"
+    if name in sys.modules:
+        if Path(sys.modules[name].__file__).resolve() != source:
+            raise RuntimeError("Unexpected guardrail_tuner installation")
+        return
+    spec = importlib.util.spec_from_file_location(name, source)
+    if spec is None or spec.loader is None:
+        raise ImportError("Missing CLI package")
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[name] = package
+    try:
+        spec.loader.exec_module(package)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
 DATASET = "vXofi/guardrails-speed-en-ru"
 REVISION = "49c2c0b069290c29d45c9c42e41cac4bea344649"
 MANIFEST_SHA = "6c0f94e66162a6fa6e4e84074431a79bf65dd7861234e4892c23cb515e96c4dd"

@@ -1,28 +1,17 @@
 [build-system]
-requires = ["uv_build>=0.9.10,<0.10"]
-build-backend = "uv_build"
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
 
 [project]
 name = "guardrail-tuner"
 version = "0.1.0"
-description = "Inspect guardrail models and plan inference runtime checks"
+description = "Plan, evaluate and serve native guardrail models"
+dependencies = ["huggingface-hub>=0.26", "packaging>=24"]
 requires-python = ">=3.10"
 
 [project.optional-dependencies]
 serve = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
-hub = ["huggingface-hub>=0.26"]
-datasets = ["datasets>=3.0", "huggingface-hub>=0.26"]
-inference = ["datasets>=3.0", "huggingface-hub>=0.26", "torch>=2.5,<2.9; python_version < '3.11'", "torch>=2.5; python_version >= '3.11'", "transformers>=4.50,<5", "optimum-onnx>=0.0.3,<1", "onnx>=1.16", "pyyaml>=6"]
-inference-cpu = [
-    "torch>=2.5,<2.9; sys_platform == 'linux' and python_version < '3.11'",
-    "torch>=2.5; sys_platform == 'linux' and python_version >= '3.11'",
-    "onnxruntime>=1.21,<1.24; python_version < '3.11'",
-    "onnxruntime>=1.21; python_version >= '3.11'",
-]
-inference-cuda = [
-    "onnxruntime-gpu>=1.21,<1.24; python_version < '3.11'",
-    "onnxruntime-gpu>=1.21; python_version >= '3.11'",
-]
+quality = ["pyarrow>=15"]
 
 [project.scripts]
 guardrail-tuner = "guardrail_tuner.cli:main"
@@ -58,19 +47,30 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-
-[tool.uv]
-conflicts = [[{ extra = "inference-cpu" }, { extra = "inference-cuda" }]]
+markers = ["model_runtime: exercises native tensor operations in the separate CPU job"]
 
 [[tool.mypy.overrides]]
 module = ["numpy", "numpy.*"]
 follow_imports = "skip"
 follow_imports_for_stubs = true
 
-[tool.uv.sources]
-torch = [{ index = "pytorch-cpu", extra = "inference-cpu", marker = "sys_platform == 'linux'" }]
+# Keep the measurement package private, with the same relative paths used in a checkout.
+[tool.hatch.build]
+dev-mode-dirs = ["src"]
+include = [
+    "/src/guardrail_tuner/*.py", "/src/guardrail_tuner/presets.json",
+    "/u1_benchmark/*.py", "/speed_dataset/*.py", "/speed_dataset/contracts.json",
+    "/experiments/*.py", "/followup/*.py", "/configs/v4/*.json", "/configs/standard_data.json",
+    "/env/*.lock.json", "/env/*.lock.txt",
+    "/tools/model_env_worker.py", "/tools/benchmark.py", "/tools/check_v4_monitoring.py", "/tools/u1_cli_worker.py",
+]
 
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
+[tool.hatch.build.targets.wheel.sources]
+"src" = ""
+"u1_benchmark" = "guardrail_tuner/_runtime/u1_benchmark"
+"speed_dataset" = "guardrail_tuner/_runtime/speed_dataset"
+"experiments" = "guardrail_tuner/_runtime/experiments"
+"followup" = "guardrail_tuner/_runtime/followup"
+"tools" = "guardrail_tuner/_runtime/tools"
+"configs" = "guardrail_tuner/_runtime/configs"
+"env" = "guardrail_tuner/_runtime/env"

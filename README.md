@@ -16,32 +16,42 @@
 
 ![Историческая демонстрация plan и run на трёх моделях; прежний v1-сценарий больше не поддерживается](docs/assets/cli-demo.gif)
 
-[CPU-сервинг через Docker Compose и Helm](deploy/README.md)
-
 ## Основной сценарий
 
-Из клона репозитория, после подготовки отдельных сред и данных по инструкции:
+CLI требует Python 3.10+. Все шесть команд доступны из установленного wheel без
+клона. Базовая поставка включает `huggingface-hub`; extras `serve` (FastAPI/Uvicorn)
+и `quality` (PyArrow для Parquet) подключаются отдельно. Штатные модельные среды
+требуют Linux/Python 3.13 и отделены от CLI. В checkout подготовьте CLI:
 
 ```bash
-uv run --locked --no-sync guardrail-tuner plan --config configs/v4/protectai.json --output protectai-plan.json
-uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval
+uv sync --locked --extra serve --extra quality
+```
+
+Пример со штатным пресетом ProtectAI:
+
+```bash
+uv run --locked --no-sync guardrail-tuner plan protectai/deberta-v3-base-prompt-injection-v2 --output protectai-plan.json
+uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval --setup-env
 uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
 ```
 
-`plan` предлагает один полный кандидат по правилам команды, без весов и GPU.
+`plan` предлагает одного кандидата по правилам команды, без весов и GPU.
 `eval` использует измеритель У1: baseline один раз, затем candidate; с
-`--baseline-ref` исполняется только candidate. Confirm необязателен.
+`--baseline-ref` исполняется только candidate. Если применимых правил нет,
+обычный `eval` автоматически измеряет только baseline без фиктивного сравнения.
+Confirm необязателен.
 Предложение конфигурации не означает доказанное ускорение.
 
-Короткая форма читает пресеты из коммита `HEAD`. Для локальных правок используйте `--config`:
+Короткая форма читает пресеты из поставки, не Git `HEAD` или текущего каталога.
+Для локальных правок используйте `--config`:
 
 ```bash
-uv run --locked --no-sync gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
+uv run --locked --no-sync gt plan --config /absolute/path/protectai-local.json --output plan.json
 ```
 
 `gt` — тот же CLI. `plan <HF-ID> [--revision sha|ref] --output plan.json`
 создаёт v2 только при единственном совпадении с верхнеуровневым baseline-only
-пресетом `configs/v4/*.json`: точное `baseline.weights.repo`, без aliases.
+поставляемым пресетом: точное `baseline.weights.repo`, без aliases.
 По умолчанию используется закреплённая ревизия; явная ревизия обязана разрешаться
 в ту же ревизию весов. Неизвестный ID, локальный каталог, несовпадение ревизии
 или неоднозначность дают `needs_inference_contract`, ненулевой код и не создают
@@ -54,20 +64,34 @@ v1-документы недопустимы до загрузки модели.
 и не исполняет удалённый код; это не проверка готовности инференса или eval.
 
 ```bash
-uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
-uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
+uv run --locked --no-sync guardrail-tuner run --config runs/protectai-eval/.private/evaluated_plan.json --variant baseline --text "The meeting starts at noon."
+uv run --locked --no-sync guardrail-tuner serve --config runs/protectai-eval/.private/evaluated_plan.json --variant baseline
 ```
 
 `run/serve` исполняют выбранный вариант через тот же нативный адаптер.
 Нативные plan/execution v2 в `serve` предоставляют `POST /infer`, `POST /classify`,
 `POST /v1/completions`,
 `POST /v1/chat/completions` и `GET /v1/models` через одну загруженную модель
-и общую очередь. Экспортированный `optimize` classifier v2 поддерживает только `/infer`;
+и общую очередь;
 [curl/SDK, поддерживаемые роли и ошибки](docs/u1_handoff.md#chat-completions-api).
-`--variant baseline` выбирает исходную модель только в полном плане v2.
+Для полного плана обязателен `--variant baseline|candidate`: рекомендация не
+применяется автоматически. `eval` показывает `plan_file` и `launch` с готовой
+командой для сохранённого снимка `.private/evaluated_plan.json`. При техническом
+сбое код ненулевой, исправный baseline сохраняется. Без снимка подсказки нет.
 В отдельном `execution.json` сохранён один вариант, запускайте его без этого флага.
 Разметка качества подключается
 отдельно; отсутствие flips не означает сохранённое safety-качество.
+
+`--setup-env` у `run`, `serve`, `eval` явно разрешает создание отдельной среды
+по lock. Без флага установки нет: отсутствующая среда даёт ошибку и подсказку.
+Совместимая проверенная среда используется повторно, без скрытой смены версий.
+
+**Данные скорости:** для 16 пресетов опубликованы [снимки на Hugging Face](https://huggingface.co/datasets/vXofi/guardrails-speed-en-ru/tree/cfba7373eda9ec65f59a48d50e15f866c0572b6c/snapshots):
+39 модельных бакетов по 400 входов. Первый скоростной `eval` скачивает нужный
+снимок автоматически, проверяет контрольные суммы и сохраняет его в кеше.
+В пользовательском конфиге через `--config` задайте проверенные `data.path`,
+`data.manifest_sha256` и `environment`.
+[Готовность снимков и офлайн-подготовка](docs/standard_data.md).
 
 ## Измерения и совместимость
 
@@ -78,9 +102,11 @@ uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
 - Подтверждённый OOM baseline ограничивает покрытие, а не меняет размер батча. `partial_oom` не означает успех на всей сетке. [Подключение моделей, lock и диагностика](docs/u1_handoff.md#диагностика-одной-ячейки).
 - [Прерванный baseline v6](docs/u1_handoff.md#продолжение-baseline) можно продолжить с первой незавершённой ячейки. До завершения он не подходит для `--baseline-ref`.
 - Новый CLI-план имеет `plan_version=2`; это не изменение версии протокола измерений.
-- Старые команды `benchmark/optimize/tune-model` сохраняются, но их прежний p99-протокол не является приёмкой У1.
-- `optimize` сохраняет исполняемый артефакт для `run/serve`, включая ONNX external data и контрольные суммы.
-- Новые У1-команды требуют checkout. Старые самостоятельные команды остаются доступны из wheel.
+- Публичный CLI: только `inspect`, `plan`, `eval`, `report`, `run`, `serve`.
+- `datasets`, `benchmark`, `optimize`, `tune-model`, `check-generation`, `compare-app`
+  и экспортированный CPU-classifier удалены; скрытых aliases нет.
+- Самостоятельный измеритель `tools/benchmark.py` сохранён для разработки и подготовки данных.
+- Завершённые результаты v4/v5/v6 читаются офлайн; совместимые baseline переиспользуются.
 
 [Полные baseline ProtectAI и AccuKnox](results/u1_handoff/2026-11-26-new-families-baseline/README.md):
 10/10 ячеек комплектны на RTX 5090. Эти результаты не подтверждают новые правила
@@ -90,6 +116,9 @@ ProtectAI прошёл обе ячейки. Полный повтор AccuKnox �
 моделей. Актуальный статус интеграции указан в операционной инструкции.
 
 ## Исторические результаты
+
+[Архив результатов: сводки, SHA256 и ссылки на оригиналы](docs/results_archive.md).
+Тяжёлые артефакты истории не следует считать доступными в текущем дереве.
 
 [Карта документов](docs/README.md) · [статусы проверок У1](docs/u1_handoff_readiness.md) ·
 [HaloGuard: профилирование](results/profiling/HaloGuard1-Gen-0.8B/README.md) ·
@@ -105,13 +134,5 @@ ProtectAI прошёл обе ячейки. Полный повтор AccuKnox �
   преимущества по пропускной способности перед PyTorch с группировкой по длине.
   Штатный SDK с AMP не сравнивали. В проверке вердиктов усекли 547 из 9711 входов.
 
-## Дополнительные проверки
-
-| Команда | Назначение |
-| --- | --- |
-| `inspect`, `datasets` | Прочитать конфиг модели и проверить источники данных |
-| `benchmark`, `optimize` | Сравнить PyTorch и ONNX Runtime для классификации |
-| `tune-model`, `check-generation`, `compare-app` | Проверить компиляцию, кэш генерации или прикладные выходы |
-
-Исторические исходники, артефакты и approvals сохраняются. Их проценты ускорения
+Исторические исследования и approvals доступны по архивным ссылкам. Их проценты ускорения
 не переносятся на новые модели, среды, данные или конфигурации.

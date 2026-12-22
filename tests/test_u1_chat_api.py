@@ -59,7 +59,7 @@ def serving(monkeypatch, runtime, *, spec=None):
 
     load = Mock(return_value=runtime)
     spec = spec or {"adapter": "fixture", "weights": {"repo": "test/guard"}}
-    enabled = spec["adapter"] != "exported_sequence_classification"
+    enabled = True
     app = create_app(
         load,
         allow_messages=enabled,
@@ -504,24 +504,21 @@ def test_runtime_failure_is_fatal_and_safe(monkeypatch, capsys, failure, path):
     assert "private" not in capsys.readouterr().err
 
 
-def test_local_model_alias_and_exported_runtime(monkeypatch):
-    for adapter, expected in [("fixture", 200), ("exported_sequence_classification", 404)]:
-        runtime = Mock(spec=["predict", "close"])
-        runtime.predict.return_value = [{"label": "safe"}]
-        with serving(
-            monkeypatch, runtime, spec={"adapter": adapter, "weights": {"path": "/private"}}
-        ) as (url, _):
-            status, result = request(url, "/v1/models")
-            assert status == expected and "/private" not in json.dumps(result)
-            if status == 200:
-                assert result["data"][0]["id"] == "guardrail"
-            assert (
-                request(url, "/v1/chat/completions", {"model": "guardrail", "messages": USER})[0]
-                == expected
-            )
-            for path in NATIVE_ROUTES[:2]:
-                assert request(url, path, route_body(path, model="guardrail"))[0] == expected
-            assert request(url, "/infer", {"inputs": ["text"]})[0] == 200
+def test_local_model_alias(monkeypatch):
+    runtime = Mock(spec=["predict", "close"])
+    runtime.predict.return_value = [{"label": "safe"}]
+    with serving(
+        monkeypatch, runtime, spec={"adapter": "fixture", "weights": {"path": "/private"}}
+    ) as (url, _):
+        status, result = request(url, "/v1/models")
+        assert status == 200 and "/private" not in json.dumps(result)
+        assert result["data"][0]["id"] == "guardrail"
+        assert (
+            request(url, "/v1/chat/completions", {"model": "guardrail", "messages": USER})[0] == 200
+        )
+        for path in NATIVE_ROUTES[:2]:
+            assert request(url, path, route_body(path, model="guardrail"))[0] == 200
+        assert request(url, "/infer", {"inputs": ["text"]})[0] == 200
 
 
 def test_worker_recovers_only_from_explicit_input_rejection(tmp_path, monkeypatch):
@@ -747,15 +744,14 @@ def test_native_routes_share_serial_worker_queue_and_overflow(first_path, other)
     runtime.close.assert_called_once()
 
 
-@pytest.mark.parametrize("exported", [False, True])
-def test_native_entrypoint_uses_shared_server(monkeypatch, exported):
+def test_native_entrypoint_uses_shared_server(monkeypatch):
     serve = Mock()
     load = Mock()
     monkeypatch.setattr(u1_bridge, "serve_http", serve)
     monkeypatch.setattr(u1_bridge, "load_native", load)
     config = {
         "variant": {
-            "adapter": "exported_sequence_classification" if exported else "fixture",
+            "adapter": "fixture",
             "weights": {"repo": "test/guard"},
         }
     }
@@ -772,11 +768,8 @@ def test_native_entrypoint_uses_shared_server(monkeypatch, exported):
     args, kwargs = serve.call_args
     assert args[1] == 1234
     assert {key: kwargs[key] for key in options} == options
-    assert kwargs["allow_messages"] is not exported
-    if exported:
-        assert kwargs.get("chat") is None
-    else:
-        assert kwargs["chat"].models()["data"][0]["id"] == "test/guard"
+    assert kwargs["allow_messages"]
+    assert kwargs["chat"].models()["data"][0]["id"] == "test/guard"
     control = object()
     args[0](control)
     load.assert_called_once_with(config, control)

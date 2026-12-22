@@ -197,7 +197,8 @@ class Configuration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'pipeline source'):
                 family._sdk_pipeline()
 
-    def test_pinned_configs_are_explicitly_not_ready_for_measurement(self):
+    def test_pinned_configs_reference_the_verified_snapshot(self):
+        catalog = json.loads((ROOT / 'configs/standard_data.json').read_text())
         pins = {'opir_large': '69bb27407d66eab4797049d36ba75eef3579335b',
                 'opir_multilang': '1c1d66bd22e0ba93a435c710a9d9499be292cd65'}
         for name, revision in pins.items():
@@ -211,7 +212,9 @@ class Configuration(unittest.TestCase):
             self.assertEqual(cfg['buckets']['B2'], {'min': 513, 'max': 1024})
             self.assertEqual(cfg['environment'], '/workspace/u1-six-gliclass-env')
             self.assertEqual(cfg['data']['path'], 'data/speed/six-models-v4')
-            self.assertIsNone(re.fullmatch('[0-9a-f]{64}', cfg['data']['manifest_sha256']))
+            snapshot = catalog['snapshots'][catalog['presets'][name]]
+            self.assertIsNotNone(re.fullmatch('[0-9a-f]{64}', cfg['data']['manifest_sha256']))
+            self.assertEqual(cfg['data']['manifest_sha256'], snapshot['manifest_sha256'])
 
 
 class PreparationCPU(unittest.TestCase):

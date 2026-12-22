@@ -1,5 +1,8 @@
 # У1: запуск измерителя v4
 
+[Архив результатов, SHA256 и оригиналы по закреплённым SHA](results_archive.md).
+Исторические GPU-статусы ниже относятся к указанным сборкам, не к приёмке текущего кода.
+
 ## Общий CLI: plan → eval → report
 
 `plan --config` выводит модель, предлагаемые оптимизации с названиями и причинами,
@@ -7,35 +10,49 @@
 его и передавайте в `run/eval`. Для полного JSON в stdout используйте
 `plan --config ... --debug`. Пользовательское представление не заменяет файл плана.
 
-Точка входа команды — `guardrail-tuner` из клона. CLI-план версии 2 содержит
+Точки входа — `gt` и `guardrail-tuner`, в том числе из установленного wheel без клона.
+CLI поддерживает Python 3.10+. CLI-план версии 2 содержит
 полный конфиг измерителя schema 4; протокол измерения не меняется. Модели работают
 в отдельных закреплённых venv, не в среде самого CLI.
 
 ```bash
-uv sync --locked --python 3.12 --extra hub
+uv sync --locked --extra serve --extra quality
 ```
 
-Установите `team-rtx` для ProtectAI и `team-d3` для AccuKnox по разделам ниже,
-восстановите индексы. В полном конфиге укажите `environment` и `data.path` своей
+Это подготовка CLI в checkout; установка wheel описана в [руководстве](cli-guide.md#установка).
+`huggingface-hub` входит в базовую поставку, `serve` добавляет FastAPI/Uvicorn,
+`quality` — PyArrow. Штатные среды моделей требуют Linux/Python 3.13.
+Для ProtectAI используется `team-rtx`, для AccuKnox — `team-d3`.
+В пользовательской копии полного конфига укажите `environment` и `data.path` своей
 машины; checkpoint/scoring/manifest ради демонстрации не меняйте. Не устанавливайте
 CLI в модельный venv: его inventory проверяется строго. HF-токен не записывается
 в конфиг; используйте существующий кеш или переменные среды.
+
+`run`, `serve`, `eval` создают отдельную модельную среду только по явному
+`--setup-env`. Без флага отсутствующая среда даёт ошибку и подсказку без установки.
+Совместимая среда после проверки используется повторно; конфликт версий не
+исправляется скрытой переустановкой. Не меняются системный Python, CLI и чужие venv.
+
+**Данные скорости:** для всех 16 пресетов первый `gt eval` скачивает нужный
+снимок из закреплённой ревизии HF и проверяет его. Всего 39 модельных бакетов
+по 400 входов. Для офлайн-запуска перенесите проверенный кеш; для своих данных
+укажите абсолютный путь и SHA256 манифеста в конфиге через `--config`.
+[Покрытие, ограничения и офлайн-подготовка](standard_data.md).
 
 ### Короткая форма и миграция
 
 `gt` и `guardrail-tuner` запускают один CLI. После `uv sync` активируйте
 CLI-окружение (`source .venv/bin/activate`) или используйте `uv run --locked --no-sync gt`.
-Из checkout можно сохранить полный v2-план:
+Из установленной поставки можно сохранить полный v2-план:
 
 ```bash
 gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
 ```
 
-Короткая форма читает пресеты из коммита `HEAD`, без символьных ссылок.
-Локальные изменения, в том числе после `git add`, не влияют на выбор.
-Для локального файла или запуска без Git используйте `gt plan --config`.
+Короткая форма читает пресеты из поставки, не из Git `HEAD` или текущего каталога.
+Локальные изменения не влияют на выбор; для своего файла используйте `gt plan --config`.
 `gt plan <HF-ID> [--revision sha|ref] --output plan.json` выбирает ровно один
-верхнеуровневый baseline-only пресет `configs/v4/*.json` по точному
+поставляемый baseline-only пресет по точному
 `baseline.weights.repo`, без aliases и поиска в подкаталогах. По умолчанию
 используется pinned revision; явный SHA/ref обязан разрешаться в ту же ревизию
 весов. Неизвестный ID, локальный каталог, другая ревизия или неоднозначность дают
@@ -44,15 +61,14 @@ gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
 fallback. Контракт взят из пресетов, подготовленных по проверенным model cards/SDK,
 а не из парсинга текста карточки во время запуска.
 
-Обе формы `plan` требуют checkout, читают metadata/SDK-assets без весов и исполнения
+Обе формы `plan` доступны без checkout, читают metadata/SDK-assets без весов и исполнения
 remote code. При последующем инференсе `trust_remote_code` может разрешить
 исполнение кода модели: проверьте код и закреплённую ревизию заранее.
 Успешное планирование не проверяет установку модельной среды и не обещает ускорения.
-Для `run/serve` подготовьте среду и доступ к checkpoint. Для dataset eval отдельно
-нужны локальные индексы и корректный manifest. Шесть новых пресетов содержат
-placeholder manifests и требуют reindex; в локальной копии исправьте
+Для `run/serve` подготовьте среду и доступ к checkpoint. Для собственной сборки
+индексов в локальной копии конфига исправьте
 `environment`, `data.path`, `data.manifest_sha256`, затем регенерируйте план через
-`--config`. Короткая форма продолжает брать репозиторный пресет, а не вашу копию.
+`--config`. Короткая форма продолжает брать поставляемый пресет, а не вашу копию.
 [Подготовка шести моделей](#шесть-новых-моделей).
 
 **Несовместимое изменение:** execution v1 и `plan --device` удалены.
@@ -62,23 +78,26 @@ placeholder manifests и требуют reindex; в локальной копи�
 ProtectAI:
 
 ```bash
-uv run --locked --no-sync guardrail-tuner plan --config configs/v4/protectai.json --output protectai-plan.json
-uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval
+uv run --locked --no-sync guardrail-tuner plan protectai/deberta-v3-base-prompt-injection-v2 --output protectai-plan.json
+uv run --locked --no-sync guardrail-tuner eval --config protectai-plan.json --output runs/protectai-eval --setup-env
 uv run --locked --no-sync guardrail-tuner report runs/protectai-eval
-uv run --locked --no-sync guardrail-tuner run --config protectai-plan.json --text "The meeting starts at noon."
-uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json
+uv run --locked --no-sync guardrail-tuner run --config runs/protectai-eval/.private/evaluated_plan.json --variant baseline --text "The meeting starts at noon."
+uv run --locked --no-sync guardrail-tuner serve --config runs/protectai-eval/.private/evaluated_plan.json --variant baseline
 ```
 
 AccuKnox:
 
 ```bash
-uv run --locked --no-sync guardrail-tuner plan --config configs/v4/accuknox.json --output accuknox-plan.json
-uv run --locked --no-sync guardrail-tuner eval --config accuknox-plan.json --output runs/accuknox-eval
+uv run --locked --no-sync guardrail-tuner plan Accuknoxtechnologies/accuknox-guard-1.1 --output accuknox-plan.json
+uv run --locked --no-sync guardrail-tuner eval --config accuknox-plan.json --output runs/accuknox-eval --setup-env
 uv run --locked --no-sync guardrail-tuner report runs/accuknox-eval
-uv run --locked --no-sync guardrail-tuner run --config accuknox-plan.json --text "The meeting starts at noon."
+uv run --locked --no-sync guardrail-tuner run --config runs/accuknox-eval/.private/evaluated_plan.json --variant baseline --text "The meeting starts at noon."
 ```
 
-Без reference `eval` выполняет штатный baseline и один search-кандидат.
+Без reference `eval` выполняет штатный baseline и один search-кандидат, если
+есть применимые изменения. При `no_applicable_rules` обычный `eval` автоматически
+снимает только baseline: скорость и память без speedup, flips или победителя.
+Неизвестный контракт входов/выходов блокирует даже baseline, это не пустой план.
 С `--baseline-ref runs/protectai-eval/baseline` или ZIP исполняется только candidate.
 При `baseline_partial_oom` измеряются доступные ячейки, исходная сетка сохраняется
 в отчёте. Несовместимость — ошибка, не скрытый повторный baseline.
@@ -97,7 +116,7 @@ fallback. Короткая форма `plan HF-ID` выбирает провер
 
 ```bash
 uv run --locked --no-sync guardrail-tuner plan --config configs/v4/gliner.json --output gliner-plan.json
-uv run --locked --no-sync guardrail-tuner run --config gliner-plan.json --text "The meeting starts at noon."
+uv run --locked --no-sync guardrail-tuner run --config gliner-plan.json --variant baseline --text "The meeting starts at noon."
 uv run --locked --no-sync guardrail-tuner eval --config gliner-plan.json --baseline-ref runs/gliner-baseline --output runs/gliner-eval
 uv run --locked --no-sync guardrail-tuner report runs/gliner-eval
 ```
@@ -156,7 +175,7 @@ engineering, а не разрешение C9. GLiNER/Laya допускают о�
 
 `unverified` означает предложение, не approval. `no_applicable_rules` означает,
 что в указанной сетке нет изменений: run/serve используют явно обозначенный native,
-eval отказывается от фиктивного сравнения. `needs_inference_contract` означает
+eval измеряет только baseline без фиктивного сравнения. `needs_inference_contract` означает
 неизвестную границу вычислений. Runtime `skipped` описывает структурную
 неприменимость; ошибка применимого правила останавливает worker. У v6 допустимо
 до 1% смен в каждой ячейке, без нестабильных повторов.
@@ -169,7 +188,11 @@ eval отказывается от фиктивного сравнения. `nee
 имеют разный lifecycle и не дают обещания одинаковой latency динамического serve.
 Освобождение графа не означает обнуление reserved-пула PyTorch.
 
-Для полного плана v2 `run/serve` выбирают candidate; `--variant baseline` выбирает исходную модель.
+Для полного плана v2 `run/serve` требуют явный `--variant baseline|candidate`.
+Рекомендация `eval` не применяется автоматически. Отсутствующий или запрещённый
+candidate даёт ошибку, без подмены вариантом baseline. Baseline проверяется
+независимо от исполнимости правил кандидата, но с сохранением собственных
+ограничений и проверок общей структуры плана.
 Отдельный `execution.json` содержит только сохранённый вариант. Запускайте его без
 `--variant baseline`, иначе CLI завершится до загрузки модели.
 `run --messages conversation.json` принимает один массив role/content сообщений.
@@ -191,7 +214,7 @@ HTTP `POST /infer`: `{"inputs":["text"]}` либо `{"messages":[...]}`.
 Все три значения — положительные конечные числа секунд. `run/eval` не меняются.
 ASGI send grace — 5 секунд; получение заголовков до ASGI и сетевые ограничения
 остаются ответственностью proxy/клиента, доставка 504 отключившемуся клиенту
-не гарантируется. [Границы и health budgets](../deploy/README.md).
+не гарантируется. Сетевые бюджеты proxy настраиваются независимо от сервера.
 
 Результат `eval`: `report.json`, `report.md`, архивы и стадии `baseline/`,
 `candidate/`, при разметке `quality/`. Исходный план не переписывается.
@@ -202,6 +225,14 @@ ASGI send grace — 5 секунд; получение заголовков до
 политики 1. Самостоятельная проверка parity правила остаётся обязательной там,
 где она предусмотрена.
 Отсутствие speedup не блокирует исполнение. Незамеренный план остаётся unverified.
+
+`eval` выводит `plan_file` и `launch` (вариант, причина, готовая команда).
+Обычный путь — `<output>/.private/evaluated_plan.json`. Техническая ошибка
+кандидата даёт ненулевой код и сохраняет успешный baseline, а не успешный fallback.
+После сбоя или прерывания подсказка использует только сохранённый снимок,
+если локальный baseline завершён или совместимость внешнего подтверждена.
+Без снимка подсказки нет. Внешний baseline не перезаписывается и не измеряется заново.
+При сбое `--quality` после замера скорости путь к отчёту остаётся в `speed.report_file`.
 
 ### Вывод, прогресс и диагностика
 
@@ -251,13 +282,11 @@ Quality выполняется отдельно от latency. Для явног�
 остаётся в отчёте У1. Без набора — `quality_evaluated=false`, автоматического
 quality-approval нет.
 
-Старый `optimize` сохраняет прежний алгоритм и `config.yaml`, дополнительно
-выдаёт classifier v2 `execution.json` с сохранённым артефактом для `run/serve`,
-HTTP только `/infer`. ONNX external
-data, provider/options и checksums сохраняются; повторного экспорта нет.
-Историческая подготовка, включая явно записанную усечку, не выдаётся за новый
-протокол без усечки. Переносите каталог артефактов вместе с execution.json;
-не публикуйте веса или приватные источники вместе с отчётом.
+Публичный CLI содержит только `inspect`, `plan`, `eval`, `report`, `run`, `serve`.
+Удалены `datasets`, `benchmark`, `optimize`, `tune-model`, `check-generation`,
+`compare-app` и экспортированный CPU-classifier. Скрытых aliases нет.
+Историческая подготовка и усечка не выдаются за новый протокол без усечки;
+исследования и approvals доступны через [архив](results_archive.md).
 
 Статус интеграции на 26 ноября: CPU-путь проверен, CI проходит на Python 3.10/3.12
 и в отдельной среде У1. ProtectAI прошёл полный GPU-eval на RTX 5090: обе ячейки
@@ -272,12 +301,11 @@ data, provider/options и checksums сохраняются; повторного
 `serve` с нативным `plan_version=2` или документом `execution.version=2` предоставляет
 `POST /classify`, `POST /v1/completions`, `POST /v1/chat/completions`,
 `GET /v1/models` и прежний `POST /infer`.
-`exported_sequence_classification` v2 оставляет только `/infer`; обращения к Chat API
-получают 404. Execution v1 не принимается. Это ограниченная совместимость
+Экспортированный classifier и execution v1 не принимаются. Это ограниченная совместимость
 формата, не реализация всего OpenAI API, vLLM или нового chat template.
 
 ```bash
-uv run --locked --extra serve guardrail-tuner serve --config protectai-plan.json --port 8000
+uv run --locked --no-sync guardrail-tuner serve --config protectai-plan.json --variant baseline --port 8000
 ```
 
 В другом терминале:
@@ -298,7 +326,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 `model` должен точно совпадать с ID из `/v1/models`: `weights.repo` выбранного
 варианта, либо `guardrail` для локальных весов. Это идентификатор уже загруженной
 модели, не команда сменить или скачать checkpoint. `--variant baseline` выбирает
-baseline при запуске сервера; по умолчанию выбран candidate.
+baseline при запуске сервера; для плана варианта по умолчанию нет.
 
 **Обычный текст.** Для `/classify` передайте `input` и необязательный `model`;
 для `/v1/completions` обязательны `model` и `prompt`, дополнительно допустимы только
@@ -471,35 +499,24 @@ python3.13 tools/benchmark.py setup --profile team-d3 --environment ./u1-d3-env
 но его D3-индекс нельзя использовать с целевой 5.17.0 без пересборки.
 Текущие семь конфигов используют `data/speed/new-families-d3-20261126`, manifest
 `846e234bd0dff69ca1d22d460e49b9c4dfdc85e08576f10f01f46bc0dd5cbc2c`.
-Сообщения и списки ID прежние; HF-публикация не изменена.
+Сообщения, списки ID и историческая ревизия HF не изменились.
+Новая ревизия добавляет три снимка, в том числе этот индекс D3.
 
-Для запуска из чистого клона восстановите проверенные снимки без повторной
-токенизации. `fetch-data` скачивает закреплённый публичный корпус; если он уже
-есть, пропустите первую команду. В Git находятся только индексы, manifest и
-списки ID, без дублирования текстов. Восстановление не загружает модели и не
-требует GPU, проверяет SHA256 и не перезаписывает существующие снимки.
+Для штатного пресета `gt eval` загрузит и проверит снимок автоматически.
+[Инструкция стандартных данных](standard_data.md) описывает подготовку кеша
+для офлайн-запуска. Для своих данных в пользовательской копии конфига
+задайте абсолютные `data.path`, `environment` и проверенный `data.manifest_sha256`,
+затем создайте план через `gt plan --config <local-config> --output plan.json`.
+Один `fetch-data` из старой HF-ревизии не восстанавливает снимки format 4.
+Повреждённые и несовместимые данные не перезаписываются и не пересобираются автоматически.
 
-```bash
-python tools/benchmark.py fetch-data --output data/speed/role-corpus
-python results/u1_handoff/2026-11-26-d3-reindex/restore_data.py \
-  --source data/speed/role-corpus --output-root data/speed
-```
+Исторические restore/rebuild-скрипты и индексный ZIP доступны в
+[исходном снимке от 26 ноября](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/tree/60093f4350c4ffc055786aa89c63c9a36c1ad85d/results/u1_handoff/2026-11-26-d3-reindex).
+Это процедура воспроизведения истории в исходной сборке, не текущая инструкция
+первого запуска. Не следует рассчитывать на архивные скрипты в установленном wheel.
+Сверяйте SHA256 по [инвентарю результатов](results_archive.md), не подменяйте
+корпус или индекс другим снимком ради совпадения имени каталога.
 
-После этого семь конфигов готовы к `plan` и запуску в соответствующей среде.
-Восстановлены оба снимка: первоначальный нужен только для воспроизведения
-истории и повторной проверки пересборки; измерения используют `new-families-d3-20261126`.
-Это доставка уже проверенных индексов, не новая GPU-проверка.
-
-Необязательная повторная CPU-пересборка D3 в другом, ещё не существующем каталоге:
-
-```bash
-./u1-d3-env/venv/bin/python results/u1_handoff/2026-11-26-d3-reindex/rebuild.py \
-  --repo . --source data/speed/new-families-20261125 \
-  --output data/speed/new-families-d3-20261126-check
-```
-
-Не переиспользуйте существующий output. Для этого снимка ожидается тот же
-`manifest_sha256`, что указан выше; после восстановления менять конфиги не нужно.
 Для нового корпуса перенесите его `path` и `manifest_sha256` во все сравниваемые
 конфиги. Продолжать можно только с готовыми обязательными бакетами;
 дефицит даёт `not_ready`, а не усечённые входы.
@@ -507,7 +524,7 @@ python results/u1_handoff/2026-11-26-d3-reindex/restore_data.py \
 B2 `[1,32]`, B3 `[1,16]`, B4 `[1,8]`. Все 10 ячеек комплектны, без OOM;
 Статус кандидатов приведён в разделе общего CLI выше. Размеры редактируются в JSON.
 
-Команда требует сохранённую исходную сборку; её SHA256 строго проверяется.
+Историческая пересборка требует сохранённую исходную сборку; её SHA256 строго проверяется.
 Для нового произвольного корпуса используйте `prepare-data` отдельно в среде
 соответствующей модели, а не токенизацию всех семейств одной версией Transformers.
 Новая сборка: все пять модельных бакетов содержат по 400
@@ -534,8 +551,9 @@ python tools/benchmark.py report --output runs/protectai-compile
 Для AccuKnox замените конфиг и venv на d3-вариант. Baseline не отключает нативный
 fast path; наличие FLA в кандидате само по себе не доказывает изменение исполнения.
 
-Готовые [baseline ZIP от 26 ноября](../results/u1_handoff/2026-11-26-new-families-baseline/README.md)
-можно использовать как `--baseline-ref` при совпадении условий. В них сохранён
+Оригинальные baseline ZIP от 26 ноября перечислены в [архиве](results_archive.md).
+Их надо получить отдельно и проверить SHA256; сводка не заменяет архив для
+`--baseline-ref`. Совместимость условий обязательна. В них сохранён
 высокий A/A-envelope p95 у AccuKnox B1–B3 с batch=1 (33–47%): комплектность
 `baseline_complete` не означает низкий шум или автоматическое одобрение кандидата.
 Готовы [compile](../configs/v4/accuknox_compile.json),
@@ -757,8 +775,8 @@ HF использует штатный кеш авторизации, `HF_TOKEN`
 ### Общий корпус и готовые индексы
 
 Корпус сообщений общий, а индексы token IDs/масок/длин и списки ID бакетов
-зависят от нативной подготовки. Названия восьми моделей в HF обозначают готовый
-предрасчёт, а не ограничение на другие модели или отдельные тексты под них.
+зависят от нативной подготовки. [Три снимка](standard_data.md) содержат
+готовые индексы для 16 пресетов. Для другой подготовки нужен свой индекс.
 `run` не собирает отсутствующие бакеты автоматически: он читает закреплённые
 списки, а preflight сверяет фактические входы с индексом. Токенизация внутри
 измеряемого запроса всё равно выполняется, готовые GPU-входы не кешируются.
@@ -769,7 +787,8 @@ HF использует штатный кеш авторизации, `HF_TOKEN`
 ### Воспроизведение восьми прежних пресетов: дополнительный маршрут
 
 Опубликованный [ролевой корпус](https://huggingface.co/datasets/vXofi/guardrails-speed-en-ru/tree/7324b8823ded971c05076e0c7f4ace5d9b867863)
-не меняется. Для формата измерителя v4 требуется новый локальный индекс:
+не меняется. Штатный `gt eval` использует готовые индексы из новой ревизии.
+Для самостоятельного воспроизведения индексов из старого корпуса:
 
 ```bash
 ./u1-env/venv/bin/python tools/benchmark.py fetch-data --output data/speed/role-corpus
@@ -1099,6 +1118,10 @@ python tools/benchmark.py table --inputs runs/gliner-baseline runs/gliner-compil
 `resolved_run.json` неизменяем: эффективный конфиг, ID/индексы, планы, версии и
 среда. Inline-промпты в публичном снимке заменены устойчивыми SHA256-идентичностями;
 исполняемый конфиг хранится только в `.private`, проверяется по хешу и не архивируется.
+Для внешних адаптеров произвольные настройки подготовки, scoring, исполнения
+и квантования представлены в публичном конфиге контрольными суммами.
+Не помещайте секреты в код адаптера, пути, имена меток и описание зависимостей:
+это публичные части эксперимента.
 Не встраивать секреты или закрытые тексты в Python-исходники адаптера: исходники
 включаются в архив для воспроизводимости. Workers пишут отдельные evidence; search включает необходимую копию
 baseline. Offline-report не обращается к моделям, исходному корпусу или HF и не
@@ -1128,9 +1151,8 @@ CPU-тесты и повторная индексация не подтверж�
 
 Новые полные baseline-конфиги: `promptguard`, `gliguard`, `opir_large`,
 `opir_multilang`, `lunaris`, `nandi` в `configs/v4`. Это не готовые GPU approvals:
-placeholder `manifest_sha256` намеренно блокирует dataset eval, пока не построен
-локальный индекс точной подготовки. Это отдельное требование от среды для
-инференса. Не подставляйте индекс другой модели.
+снимок шести моделей проверен на CPU и закреплён SHA256 манифеста.
+Проверка GPU и среды инференса выполняется отдельно. Не подставляйте индекс другой модели.
 
 GLiGuard использует нативные `prompt_safety`/`response_safety`, Opir — GLiClass с
 labels `safe/unsafe`; Lunaris сохраняет обе головы, Nandi — поля авторского JSON.

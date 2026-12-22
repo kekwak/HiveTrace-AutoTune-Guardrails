@@ -31,8 +31,7 @@ PHASES = {
 }
 ACTIONS = {
     "invalid_configuration": "Verify the configuration and input contract.",
-    "checkout_required": "Run this command from the repository checkout.",
-    "environment_missing": "Run tools/benchmark.py setup for the configured environment.",
+    "environment_missing": "Use --setup-env with a supported lock or supply an environment.",
     "reference_incompatible": "Use a complete baseline with matching data and execution settings.",
     "checkpoint_access": "Check Hugging Face authorization and checkpoint access in the worker.",
     "unsupported_backend": "Check the backend and pinned dependencies; no fallback was used.",
@@ -44,7 +43,6 @@ ACTIONS = {
     "runtime_failure": "Inspect the diagnostic file and pinned environment; no fallback was used.",
 }
 TYPE_CODES = {
-    "CheckoutRequired": "checkout_required",
     "PinnedEnvironmentMissing": "environment_missing",
     "ReferenceMismatch": "reference_incompatible",
     "OutOfMemoryError": "out_of_memory",

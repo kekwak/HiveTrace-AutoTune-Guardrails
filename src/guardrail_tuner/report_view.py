@@ -63,8 +63,17 @@ def plan_view(document: dict[str, Any], output: str | None) -> dict[str, Any]:
             config, "mode comparison buckets batch_sizes_by_bucket pilot seed timeout_seconds"
         ),
         "plan_file": output,
+        "available_variants": ["baseline", "candidate"]
+        if "candidate" in config and document.get("status") != "no_applicable_rules"
+        else ["baseline"]
+        if baseline
+        else [],
         "notes": [
-            "Rules wrap the baseline execution; applicability and speedup are not yet verified.",
+            "No applicable optimization rules; speed evaluation measures baseline only."
+            if document.get("status") == "no_applicable_rules"
+            else (
+                "Rules wrap the baseline execution; applicability and speedup are not yet verified."
+            ),
             (
                 "The saved plan contains the full executable configuration; this view does not."
                 if output
@@ -261,14 +270,15 @@ def report_view(
     identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Never mutate the full report or revise its acceptance decisions."""
-    evidence = report.get("candidate", report)
+    baseline_only = report.get("baseline_only") is True or report.get("mode") == "baseline"
+    evidence = report.get("baseline", report) if baseline_only else report.get("candidate", report)
     result = {
         "view_version": 1,
         **pick(
             report,
             "status complete comparison_design baseline_reused "
             "speed_status verdict_status memory_status quality_evaluated error_type "
-            "result_version acceptance_version coverage excluded_cells",
+            "result_version acceptance_version coverage excluded_cells baseline_only",
         ),
         **pick(
             evidence,
@@ -280,8 +290,18 @@ def report_view(
         ),
     }
     result["identity"] = identity or {"status": "unavailable"}
+    if baseline_only:
+        result["baseline_only"] = True
+        for field in (
+            "all_cells_faster",
+            "all_cells_meet_threshold",
+            "all_available_cells_faster",
+            "all_available_cells_meet_threshold",
+            "verdict_status",
+        ):
+            result.pop(field, None)
     result["stages"] = [pick(stage, "name status") for stage in report.get("stages", [])]
-    env = evidence.get("environment", {})
+    env = evidence.get("environment") or {}
     result["environment"] = pick(
         env,
         "gpu gpu_name vram_bytes gpu_total_memory gpu_memory_mib "
@@ -296,8 +316,18 @@ def report_view(
         "status reference_result_version lifecycle_differs source_inventory_differs "
         "baseline_repeated warnings",
     )
+    reference = result["reference_compatibility"]
+    if reference.get("lifecycle_differs") and not reference.get("warnings"):
+        reference["warnings"] = [
+            "Reference process lifecycle differs. Timing and memory include that difference."
+        ]
     result["precision"] = deepcopy(evidence.get("precision", {"status": "unavailable"}))
     result["cells"] = {}
+    if "coverage" in result and not baseline_only:
+        result["passed_cells"] = sum(
+            cell.get("status") in ("passed", "reference_pass", "confirm_pass")
+            for cell in report.get("cells", {}).values()
+        )
     workers = evidence.get("worker_evidence", [])
     for key, cell in report.get("cells", {}).items():
         item = pick(
@@ -308,10 +338,15 @@ def report_view(
             "candidate_series_p95_ms baseline_drift_p95 candidate_drift_p95 aa_envelope_p95 "
             "between_session_drift_checked verdict_status memory_status errors",
         )
+        item.update(pick(cell, "oom_variants failures origin"))
+        if baseline_only:
+            item.pop("faster", None)
+            item.pop("verdict_status", None)
         ratio = cell.get("p95", {}).get("ratio")
         speedup = 1 / ratio if finite(ratio) and ratio > 0 else None
-        item["p95_speedup"] = speedup if finite(speedup) else None
-        if "verdicts" in cell:
+        if not baseline_only:
+            item["p95_speedup"] = speedup if finite(speedup) else None
+        if "verdicts" in cell and not baseline_only:
             item["verdicts"] = agreement(cell["verdicts"])
         matching = [
             w
@@ -353,7 +388,7 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
         **pick(
             view,
             "status complete comparison_design quality_evaluated error_type errors "
-            "result_version acceptance_version coverage excluded_cells "
+            "result_version acceptance_version coverage excluded_cells baseline_only passed_cells "
             "all_cells_faster all_cells_meet_threshold "
             "all_available_cells_faster all_available_cells_meet_threshold",
         ),
@@ -367,9 +402,15 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
         "cells": {},
     }
     for key, cell in view.get("cells", {}).items():
-        item = pick(cell, "status complete speed_status verdict_status p95_speedup reasons errors")
+        item = pick(
+            cell,
+            "status complete speed_status verdict_status p95_speedup reasons errors "
+            "oom_variants failures origin",
+        )
         for quantile in ("p50", "p95"):
             for side in ("baseline", "candidate"):
+                if view.get("baseline_only") and side == "candidate":
+                    continue
                 item[f"{side}_{quantile}_ms"] = cell.get(quantile, {}).get(f"{side}_ms")
             if view.get("result_version") == 6 and "ratio_interval_95" in cell.get(quantile, {}):
                 item[f"{quantile}_ratio_interval_95"] = deepcopy(
@@ -379,7 +420,11 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
             cell.get("verdicts"),
             "status n changed_count unstable_count within_tolerance verdict_status",
         )
-        if view.get("result_version") == 6:
+        if view.get("baseline_only"):
+            item.pop("verdicts", None)
+            item.pop("verdict_status", None)
+            item["resources"] = deepcopy(cell.get("resources", {}))
+        if view.get("result_version") == 6 and not view.get("baseline_only"):
             item["verdicts"].update(
                 pick(cell.get("verdicts"), "changed_fraction changed_fraction_ci95")
             )
