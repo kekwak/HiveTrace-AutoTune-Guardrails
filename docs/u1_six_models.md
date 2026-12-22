@@ -51,9 +51,16 @@ not replace the per-model interpreter selected below.
 
 The default sequence is `promptguard`, `gliguard`, `opir_multilang`, `opir_large`,
 `lunaris`, `nandi`, using `configs/v4/NAME.json`. Select a subset with `--models`
-or an alternate config directory with `--config-dir`. The config's absolute
-`environment` selects its `venv/bin/python`; there is no environment replacement,
-CPU runtime fallback, batch/dtype reduction, rule removal, or credential precheck.
+or an alternate config directory with `--config-dir`. For this checkout harness,
+copy each config and set `environment` to the absolute directory of the prepared
+environment, not a shipped `/workspace/u1-six-*` placeholder. Preflight opens
+`<environment>/venv/bin/python` directly. The CLI resolves shipped placeholders
+to its managed cache, and this harness calls `eval` without `--setup-env`.
+With a placeholder, preflight can therefore succeed while evaluation fails
+because its managed environment is missing. The [installed CLI](cli-guide.md)
+can instead create managed environments with `--setup-env`.
+
+There is no CPU runtime fallback, batch/dtype reduction, rule removal, or credential precheck.
 Normal access mechanisms of the existing CLI apply; no rigid token requirement
 is added. No Runpod API credentials are read or required.
 

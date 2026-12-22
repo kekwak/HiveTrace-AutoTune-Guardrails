@@ -132,11 +132,11 @@ uv run --locked --no-sync guardrail-tuner report runs/gliner-eval
 | --- | --- | --- |
 | Koala | C8/U4/U1; C12 при раздельных проекциях | C12 пропущен как уже слитый |
 | Llama | C12/C8/U4/U1 | Encoder B1, batch 1/16 |
-| GLiNER | C12/C8/U4/U1, только encoder; голова неизменна | Encoder B1, batch 1/16 |
+| GLiNER | C12/C8/C21/U6/U4/U1; C21 для одной задачи классификации, U6 для упаковки батчей | Encoder B1, batch 1/16 |
 | Laya | U4/U1; C9 только при `comparison=parameter` | Набор с C9; были flips |
 | Halo | C7/U4/U1, без C2 | Измеренная комбинация включала C2 |
-| Shield | C3/U4/U1 | Были flips |
-| Hive | C13/U4/U1, без C2 | Были flips и замедление B4 |
+| Shield | C3/C6/U4/U1; C6 при наличии softcap в attention | Были flips |
+| Hive | C13/C14/U5/C15/U4/U1, без C2 | Были flips и замедление B4 |
 | Open | C4; без U1/U4 внутри generate | Малый эффект p95, не универсальное ускорение |
 
 Источник: [правила У3](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/blob/051e62237f0d4705b3be0e16ca5e1f14da15987a/docs/rules_final.md),
@@ -156,8 +156,10 @@ ProtectAI/AccuKnox пересобраны offline без изменения чи
 U1 работает только на CUDA при batch=1 вместе с U4. Пропуск U1 при batch>1 —
 политика командной интеграции, не ограничение CUDA Graphs вообще. У Hive U1 исключён при
 длине >2048, у Halo длинный U1 требует C7; ограничение Hive не относится к Shield.
-Decoder tensor/generation shortcuts поддержаны при batch=1, C7 Halo также
-использует существующий native batch-путь. Для encoder U4 поддерживает batching,
+У декодеров при batch>1 остаются применимыми C7 Halo и U5 Hive.
+U5 требует быстрого токенизатора и шаблона, C14 и C15 — полноценных causal-слоёв,
+а C15 также требует общего префикса достаточной длины. У GLiNER U6 требует C21,
+совместимого энкодера DeBERTa-v2 и batch>1. Для encoder U4 поддерживает batching,
 но старый batch16 не доказывает совместимость batch256. Сетка не сокращается:
 неприменимые правила и native-ячейки видны в плане и evidence.
 
@@ -167,7 +169,7 @@ C4 вызывает native generate один раз: processors выбирают
 токена. Parser, scoring, роли и лимиты не меняются. Неподдержанные generation
 настройки дают ошибку, а не игнорируются.
 
-При `Hive.scoring.max_new_tokens != 1` план пропускает C13/U4/U1 с явными
+При `Hive.scoring.max_new_tokens != 1` план пропускает C13/C15/U4/U1 с явными
 причинами: текущая tensor-граница не сохраняет KV-cache для последующих шагов.
 Бюджет генерации не изменяется. Ручное назначение этих правил отклоняется до
 загрузки модели. Ограничение C9 `comparison=parameter` действует также для
