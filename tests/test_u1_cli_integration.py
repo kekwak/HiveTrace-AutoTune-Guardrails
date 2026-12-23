@@ -56,7 +56,7 @@ def plan(name="protectai"):
 
 
 @pytest.mark.parametrize(
-    "name,expected", [("protectai", ["c12", "c8", "u4", "u1"]), ("accuknox", ["c7", "c12"])]
+    "name,expected", [("protectai", ["c12", "c8", "u4", "u1"]), ("accuknox", ["c7"])]
 )
 def test_plan_keeps_full_native_contract(name, expected):
     original = validate_config(preset(name))["baseline"]

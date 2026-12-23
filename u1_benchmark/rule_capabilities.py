@@ -30,6 +30,9 @@ CAPABILITIES = {
     "open": RuleCapability("generation", ("c4",)),
 }
 
+# Decoder (causal LM) backbones, including the Qwen3.5 backbone of d3_decision.
+DECODERS = ("halo", "shield", "hive", "open", "d3_decision", "nandi_generation")
+
 
 def capability(adapter: object) -> RuleCapability | None:
     """Return a declared boundary without guessing from a checkpoint name."""
@@ -68,19 +71,27 @@ def scope(adapter, rules, batch_size, length):
 
 def contract_exclusions(spec):
     """Rules whose native call boundary cannot preserve this declared task."""
+    excluded = {}
     if spec["adapter"] == "hive" and spec["scoring"].get("max_new_tokens", 1) != 1:
-        return {
-            "c13": "C13 requires max_new_tokens=1",
-            "u4": "Hive U4 requires one-token generation; KV-cache output unsupported",
-            "u1": "Hive U1 requires one-token generation; decode-step state unsupported",
-            "c15": "C15 requires one-token scoring; cached decode steps unsupported",
-        }
+        excluded.update(
+            {
+                "c13": "C13 requires max_new_tokens=1",
+                "u4": "Hive U4 requires one-token generation; KV-cache output unsupported",
+                "u1": "Hive U1 requires one-token generation; decode-step state unsupported",
+                "c15": "C15 requires one-token scoring; cached decode steps unsupported",
+            }
+        )
     if spec["adapter"] == "nandi_generation":
-        return {
-            "c12": "Nandi C12 BF16 drift compounds over cached decode steps; v6 RTX 5090 runs "
-            "changed 5-8 of 400 verdicts per cell (tolerance 4) with p95 reduction at most 8.1%",
-        }
-    return {}
+        excluded["c12"] = (
+            "Nandi C12 BF16 drift compounds over cached decode steps; v6 RTX 5090 runs "
+            "changed 5-8 of 400 verdicts per cell (tolerance 4) with p95 reduction at most 8.1%"
+        )
+    elif spec["adapter"] in DECODERS:
+        excluded["c12"] = (
+            "C12 is limited to encoders: fused projections shift decoder logits "
+            "and changed Nandi verdicts beyond tolerance"
+        )
+    return excluded
 
 
 def propose(spec, features, comparison, grid, bounds):
