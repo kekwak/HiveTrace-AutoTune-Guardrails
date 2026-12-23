@@ -1,5 +1,10 @@
 # Six-model operational harness
 
+[23 December 2026: release wheel on RTX 5090](../results/u1_handoff/2026-12-23-release-v010.md).
+The batch=1 rerun covers PromptGuard and both Opir models, not their full grids.
+All four candidate cells that previously ran out of memory during graph preparation
+reached measurement with U1 active. This does not establish a speedup in every cell.
+
 [RTX 5090, 15 December 2026: v6 results and OOM evidence](../results/u1_handoff/2026-12-15-v6/README.md).
 Seven of 20 cells passed; no candidate passed its entire grid.
 GLiGuard and Lunaris were not rerun.
