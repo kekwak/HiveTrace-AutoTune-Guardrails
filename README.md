@@ -65,9 +65,9 @@ gt serve --config runs/protectai/.private/evaluated_plan.json --variant baseline
 - Исполняемый CLI-план имеет `plan_version=2`; это не версия протокола измерений.
 - Guardrail Tuner применяет CUDA Graphs (`u1`) только при `batch=1` вместе с `u4`.
   В [PR #24](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/pull/24) изменили
-  управление памятью. [На RTX 5090](results/u1_handoff/2026-12-20-graph-replay.md)
-  подготовка прошла во всех четырёх ячейках с прежним OOM кандидата.
-  Это диагностика, а не повторный замер p95.
+  управление памятью. В [повторном замере на RTX 5090](results/u1_handoff/2026-12-23-release-v010.md)
+  графы подготовлены во всех четырёх ячейках с прежним OOM кандидата. У PromptGuard
+  B3 и B4 ускорение не прошло критерии приёмки. Большие батчи не перезапускали.
 - Публичный CLI: только `inspect`, `plan`, `eval`, `report`, `run`, `serve`.
 - `datasets`, `benchmark`, `optimize`, `tune-model`, `check-generation`, `compare-app`
   и экспортированный CPU-classifier удалены; скрытых aliases нет.

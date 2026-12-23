@@ -35,3 +35,8 @@ SHA256 локального сценария `u1-pr24-replay.py`:
 ba4580243bb62a742e5b90bb4b3dfd1936d60384b92f4585c44e493a3139e331  opir_multilang-B2-02/check.json
 31b454ebb830d97392ac018edaad531f7c0a08505fa7085e9c2c5eaae1e22b17  opir_large-B2-02/check.json
 ```
+
+## Обновление 23 декабря 2026
+
+После этой диагностики [отдельно измерили скорость](2026-12-23-release-v010.md)
+на релизном wheel с новым baseline и сеткой только для batch=1.
