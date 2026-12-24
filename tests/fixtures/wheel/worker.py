@@ -101,6 +101,7 @@ def synthetic_baseline(cfg, output):
     from u1_benchmark.core import digest, sha, write
     from u1_benchmark.v4_config import LEGACY_PROTOCOL_VERSION
     from u1_benchmark.v4_planning import schedule, smoke_plans
+    from u1_benchmark.v4_privacy import public_config
     from u1_benchmark.v4_report import build
 
     record("eval")
@@ -120,7 +121,8 @@ def synthetic_baseline(cfg, output):
         "schema_version": 4,
         "result_version": 4,
         "protocol_version": LEGACY_PROTOCOL_VERSION,
-        "config": cfg,
+        "config": public_config(cfg),
+        "variant_identities": {"baseline": digest(cfg["baseline"])},
         "source_inventory": {str(Path(__file__).resolve()): sha(Path(__file__))},
         "environment": environment,
         "data_manifest_sha256": cfg["data"]["manifest_sha256"],
