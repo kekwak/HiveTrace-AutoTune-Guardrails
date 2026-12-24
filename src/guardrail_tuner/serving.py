@@ -2,14 +2,19 @@
 
 import asyncio
 import json
+import logging
 import math
+import os
+import queue
 import sys
+import threading
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
-from typing import Any
+from typing import Any, TextIO
 
 from .chat_api import MAX_INPUTS, APIError, ChatAPI, InputRejected, invalid_request
 from .jsonl_process import OperationDiagnostics, WorkerDeadlineExceeded
@@ -82,6 +87,97 @@ class InvalidInput(ValueError):
 
 class ServeError(ValueError):
     """Public server diagnostic, never derived from model output or request data."""
+
+    def __init__(self, message: str, *, reported: bool = False) -> None:
+        super().__init__(message)
+        self.reported = reported
+
+
+class _DiagnosticWriter:
+    """Best-effort stderr output, isolated from HTTP deadlines and process exit."""
+
+    def __init__(self) -> None:
+        self._jobs: queue.Queue[tuple[str, TextIO] | None] = queue.Queue(maxsize=8)
+        self._closed = False
+        self._finished: Future[None] = Future()
+        self._thread = threading.Thread(target=self._work, daemon=True)
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._closed = True
+            self._finished.set_result(None)
+
+    def write(self, message: str) -> None:
+        if not self._closed:
+            with suppress(queue.Full):
+                self._jobs.put_nowait((message, sys.stderr))
+
+    def _work(self) -> None:
+        try:
+            while (job := self._jobs.get()) is not None:
+                message, stream = job
+                try:
+                    line = message + "\n"
+                    if stream is sys.__stderr__:
+                        # A full pipe may block this daemon indefinitely. Never
+                        # hold the buffered stream lock needed by Python at exit.
+                        os.write(stream.fileno(), line.encode("utf-8", errors="backslashreplace"))
+                    else:
+                        stream.write(line)
+                        stream.flush()
+                except Exception:
+                    pass
+        finally:
+            self._finished.set_result(None)
+
+    def stop(self) -> None:
+        if not self._closed:
+            self._closed = True
+            # Make room for the sentinel without waiting for a stalled writer.
+            if self._jobs.full():
+                with suppress(queue.Empty):
+                    self._jobs.get_nowait()
+            self._jobs.put_nowait(None)
+
+    async def close(self) -> None:
+        self.stop()
+        # Give healthy sinks a short asynchronous flush window, never join a
+        # thread that may be blocked in arbitrary stderr.write/flush code.
+        await asyncio.wait([asyncio.wrap_future(self._finished)], timeout=0.1)
+
+    def close_sync(self) -> None:
+        self.stop()
+        if self._thread.ident is not None:
+            self._thread.join(timeout=0.1)
+
+
+@contextmanager
+def _server_logging() -> Iterator[_DiagnosticWriter]:
+    """Keep Uvicorn startup and shutdown off stderr as well as request diagnostics."""
+    writer = _DiagnosticWriter()
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            writer.write(self.format(record))
+
+    handler = Handler()
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    previous = {}
+    try:
+        # Config(access_log=False) also mutates uvicorn.access with log_config=None.
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.asgi", "uvicorn.access"):
+            logger = logging.getLogger(name)
+            previous[logger] = logger.handlers, logger.level, logger.propagate
+            logger.handlers = [handler] if name != "uvicorn.access" else []
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+        yield writer
+    finally:
+        for logger, (handlers, level, propagate) in previous.items():
+            logger.handlers, logger.propagate = handlers, propagate
+            logger.setLevel(level)
+        handler.close()
+        writer.close_sync()
 
 
 class _ServeOperation(OperationDiagnostics):
@@ -175,6 +271,7 @@ def create_app(
     timed_count = 0
     queue_seconds = inference_seconds = 0.0
     operation = 0
+    diagnostic_writer: _DiagnosticWriter | None = None
 
     def report_timeout(scope: str, diagnostic: _ServeOperation) -> None:
         record = {"kind": "timeout", "scope": scope, **diagnostic.snapshot()}
@@ -186,12 +283,8 @@ def create_app(
                 if runner is not None
                 else {"phase": "unknown"}
             )
-        try:
-            print(
-                "U1_DIAGNOSTIC " + json.dumps(record, allow_nan=False), file=sys.stderr, flush=True
-            )
-        except (OSError, ValueError):
-            pass
+        if diagnostic_writer is not None:
+            diagnostic_writer.write("U1_DIAGNOSTIC " + json.dumps(record, allow_nan=False))
 
     def drain(force: bool = False) -> None:
         """Reject undispatched work; only a forced exit interrupts the active request."""
@@ -213,7 +306,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
         nonlocal ready, failed, rules, timed_count, queue_seconds, inference_seconds, stopping
+        nonlocal diagnostic_writer
         control = WorkerControl()
+        # Reserve the writer before model loading can exhaust the thread quota.
+        diagnostic_writer = app.state.server_writer or _DiagnosticWriter()
         app.state.control = control
         startup_diagnostic = _ServeOperation()
         startup_diagnostic.dispatch(control, "load")
@@ -349,8 +445,11 @@ def create_app(
             done, _ = await asyncio.wait([cleanup], timeout=max(0, stop_by - time.monotonic()))
             if not done:
                 app.state.failure = "Worker shutdown deadline exceeded"
+            if app.state.server_writer is None:
+                await diagnostic_writer.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.server_writer = None
     app.add_middleware(_BoundedSend)
     app.state.failure = None
     app.state.control = None
@@ -579,19 +678,22 @@ def serve_http(
                 await asyncio.wait([future], timeout=max(0, deadline - time.monotonic()))
             await super().shutdown(sockets=sockets)
 
-    server = InferenceServer(
-        uvicorn.Config(
-            app,
-            host=host,
-            port=port,
-            http=_http_protocol(),
-            access_log=False,
-            timeout_graceful_shutdown=SEND_GRACE,
+    with _server_logging() as writer:
+        app.state.server_writer = writer
+        server = InferenceServer(
+            uvicorn.Config(
+                app,
+                host=host,
+                port=port,
+                http=_http_protocol(),
+                access_log=False,
+                log_config=None,
+                timeout_graceful_shutdown=SEND_GRACE,
+            )
         )
-    )
-    app.state.request_exit = lambda: setattr(server, "should_exit", True)
-    server.run()
-    if app.state.failure:
-        raise ServeError(app.state.failure)
-    if not server.started:
-        raise ServeError("HTTP server failed to start")
+        app.state.request_exit = lambda: setattr(server, "should_exit", True)
+        server.run()
+        if app.state.failure or not server.started:
+            failure = app.state.failure or "HTTP server failed to start"
+            writer.write(f"guardrail-tuner: {failure}")
+            raise ServeError(failure, reported=True)

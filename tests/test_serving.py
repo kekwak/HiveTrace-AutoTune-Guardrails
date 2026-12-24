@@ -1,5 +1,8 @@
 import asyncio
+import logging
+import sys
 import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -7,6 +10,161 @@ import pytest
 from guardrail_tuner.serving import create_app
 
 pytest.importorskip("fastapi")
+
+
+def test_server_logging_restores_host_loggers_on_failure():
+    from guardrail_tuner.serving import _server_logging
+
+    def snapshot():
+        return {
+            logger.name: (list(logger.handlers), logger.level, logger.propagate)
+            for logger in map(
+                logging.getLogger, ("uvicorn", "uvicorn.error", "uvicorn.asgi", "uvicorn.access")
+            )
+        }
+
+    before = snapshot()
+    with pytest.raises(RuntimeError, match="startup failed"), _server_logging():
+        assert not logging.getLogger("uvicorn.error").propagate
+        assert not logging.getLogger("uvicorn.access").handlers
+        raise RuntimeError("startup failed")
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("blocked_method", ["write", "flush"])
+def test_diagnostic_writer_bounds_jobs_and_shutdown_with_stalled_sink(monkeypatch, blocked_method):
+    from guardrail_tuner.serving import _DiagnosticWriter
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+
+    stream = Mock()
+    getattr(stream, blocked_method).side_effect = blocked
+    monkeypatch.setattr(sys, "stderr", stream)
+    writer = _DiagnosticWriter()
+
+    async def exercise():
+        writer.write("first")
+        assert await asyncio.to_thread(entered.wait, 1)
+        for _ in range(1000):
+            writer.write("queued")
+        assert writer._jobs.qsize() == 8
+        assert writer._thread.daemon
+        started = time.monotonic()
+        await asyncio.wait_for(writer.close(), 0.5)
+        assert time.monotonic() - started < 0.5
+        assert writer._thread.is_alive()
+        queued = writer._jobs.qsize()
+        writer.write("after shutdown")
+        assert writer._jobs.qsize() == queued
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        writer._thread.join(timeout=1)
+    assert not writer._thread.is_alive()
+
+
+def test_diagnostic_writer_thread_exhaustion_is_best_effort(monkeypatch):
+    from guardrail_tuner.serving import _DiagnosticWriter
+
+    monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("no threads")))
+    writer = _DiagnosticWriter()
+    writer.write("discarded")
+    asyncio.run(writer.close())
+    assert writer._jobs.empty()
+
+
+@pytest.mark.parametrize("scope", ["http", "worker", "startup"])
+def test_stalled_diagnostic_does_not_block_deadlines_or_cleanup(monkeypatch, scope):
+    from httpx import ASGITransport, AsyncClient
+
+    entered = threading.Event()
+    release = threading.Event()
+    model_entered = threading.Event()
+    model_release = threading.Event()
+
+    def write(message):
+        if message.startswith("U1_DIAGNOSTIC "):
+            entered.set()
+            assert release.wait(5)
+        return len(message)
+
+    monkeypatch.setattr(sys, "stderr", Mock(write=Mock(side_effect=write)))
+
+    def hang():
+        model_entered.set()
+        assert model_release.wait(5)
+
+    runtime = Mock(spec=["predict", "close"])
+    runtime.predict.side_effect = lambda inputs: hang() if scope == "worker" else inputs
+
+    def load(control):
+        if scope == "startup":
+            hang()
+        return runtime
+
+    app = create_app(
+        load,
+        timeout=0.1 if scope == "http" else 2,
+        inference_timeout=0.2,
+        load_timeout=0.1 if scope == "startup" else 2,
+    )
+    app.state.request_exit = Mock()
+
+    async def slow_body():
+        yield b'{"inputs":'
+        await asyncio.sleep(5)
+
+    async def exercise():
+        started = time.monotonic()
+        if scope == "startup":
+            with pytest.raises(RuntimeError, match="Model startup deadline exceeded"):
+                async with app.router.lifespan_context(app):
+                    pytest.fail("hung loader became ready")
+            assert time.monotonic() - started < 2
+            assert entered.is_set()
+            return
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            if scope == "http":
+                assert (await client.post("/infer", content=slow_body())).status_code == 504
+                assert await asyncio.to_thread(entered.wait, 1)
+                assert (await client.get("/readyz")).status_code == 200
+                assert (await client.post("/infer", json={"inputs": ["next"]})).status_code == 200
+            else:
+                active = asyncio.create_task(client.post("/infer", json={"inputs": ["first"]}))
+                assert await asyncio.to_thread(model_entered.wait, 1)
+                queued = asyncio.create_task(client.post("/infer", json={"inputs": ["queued"]}))
+                for _ in range(100):
+                    if "guardrail_inference_queue_depth 1" in (await client.get("/metrics")).text:
+                        break
+                    await asyncio.sleep(0.001)
+                else:
+                    pytest.fail("request did not enter the queue")
+                responses = await asyncio.wait_for(asyncio.gather(active, queued), 1)
+                assert [response.status_code for response in responses] == [504, 503]
+                assert await asyncio.to_thread(entered.wait, 1)
+                app.state.request_exit.assert_called_once()
+                assert (await client.get("/readyz")).status_code == 503
+                assert runtime.predict.call_count == 1
+                model_release.set()
+        assert time.monotonic() - started < 2
+        assert not release.is_set(), "shutdown waited for the diagnostic sink"
+        runtime.close.assert_called_once()
+
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), 3))
+    finally:
+        model_release.set()
+        release.set()
 
 
 def test_readiness_warmup_and_failure():

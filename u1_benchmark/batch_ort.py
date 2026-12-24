@@ -1,4 +1,5 @@
 """Batched IOBinding around the pinned export and metadata-cpu-v1 validators."""
+import hashlib
 import json
 from pathlib import Path
 
@@ -34,11 +35,32 @@ def placement_evidence(evidence, shapes, profile, *, external=False):
     evidence = dict(evidence, checked_shapes=[list(s) for s in sorted(shapes)])
     if external:
         evidence['cpu_events'] = [
-            {**{k: v for k, v in event.items() if k != 'name'},
+            {**{k: event[k] for k in ('op', 'inputs', 'outputs', 'failures')},
              'node_sha256': digest(event['name'])} for event in evidence['cpu_events']]
     else:
         evidence['profile'] = profile.name
     return evidence
+
+
+def _save_placement(root, graph, evidence):
+    """Write one immutable, graph-bound proof per validation, outside latency."""
+    from .core import digest, sha
+    from .v4_report import verify_placement
+
+    verify_placement(evidence, closed=True)
+    document = {'inventory_sha256': digest(graph), 'placement': evidence}
+    data = json.dumps(document, allow_nan=False, sort_keys=True, separators=(',', ':')).encode()
+    checksum = hashlib.sha256(data).hexdigest()
+    path = root / 'ort-placement' / (checksum + '.json')
+    path.parent.mkdir(exist_ok=True)
+    if path.exists():
+        if sha(path) != checksum:
+            raise ValueError('Existing ONNX proof differs from its digest')
+    else:
+        pending = path.with_suffix('.tmp')
+        pending.write_bytes(data)
+        pending.replace(path)
+    return {'placement_sha256': checksum}
 
 
 def record_placement(adapter, evidence, shapes, **settings):
@@ -51,7 +73,13 @@ def record_placement(adapter, evidence, shapes, **settings):
         ort['checked_shape_count'] = len(shapes)
         adapter.metadata.pop('batch_ort_checked_shapes', None)
     else:
-        ort['placement_validations'] = ort.get('placement_validations', []) + [evidence]
+        root = getattr(adapter, '_ort_evidence_root', None)
+        check = evidence
+        if root is not None:
+            check = _save_placement(root, ort['onnx_artifact'], evidence)
+            # Backend proofs are copied into every subsequent stage as well.
+            evidence = {k: evidence[k] for k in ('policy', 'passed', 'executed_providers')}
+        ort['placement_validations'] = ort.get('placement_validations', []) + [check]
         adapter.metadata['batch_ort_checked_shapes'] = [list(s) for s in sorted(shapes)]
     adapter.metadata.update(ort=ort, ort_evidence=evidence, ort_profile_active_during_latency=False)
 

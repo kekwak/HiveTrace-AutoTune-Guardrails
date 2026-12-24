@@ -11,6 +11,9 @@ ACCEPTANCE_VERSION = 1
 LEGACY_PROTOCOL_VERSION = "u1-static-batch-v4"
 PROTOCOL_VERSION = "u1-static-batch-v4-reuse-v1"
 MONITOR_VERSION = "nvidia-smi-stream-100ms-v2"
+PROFILE_TRACES = ("short.trace.json.gz", "long.trace.json.gz")
+ONNX_PLACEMENT_FORMAT = "sha256-v1"
+QUALITY_EXCLUSIONS = frozenset({"target_mismatch", "over_limit", "not_applicable", "error"})
 CACHE_POLICY = {"runtime": "retain_within_worker", "request_state": "independent",
                 "disk_compiler": "worker_private", "filesystem": "uncontrolled",
                 "empty_cache_between_stages": False}

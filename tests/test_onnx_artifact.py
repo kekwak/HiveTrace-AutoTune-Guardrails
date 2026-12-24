@@ -685,6 +685,90 @@ def test_widened_integer_matmul_cannot_masquerade_as_fp32(graph, external):
         artifacts.describe(path, variant, [1, 2])
 
 
+@pytest.mark.parametrize('dtype', ['int8', 'uint8', 'int16', 'uint16'])
+@pytest.mark.parametrize('wide', ['INT32', 'INT64'])
+@pytest.mark.parametrize('cast', ['Cast', 'CastLike'])
+@pytest.mark.parametrize(
+    'layout', ['before_gather', 'after_gather', 'captured', 'returned', 'local'])
+@pytest.mark.parametrize('constant', [False, True])
+def test_narrow_embedding_provenance_survives_widening(
+        graph, dtype, wide, cast, layout, constant):
+    import numpy as np
+    import onnx
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    tensor = onnx.numpy_helper.from_array(embedding.astype(getattr(np, dtype)), name='embedding')
+    del model.graph.node[:]
+    del model.graph.initializer[:]
+    if constant:
+        model.graph.node.append(onnx.helper.make_node('Constant', [], ['embedding'], value=tensor))
+    else:
+        model.graph.initializer.append(tensor)
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('wide_reference', getattr(onnx.TensorProto, wide), [], [0]),
+        onnx.helper.make_tensor('float_reference', onnx.TensorProto.FLOAT, [], [0.]),
+        onnx.helper.make_tensor('condition', onnx.TensorProto.BOOL, [], [True]),
+    ])
+
+    def convert(source, output, target):
+        if cast == 'Cast':
+            return onnx.helper.make_node('Cast', [source], [output],
+                                         to=getattr(onnx.TensorProto, target))
+        reference = 'float_reference' if target == 'FLOAT' else 'wide_reference'
+        return onnx.helper.make_node('CastLike', [source, reference], [output])
+
+    if layout == 'after_gather':
+        model.graph.node.append(onnx.helper.make_node(
+            'Gather', ['embedding', 'input_ids'], ['narrow'], axis=0))
+        source = 'narrow'
+    else:
+        source = 'embedding'
+    model.graph.node.extend([
+        onnx.helper.make_node('Identity', [source], ['aliased']),
+        convert('aliased', 'wide', wide),
+        onnx.helper.make_node('Identity', ['wide'], ['weights']),
+    ])
+    if layout == 'captured':
+        branch = onnx.helper.make_graph([
+            onnx.helper.make_node('Gather', ['weights', 'input_ids'], ['tokens'], axis=0),
+            convert('tokens', 'result', 'FLOAT'),
+        ], 'captured_weights', [], [onnx.helper.make_tensor_value_info(
+            'result', onnx.TensorProto.FLOAT, ['batch', 'tokens', 4])])
+        model.graph.node.append(onnx.helper.make_node(
+            'If', ['condition'], ['hidden'], then_branch=branch, else_branch=branch))
+    else:
+        if layout == 'returned':
+            branch = onnx.helper.make_graph([
+                onnx.helper.make_node('Identity', ['weights'], ['result']),
+            ], 'returned_weights', [], [onnx.helper.make_tensor_value_info(
+                'result', getattr(onnx.TensorProto, wide), [8, 4])])
+            model.graph.node.append(onnx.helper.make_node(
+                'If', ['condition'], ['returned'], then_branch=branch, else_branch=branch))
+            source = 'returned'
+        else:
+            source = 'weights'
+        if layout == 'after_gather':
+            model.graph.node.append(convert(source, 'hidden', 'FLOAT'))
+        else:
+            model.graph.node.extend([
+                convert(source, 'float_weights', 'FLOAT'),
+                onnx.helper.make_node('Gather', ['float_weights', 'input_ids'], ['hidden'], axis=0),
+            ])
+    if layout == 'local':
+        local_weights = [] if constant else [deepcopy(model.graph.initializer[0])]
+        if not constant:
+            del model.graph.initializer[0]
+        branch = onnx.helper.make_graph(list(model.graph.node), 'local_weights', [],
+                                         list(model.graph.output), local_weights)
+        del model.graph.node[:]
+        model.graph.node.append(onnx.helper.make_node(
+            'If', ['condition'], ['hidden'], then_branch=branch, else_branch=branch))
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    with pytest.raises(artifacts.ONNXArtifactError, match='quantized.*FP32'):
+        artifacts.describe(path, variant, [1, 2])
+
+
 def test_matmul_integer_followed_by_fp32_cast_is_rejected(graph):
     import onnx
     path, variant, _ = graph()
@@ -803,6 +887,414 @@ def test_integer_metadata_and_token_ops_remain_supported_and_execute(graph, exte
             actual, = session.run(None, {'input_ids': ids, 'attention_mask': mask})
             np.testing.assert_array_equal(actual, embedding[np.where(mask, ids, 0)])
         del session
+
+
+def _layout_roundtrip(op, source, output):
+    import onnx
+    make = onnx.helper.make_node
+    if op == 'Transpose':
+        return [make(op, [source], ['layout_mid'], perm=[1, 0]),
+                make(op, ['layout_mid'], [output], perm=[1, 0])]
+    if op in ('Unsqueeze', 'Squeeze'):
+        return [make('Unsqueeze', [source, 'layout_axes'], ['layout_mid']),
+                make('Squeeze', ['layout_mid', 'layout_axes'], [output])]
+    if op == 'Flatten':
+        return [make(op, [source], [output], axis=1)]
+    return [make('Shape', [source], ['layout_shape']),
+            make(op, [source, 'layout_shape'], [output])]
+
+
+@pytest.mark.parametrize('layout', ['Reshape', 'Transpose', 'Unsqueeze', 'Squeeze',
+                                    'Flatten', 'Expand'])
+@pytest.mark.parametrize('position', ['before_widening', 'after_widening', 'after_gather'])
+@pytest.mark.parametrize('wide', ['INT32', 'INT64'])
+def test_narrow_embedding_provenance_survives_layout(graph, layout, position, wide):
+    import numpy as np
+    import onnx
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    model.graph.initializer[0].CopyFrom(onnx.numpy_helper.from_array(
+        embedding.astype(np.uint8), name='embedding'))
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('layout_axes', onnx.TensorProto.INT64, [1], [0]),
+        onnx.helper.make_tensor('scale', onnx.TensorProto.FLOAT, [], [0.5]),
+    ])
+    del model.graph.node[:]
+    source = 'embedding'
+    if position == 'after_gather':
+        model.graph.node.append(onnx.helper.make_node(
+            'Gather', [source, 'input_ids'], ['gathered'], axis=0))
+        # Keep the layout helper's rank-two input while retaining the gathered values.
+        model.graph.node.append(onnx.helper.make_node(
+            'Flatten', ['gathered'], ['flat'], axis=2))
+        source = 'flat'
+    if position != 'before_widening':
+        model.graph.node.append(onnx.helper.make_node(
+            'Cast', [source], ['wide'], to=getattr(onnx.TensorProto, wide)))
+        source = 'wide'
+    model.graph.node.extend(_layout_roundtrip(layout, source, 'laid_out'))
+    source = 'laid_out'
+    if position == 'before_widening':
+        model.graph.node.append(onnx.helper.make_node(
+            'Cast', [source], ['wide'], to=getattr(onnx.TensorProto, wide)))
+        source = 'wide'
+    if position != 'after_gather':
+        model.graph.node.append(onnx.helper.make_node(
+            'Gather', [source, 'input_ids'], ['gathered'], axis=0))
+        source = 'gathered'
+    else:
+        model.graph.node.extend([
+            onnx.helper.make_node('Shape', ['input_ids'], ['ids_shape']),
+            onnx.helper.make_node('Constant', [], ['width'], value=onnx.helper.make_tensor(
+                'width_value', onnx.TensorProto.INT64, [1], [4])),
+            onnx.helper.make_node('Concat', ['ids_shape', 'width'], ['hidden_shape'], axis=0),
+            onnx.helper.make_node('Reshape', [source, 'hidden_shape'], ['restored']),
+        ])
+        source = 'restored'
+    model.graph.node.extend([
+        onnx.helper.make_node('Cast', [source], ['floating'], to=onnx.TensorProto.FLOAT),
+        onnx.helper.make_node('Mul', ['floating', 'scale'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    with pytest.raises(artifacts.ONNXArtifactError, match='quantized.*FP32'):
+        artifacts.describe(path, variant, [1, 2])
+
+
+@pytest.mark.parametrize('after_gather', [False, True])
+@pytest.mark.parametrize('operator', ['Add', 'Sub', 'Mul', 'Div', 'Mod', 'Pow',
+                                      'Neg', 'Abs', 'Min', 'Max'])
+def test_narrow_weight_integer_arithmetic_is_rejected(graph, after_gather, operator):
+    import numpy as np
+    import onnx
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    model.graph.initializer[0].CopyFrom(onnx.numpy_helper.from_array(
+        embedding.astype(np.uint8), name='embedding'))
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('zero_point', onnx.TensorProto.INT32, [], [1]),
+        onnx.helper.make_tensor('scale', onnx.TensorProto.FLOAT, [], [0.5]),
+    ])
+    make = onnx.helper.make_node
+    del model.graph.node[:]
+    model.graph.node.append(make('Cast', ['embedding'], ['wide'],
+                                 to=onnx.TensorProto.INT32))
+    source = 'wide'
+    if after_gather:
+        model.graph.node.append(make('Gather', [source, 'input_ids'], ['gathered'], axis=0))
+        source = 'gathered'
+    operands = [source] if operator in ('Neg', 'Abs') else [source, 'zero_point']
+    model.graph.node.append(make(operator, operands, ['adjusted']))
+    source = 'adjusted'
+    if not after_gather:
+        model.graph.node.append(make('Gather', [source, 'input_ids'], ['gathered'], axis=0))
+        source = 'gathered'
+    model.graph.node.extend([
+        make('Cast', [source], ['floating'], to=onnx.TensorProto.FLOAT),
+        make('Mul', ['floating', 'scale'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    with pytest.raises(artifacts.ONNXArtifactError, match='quantized.*FP32'):
+        artifacts.describe(path, variant, [1, 2])
+
+
+@pytest.mark.parametrize('dtype', ['UINT8', 'INT16'])
+@pytest.mark.parametrize('widen_first', [False, True])
+def test_narrow_mask_integer_arithmetic_remains_metadata(graph, dtype, widen_first):
+    import numpy as np
+    import onnx
+    ort = pytest.importorskip('onnxruntime')
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    model.graph.node[0].output[0] = 'tokens'
+    integer_type = onnx.TensorProto.INT32 if widen_first else getattr(onnx.TensorProto, dtype)
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('zero', integer_type, [], [0]),
+        onnx.helper.make_tensor('axes', onnx.TensorProto.INT64, [1], [2]),
+    ])
+    make = onnx.helper.make_node
+    model.graph.node.append(make('Cast', ['attention_mask'], ['short_mask'],
+                                 to=getattr(onnx.TensorProto, dtype)))
+    source = 'short_mask'
+    if widen_first:
+        model.graph.node.append(make('Cast', [source], ['wide_mask'],
+                                     to=onnx.TensorProto.INT32))
+        source = 'wide_mask'
+    model.graph.node.extend([
+        make('Sub', [source, 'zero' if widen_first else source], ['adjusted']),
+        make('Cast', ['adjusted'], ['mask'], to=onnx.TensorProto.FLOAT),
+        make('Unsqueeze', ['mask', 'axes'], ['expanded']),
+        make('Mul', ['tokens', 'expanded'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    artifacts.describe(path, variant, [1, 2])
+    # ORT has no CPU Sub kernel for the narrow integer types.
+    if widen_first:
+        session = ort.InferenceSession(str(path), providers=['CPUExecutionProvider'])
+        ids = np.array([[0, 1, 7], [3, 2, 4]], dtype=np.int64)
+        mask = ids % 2
+        actual, = session.run(None, {'input_ids': ids, 'attention_mask': mask})
+        np.testing.assert_array_equal(actual, embedding[ids] * mask[..., None])
+
+
+@pytest.mark.parametrize('constant_node', [True, False])
+@pytest.mark.parametrize('dims', [[], [1]])
+def test_inverted_mask_allows_narrow_scalar_not_tensor(graph, constant_node, dims):
+    import numpy as np
+    import onnx
+    ort = pytest.importorskip('onnxruntime')
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    model.graph.node[0].output[0] = 'tokens'
+    make = onnx.helper.make_node
+    one = onnx.helper.make_tensor('one', onnx.TensorProto.UINT8, dims, [1])
+    if constant_node:
+        model.graph.node.append(make('Constant', [], ['one'], value=one))
+    else:
+        model.graph.initializer.append(one)
+    model.graph.initializer.append(
+        onnx.helper.make_tensor('axes', onnx.TensorProto.INT64, [1], [2]))
+    model.graph.node.extend([
+        make('Cast', ['one'], ['wide'], to=onnx.TensorProto.INT64),
+        make('Sub', ['wide', 'attention_mask'], ['adjusted']),
+        make('Cast', ['adjusted'], ['mask'], to=onnx.TensorProto.FLOAT),
+        make('Unsqueeze', ['mask', 'axes'], ['expanded']),
+        make('Mul', ['tokens', 'expanded'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    if dims:
+        with pytest.raises(artifacts.ONNXArtifactError, match='quantized.*FP32'):
+            artifacts.describe(path, variant, [1, 2])
+        return
+    artifacts.describe(path, variant, [1, 2])
+    session = ort.InferenceSession(str(path), providers=['CPUExecutionProvider'])
+    ids = np.array([[0, 1, 7], [3, 2, 4]], dtype=np.int64)
+    mask = ids % 2
+    actual, = session.run(None, {'input_ids': ids, 'attention_mask': mask})
+    np.testing.assert_array_equal(actual, embedding[ids] * (1 - mask[..., None]))
+
+
+@pytest.mark.parametrize('dtype', ['INT16', 'UINT16'])
+@pytest.mark.parametrize('layout', ['Reshape', 'Transpose', 'Unsqueeze', 'Squeeze',
+                                    'Flatten', 'Expand'])
+@pytest.mark.parametrize('cast_first', [False, True])
+def test_narrow_mask_conversion_is_not_a_weight(graph, dtype, layout, cast_first):
+    import numpy as np
+    import onnx
+    ort = pytest.importorskip('onnxruntime')
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    model.graph.node[0].output[0] = 'tokens'
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('axes', onnx.TensorProto.INT64, [1], [2]),
+        onnx.helper.make_tensor('layout_axes', onnx.TensorProto.INT64, [1], [0]),
+    ])
+    model.graph.node.append(
+        onnx.helper.make_node('Cast', ['attention_mask'], ['short_mask'],
+                              to=getattr(onnx.TensorProto, dtype)))
+    if cast_first:
+        model.graph.node.append(onnx.helper.make_node(
+            'Cast', ['short_mask'], ['float_mask'], to=onnx.TensorProto.FLOAT))
+        model.graph.node.extend(_layout_roundtrip(layout, 'float_mask', 'mask'))
+    else:
+        model.graph.node.extend(_layout_roundtrip(layout, 'short_mask', 'laid_out'))
+        model.graph.node.append(onnx.helper.make_node(
+            'Cast', ['laid_out'], ['mask'], to=onnx.TensorProto.FLOAT))
+    model.graph.node.extend([
+        onnx.helper.make_node('Unsqueeze', ['mask', 'axes'], ['expanded']),
+        onnx.helper.make_node('Mul', ['tokens', 'expanded'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    artifacts.describe(path, variant, [1, 2])
+    session = ort.InferenceSession(str(path), providers=['CPUExecutionProvider'])
+    ids = np.array([[0, 1, 7], [3, 2, 4]], dtype=np.int64)
+    mask = ids % 2
+    actual, = session.run(None, {'input_ids': ids, 'attention_mask': mask})
+    np.testing.assert_array_equal(actual, embedding[ids] * mask[..., None])
+
+
+def test_narrow_integer_metadata_does_not_taint_fp32_data(graph):
+    import numpy as np
+    import onnx
+    ort = pytest.importorskip('onnxruntime')
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('narrow_index', onnx.TensorProto.UINT8, [1], [1]),
+        onnx.helper.make_tensor('narrow_shape', onnx.TensorProto.INT8, [8, 4], [0] * 32),
+        onnx.helper.make_tensor('condition', onnx.TensorProto.BOOL, [], [True]),
+    ])
+    branch = onnx.helper.make_graph([
+        onnx.helper.make_node('Cast', ['narrow_index'], ['wide_index'], to=onnx.TensorProto.INT64),
+        onnx.helper.make_node('Identity', ['wide_index'], ['result']),
+    ], 'metadata_branch', [], [
+        onnx.helper.make_tensor_value_info('result', onnx.TensorProto.INT64, [1])])
+    del model.graph.node[:]
+    model.graph.node.extend([
+        onnx.helper.make_node('If', ['condition'], ['index'],
+                              then_branch=branch, else_branch=branch),
+        onnx.helper.make_node('Cast', ['input_ids'], ['ids8'], to=onnx.TensorProto.INT8),
+        onnx.helper.make_node('Identity', ['ids8'], ['token_ids']),
+        onnx.helper.make_node('CastLike', ['token_ids', 'index'], ['ids']),
+        onnx.helper.make_node('CastLike', ['embedding', 'index'], ['integer_embedding']),
+        onnx.helper.make_node('Cast', ['integer_embedding'], ['float_embedding'],
+                              to=onnx.TensorProto.FLOAT),
+        onnx.helper.make_node('Gather', ['float_embedding', 'ids'], ['tokens'], axis=0),
+        onnx.helper.make_node('Shape', ['narrow_shape'], ['embedding_shape']),
+        onnx.helper.make_node('Gather', ['embedding_shape', 'index'], ['width'], axis=0),
+        onnx.helper.make_node('Shape', ['input_ids'], ['input_shape']),
+        onnx.helper.make_node('Concat', ['input_shape', 'width'], ['hidden_shape'], axis=0),
+        onnx.helper.make_node('Reshape', ['tokens', 'hidden_shape'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    artifacts.describe(path, variant, [1, 2])
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    session = ort.InferenceSession(str(path), sess_options=options,
+                                  providers=['CPUExecutionProvider'])
+    ids = np.array([[0, 1, 7], [3, 2, 4]], dtype=np.int64)
+    actual, = session.run(None, {'input_ids': ids, 'attention_mask': np.ones_like(ids)})
+    np.testing.assert_array_equal(actual, embedding[ids])
+
+
+@pytest.mark.parametrize('router', ['Split', 'Concat', 'Where'])
+@pytest.mark.parametrize('other', ['narrow', 'unknown', 'metadata'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_widened_narrow_weights_survive_data_routers(graph, router, other, reverse):
+    import numpy as np
+    import onnx
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    model.graph.initializer[0].CopyFrom(onnx.numpy_helper.from_array(
+        embedding.astype(np.uint8), name='embedding'))
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('ordinary', onnx.TensorProto.INT64, [8, 4], [0] * 32),
+        onnx.helper.make_tensor('parts', onnx.TensorProto.INT64, [2], [4, 4]),
+        onnx.helper.make_tensor('condition', onnx.TensorProto.BOOL, [], [True]),
+    ])
+    del model.graph.node[:]
+    make = onnx.helper.make_node
+    model.graph.node.append(make('Cast', ['embedding'], ['wide'], to=onnx.TensorProto.INT64))
+    alternative = {'narrow': 'wide', 'unknown': 'ordinary', 'metadata': 'attention_mask'}[other]
+    operands = ['wide', alternative]
+    if reverse:
+        operands.reverse()
+    if router == 'Split':
+        model.graph.node.extend([
+            make('Split', ['wide', 'parts'], ['left', 'right'], axis=0),
+            make('Concat', ['left', 'right'], ['routed'], axis=0),
+        ])
+    elif router == 'Where':
+        model.graph.node.append(make('Where', ['condition', *operands], ['routed']))
+    else:
+        model.graph.node.append(make('Concat', operands, ['routed'], axis=0))
+    model.graph.node.extend([
+        make('Cast', ['routed'], ['floating'], to=onnx.TensorProto.FLOAT),
+        make('Gather', ['floating', 'input_ids'], ['hidden'], axis=0),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    with pytest.raises(artifacts.ONNXArtifactError, match='quantized.*FP32'):
+        artifacts.describe(path, variant, [1, 2])
+
+
+@pytest.mark.parametrize('router', ['Concat', 'Split', 'If'])
+def test_int16_mask_routing_remains_metadata_and_executes(graph, router):
+    import numpy as np
+    import onnx
+    ort = pytest.importorskip('onnxruntime')
+    path, variant, embedding = graph()
+    model = onnx.load(str(path))
+    make = onnx.helper.make_node
+    model.graph.node[0].output[0] = 'tokens'
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('axes', onnx.TensorProto.INT64, [1], [2]),
+        onnx.helper.make_tensor('parts', onnx.TensorProto.INT64, [2], [1, 1]),
+        onnx.helper.make_tensor('condition', onnx.TensorProto.BOOL, [], [True]),
+    ])
+    model.graph.node.extend([
+        make('Cast', ['attention_mask'], ['short_mask'], to=onnx.TensorProto.INT16),
+        make('Unsqueeze', ['short_mask', 'axes'], ['expanded']),
+    ])
+    if router == 'If':
+        branch = onnx.helper.make_graph([
+            make('Identity', ['expanded'], ['result']),
+        ], 'mask_branch', [], [onnx.helper.make_tensor_value_info(
+            'result', onnx.TensorProto.INT16, ['batch', 'tokens', 1])])
+        model.graph.node.append(make('If', ['condition'], ['routed'],
+                                     then_branch=branch, else_branch=branch))
+    else:
+        model.graph.node.append(make('Concat', ['expanded', 'expanded'], ['joined'], axis=2))
+        if router == 'Split':
+            model.graph.node.append(make('Split', ['joined', 'parts'], ['routed', 'unused'],
+                                         axis=2))
+        else:
+            model.graph.initializer.append(
+                onnx.helper.make_tensor('first', onnx.TensorProto.INT64, [1], [0]))
+            model.graph.node.append(make('Gather', ['joined', 'first'], ['routed'], axis=2))
+    model.graph.node.extend([
+        make('Cast', ['routed'], ['mask'], to=onnx.TensorProto.FLOAT),
+        make('Mul', ['tokens', 'mask'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    artifacts.describe(path, variant, [1, 2])
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    session = ort.InferenceSession(str(path), sess_options=options,
+                                  providers=['CPUExecutionProvider'])
+    ids = np.array([[0, 1, 7], [3, 2, 4]], dtype=np.int64)
+    mask = ids % 2
+    actual, = session.run(None, {'input_ids': ids, 'attention_mask': mask})
+    np.testing.assert_array_equal(actual, embedding[ids] * mask[..., None])
+
+
+@pytest.mark.parametrize('swap_else', [False, True])
+@pytest.mark.parametrize('selected', [0, 1])
+def test_if_origins_join_corresponding_outputs_not_whole_branches(graph, swap_else, selected):
+    import onnx
+    path, variant, _ = graph()
+    model = onnx.load(str(path))
+    make = onnx.helper.make_node
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('condition', onnx.TensorProto.BOOL, [], [True]),
+        onnx.helper.make_tensor('short_weight', onnx.TensorProto.INT16, [1, 1], [1]),
+        onnx.helper.make_tensor('axes', onnx.TensorProto.INT64, [1], [2]),
+    ])
+    model.graph.node[0].output[0] = 'tokens'
+    model.graph.node.append(make('Cast', ['attention_mask'], ['short_mask'],
+                                 to=onnx.TensorProto.INT16))
+
+    def branch(name, swapped):
+        sources = ['short_mask', 'short_weight']
+        if swapped:
+            sources.reverse()
+        return onnx.helper.make_graph([
+            make('Identity', [source], [f'result_{index}'])
+            for index, source in enumerate(sources)
+        ], name, [], [onnx.helper.make_tensor_value_info(
+            f'result_{index}', onnx.TensorProto.INT16, ['batch', 'tokens'])
+            for index in range(2)])
+
+    model.graph.node.extend([
+        make('If', ['condition'], ['first', 'second'],
+             then_branch=branch('then', False), else_branch=branch('else', swap_else)),
+        make('Cast', [['first', 'second'][selected]], ['mask'], to=onnx.TensorProto.FLOAT),
+        make('Unsqueeze', ['mask', 'axes'], ['expanded']),
+        make('Mul', ['tokens', 'expanded'], ['hidden']),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    path.write_bytes(model.SerializeToString())
+    if selected or swap_else:
+        with pytest.raises(artifacts.ONNXArtifactError, match='quantized.*FP32'):
+            artifacts.describe(path, variant, [1, 2])
+    else:
+        artifacts.describe(path, variant, [1, 2])
 
 
 @pytest.mark.parametrize('version', [12, 13])

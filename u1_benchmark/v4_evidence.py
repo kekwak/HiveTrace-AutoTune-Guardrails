@@ -16,7 +16,8 @@ import time
 import zipfile
 
 from .core import CLI_PACKAGE, ROOT, digest, read, sha, write
-from .v4_config import MONITOR_VERSION, PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, ConfigurationError, supported_result
+from .v4_config import (MONITOR_VERSION, PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION,
+                        PROFILE_TRACES, ConfigurationError, supported_result)
 
 
 def auth_check(config):
@@ -183,10 +184,16 @@ def reference_folder(path):
                 target = (root / entry.filename).resolve()
                 if not target.is_relative_to(root) or (entry.external_attr >> 16) & 0o170000 == 0o120000:
                     raise ConfigurationError("Unsafe archive member")
-                if entry.is_dir() or target.suffix not in {".json", ".jsonl"}:
+                # Only profile evidence is needed alongside JSON. Keep gzip
+                # bytes opaque; never expand trace payloads during replay.
+                profile = (target.name in PROFILE_TRACES and target.parent.name.isdecimal()
+                           and target.parent.parent.name == "jobs")
+                if entry.is_dir() or (target.suffix not in {".json", ".jsonl"} and not profile):
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(entry) as source, target.open("wb") as dest:
+                if target.exists():
+                    raise ConfigurationError("Ambiguous duplicate archive member")
+                with archive.open(entry) as source, target.open("xb") as dest:
                     shutil.copyfileobj(source, dest)
         yield root
 

@@ -525,7 +525,7 @@ def main() -> int:
         return 0
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, KeyboardInterrupt) as exc:
         if isinstance(exc, ServeError):
-            parser.exit(1, f"guardrail-tuner: {exc}\n")
+            parser.exit(1, None if exc.reported else f"guardrail-tuner: {exc}\n")
         if native_command:
             try:
                 events = module("cli_events")

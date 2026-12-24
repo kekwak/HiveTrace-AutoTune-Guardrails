@@ -1,7 +1,8 @@
 """Offline CPU routing tests; fake CUDA sessions do not establish GPU support."""
+import json
+import sys
 from contextlib import contextmanager
 from copy import deepcopy
-import json
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,9 +50,14 @@ def fake_sessions(adapter, tmp_path, *, fail=False, cpu_event_count=1):
     class Session:
         def __init__(self, path, sess_options, providers):
             self.path, self.profile = path, sess_options.enable_profiling
+            self.profile_prefix = getattr(sess_options, 'profile_file_prefix', None)
+            self.optimized = getattr(sess_options, 'optimized_model_filepath', None)
             self.disabled, self.ended = False, False
             self.ordinal = len(sessions)
             sessions.append(self)
+            if self.optimized:
+                Path(self.optimized).write_bytes(b'private optimized graph')
+                Path(self.optimized + '.data').write_bytes(b'private optimized weights')
 
         def disable_fallback(self):
             self.disabled = True
@@ -76,7 +82,7 @@ def fake_sessions(adapter, tmp_path, *, fail=False, cpu_event_count=1):
                 'provider': 'CPUExecutionProvider', 'op_name': 'MatMul' if fail else 'Shape',
                 'input_type_shape': [{'int64': [2]}], 'output_type_shape': [{'int64': [2]}]}}
             events.extend([cpu_event] * cpu_event_count)
-            path = tmp_path / ('profile-' + str(self.ordinal) + '.json')
+            path = Path(self.profile_prefix + '_' + str(self.ordinal) + '.json')
             path.write_text(json.dumps(events))
             return str(path)
 
@@ -92,7 +98,11 @@ def fake_sessions(adapter, tmp_path, *, fail=False, cpu_event_count=1):
     ort = SimpleNamespace(SessionOptions=lambda: SimpleNamespace(enable_profiling=False),
         GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL=99), InferenceSession=Session,
         get_available_providers=lambda: ['CUDAExecutionProvider'])
-    onnx = SimpleNamespace(load=lambda *args, **kwargs: SimpleNamespace(graph=SimpleNamespace(node=[])))
+    def load(path, **kwargs):
+        assert Path(path).read_bytes() == b'private optimized graph'
+        return SimpleNamespace(graph=SimpleNamespace(node=[]))
+
+    onnx = SimpleNamespace(load=load)
     with patch.dict('sys.modules', {'onnx': onnx, 'onnxruntime': ort}), \
             patch('followup.team_smoke.preload_ort'), patch('torch.cuda.synchronize'), \
             patch('torch.onnx.export') as export, \
@@ -113,6 +123,119 @@ def select_external(adapter, tmp_path):
     adapter.spec['execution'].update(runtime='ort', onnx_artifact=manifest)
     adapter.backend, adapter._backend_installed = 'ort', False
     return manifest
+
+
+@contextmanager
+def simulated_profiler(*, operators=(), kernels=('ort-cuda-kernel',)):
+    class Profiler:
+        def export_chrome_trace(self, path):
+            Path(path).write_text(json.dumps({'traceEvents': [
+                {'cat': 'kernel', 'name': name} for name in kernels]}))
+
+        def key_averages(self):
+            return [SimpleNamespace(key=operator) for operator in operators]
+
+    @contextmanager
+    def profile(**kwargs):
+        yield Profiler()
+
+    with patch('torch.profiler.profile', side_effect=profile), patch('torch.cuda.synchronize'):
+        yield
+
+
+@pytest.mark.parametrize('sdpa_backend', [None, 'math', 'efficient'])
+@pytest.mark.parametrize('mode', ['ort-classifier', 'eager', 'compile', 'gliner',
+                                 'uninstalled', 'no-session'])
+def test_profiler_sdpa_exemption_is_only_for_replaced_classifier(tmp_path, mode, sdpa_backend):
+    pytest.importorskip('torch')
+    from u1_benchmark.v4_models import profile_backend
+
+    adapter = SimpleNamespace(name='gliner' if mode == 'gliner' else 'hf_sequence_classification',
+        backend=mode if mode in ('eager', 'compile') else 'ort',
+        _backend_installed=mode != 'uninstalled',
+        ort_session=None if mode == 'no-session' else object(),
+        compile_count=0, directory=tmp_path, request_batch=lambda batch: None,
+        metadata={'attention': 'sdpa', 'batch_verification': {}},
+        spec={'execution': {'sdpa_backend': sdpa_backend, 'linear_attention': 'reference'}})
+    adapter.spec['execution']['runtime'] = adapter.backend
+    with simulated_profiler():
+        if mode == 'ort-classifier':
+            proof = profile_backend(adapter, ['library.'])
+            assert proof['sdpa_operators'] == [] and proof['compiled_sdpa_nodes'] == []
+            assert proof['kernels'] == ['ort-cuda-kernel']
+            assert (tmp_path / proof['trace']).is_file()
+        else:
+            with pytest.raises(ValueError, match='SDPA backend|SDPA implementation'):
+                profile_backend(adapter, ['library.'])
+
+
+@pytest.mark.parametrize('failure', ['cuda', 'compile'])
+def test_replaced_classifier_still_requires_cuda_and_stable_compile_count(tmp_path, failure):
+    pytest.importorskip('torch')
+    from u1_benchmark.v4_models import profile_backend
+
+    adapter = SimpleNamespace(name='hf_sequence_classification', backend='ort',
+        _backend_installed=True, ort_session=object(), compile_count=0, directory=tmp_path,
+        metadata={'attention': 'sdpa', 'batch_verification': {}},
+        spec={'execution': {'sdpa_backend': 'math', 'runtime': 'ort',
+                            'linear_attention': 'reference'}})
+
+    def request(batch):
+        if failure == 'compile':
+            adapter.compile_count += 1
+
+    adapter.request_batch = request
+    with simulated_profiler(kernels=() if failure == 'cuda' else ('ort-cuda-kernel',)):
+        with pytest.raises(ValueError, match='No CUDA kernels|New compilation'):
+            profile_backend(adapter, ['library.'])
+
+
+@pytest.mark.parametrize('backend', ['eager', 'compile'])
+def test_native_classifier_keeps_observed_sdpa_evidence(tmp_path, backend):
+    pytest.importorskip('torch')
+    from u1_benchmark.v4_models import profile_backend
+
+    operator = 'aten::_scaled_dot_product_attention_math'
+    adapter = SimpleNamespace(name='hf_sequence_classification', backend=backend,
+        _backend_installed=backend == 'compile', ort_session=None, compile_count=0,
+        directory=tmp_path, request_batch=lambda batch: None,
+        metadata={'attention': 'sdpa', 'batch_verification': {}},
+        spec={'execution': {'sdpa_backend': 'math', 'runtime': backend,
+                            'linear_attention': 'reference'}})
+    with simulated_profiler(operators=(operator,)):
+        proof = profile_backend(adapter, ['library.'])
+    assert proof['sdpa_operators'] == [operator]
+
+
+@pytest.mark.parametrize('sdpa_backend', [None, 'math', 'efficient'])
+def test_classifier_ort_proof_retains_provider_and_shape_evidence(tmp_path, sdpa_backend):
+    pytest.importorskip('torch')
+    pytest.importorskip('transformers')
+    adapter = runtime_adapter('classifier', tmp_path)
+    manifest = select_external(adapter, tmp_path)
+    adapter.spec['execution']['sdpa_backend'] = sdpa_backend
+    adapter.model.config._attn_implementation = 'sdpa'
+    adapter.metadata['attention'] = 'sdpa'
+
+    @contextmanager
+    def verified(*args):
+        yield Path(manifest['path'])
+
+    try:
+        with patch.object(onnx_artifact, 'verified_copy', verified), \
+                fake_sessions(adapter, tmp_path), simulated_profiler():
+            adapter.prepare_batch_backend([['library.']])
+            proof = adapter.prove_batch_backend(['library.'])
+            assert proof['runtime'] == 'ort' and proof['sdpa_operators'] == []
+            assert proof['providers']['passed'] is True
+            assert proof['providers']['executed_providers']['CUDAExecutionProvider'] > 0
+            assert proof['checked_shapes'] == [list(shape) for shape in adapter._ort_shapes]
+            assert proof['profile_active_during_latency'] is False
+            adapter._ort_shapes.clear()
+            with pytest.raises(ValueError, match='Unvalidated ORT shape'):
+                adapter.prove_batch_backend(['library.'])
+    finally:
+        adapter.close()
 
 
 def test_explicit_graph_preserves_native_outputs_and_validates_new_shapes(runtime, tmp_path):
@@ -252,6 +375,121 @@ def test_placement_failure_rejects_without_changing_execution(runtime, tmp_path)
         export.assert_not_called()
         with pytest.raises(ValueError, match='[Bb]ackend'):
             adapter.request_batch(['library.'])
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_external_outputs_are_separate_private_and_cleaned(runtime, tmp_path, monkeypatch, fail):
+    adapter = runtime
+    select_external(adapter, tmp_path)
+    staging = tmp_path / 'worker-private'
+    staged_directory = staging / 'graph-copy'
+    staged_directory.mkdir(parents=True)
+    monkeypatch.setenv('GT_ONNX_STAGING', str(staging))
+    monkeypatch.setenv('TMPDIR', str(adapter.directory))
+    prefix = 'classifier' if adapter.name == 'hf_sequence_classification' else 'encoder'
+    staged = staged_directory / (prefix + '.optimized.onnx')
+    staged.write_bytes(b'staged source graph')
+    data = staged_directory / (prefix + '.optimized.onnx.data')
+    data.write_bytes(b'staged source weights')
+
+    @contextmanager
+    def verified(*args):
+        yield staged
+
+    output_paths = []
+    read_profile = batch_ort.read_profile
+
+    def inspect_profile(session, **kwargs):
+        optimized = Path(session.optimized)
+        profile_prefix = Path(session.profile_prefix)
+        assert optimized.parent == profile_prefix.parent
+        assert optimized.parent.parent == staging
+        assert optimized.parent != staged_directory
+        assert optimized.parent != adapter.directory
+        assert optimized.parent.stat().st_mode & 0o777 == 0o700
+        profile = Path(session.end_profiling())
+        assert profile.parent == optimized.parent and profile.is_file()
+        assert Path(str(optimized) + '.data').is_file()
+        output_paths.extend([optimized, profile, Path(str(optimized) + '.data')])
+        return read_profile(session, **kwargs)
+
+    with (
+        patch.object(onnx_artifact, 'verified_copy', verified),
+        fake_sessions(adapter, tmp_path, fail=fail) as (sessions, _, export, target, original),
+        patch.object(batch_ort, 'read_profile', side_effect=inspect_profile),
+    ):
+        if fail:
+            with pytest.raises(ValueError, match='metadata-cpu-v1'):
+                adapter.prepare_batch_backend([['library.']])
+            assert target.forward == original
+        else:
+            adapter.prepare_batch_backend([['library.']])
+            adapter.prepare_batch_backend([['The public library.']])
+            assert len(sessions) == 4
+            assert sessions[0].optimized != sessions[2].optimized
+        export.assert_not_called()
+    assert output_paths and all(not path.parent.exists() for path in output_paths)
+    assert staged.read_bytes() == b'staged source graph'
+    assert data.read_bytes() == b'staged source weights'
+    assert list(staging.iterdir()) == [staged_directory]
+    assert not list(adapter.directory.glob('*.optimized.onnx*'))
+    assert not list(adapter.directory.glob('*-shapes_*.json'))
+
+
+@pytest.mark.parametrize('kind', ['classifier', 'gliner'])
+def test_timed_out_runtime_removes_generated_outputs(kind, tmp_path):
+    from u1_benchmark.process import invoke
+
+    pytest.importorskip('torch')
+    pytest.importorskip('transformers')
+    if kind == 'gliner':
+        pytest.importorskip('gliner2')
+        pytest.importorskip('laya')
+    marker = tmp_path / 'private-paths.json'
+    code = """
+import json, os, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+sys.path[:0] = json.loads(sys.argv[-4])
+from test_external_ort_runtime import fake_sessions, runtime_adapter, select_external
+from u1_benchmark import batch_ort, onnx_artifact
+import torch
+torch.set_num_threads(1)
+directory, marker, kind = Path(sys.argv[-3]), Path(sys.argv[-2]), sys.argv[-1]
+adapter = runtime_adapter(kind, directory)
+manifest = select_external(adapter, directory)
+root = Path(os.environ['GT_ONNX_STAGING'])
+staged = root / 'graph-copy' / 'graph.onnx'
+staged.parent.mkdir()
+staged.write_bytes(b'private staged graph')
+@contextmanager
+def verified(*args):
+    yield staged
+def pause(session, **kwargs):
+    profile = Path(session.end_profiling())
+    paths = [staged, Path(session.optimized), Path(session.optimized + '.data'), profile]
+    assert all(path.is_file() for path in paths)
+    assert all(path.is_relative_to(root) for path in paths)
+    assert profile.parent != staged.parent
+    marker.write_text(json.dumps([str(path) for path in paths]))
+    time.sleep(60)
+with patch.object(onnx_artifact, 'verified_copy', verified), \\
+        fake_sessions(adapter, directory), \\
+        patch.object(batch_ort, 'read_profile', side_effect=pause):
+    adapter.prepare_batch_backend([['library.']])
+"""
+    with pytest.raises(TimeoutError):
+        invoke([sys.executable, '-B', '-c', code, '_worker_v4', json.dumps(sys.path),
+                tmp_path, marker, kind],
+               tmp_path / 'timeout.log', 15)
+    paths = [Path(path) for path in json.loads(marker.read_text())]
+    assert len(paths) == 4
+    assert all(not path.exists() and not path.parent.exists() for path in paths)
+    receipt = json.loads((tmp_path / 'timeout.process.json').read_text())
+    assert receipt['status'] == 'timeout' and receipt['returncode'] < 0
+    assert not list(tmp_path.glob('*.optimized.onnx*'))
+    assert not list(tmp_path.glob('*-shapes_*.json'))
 
 
 def test_graph_verification_failure_never_exports_or_creates_session(runtime, tmp_path):

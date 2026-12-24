@@ -99,6 +99,24 @@ if os.environ["GT_PROCESS_MODE"] == "no_threads":
             raise RuntimeError("can't start new thread")
         return start(self)
     threading.Thread.start = guarded_start
+
+if os.environ["GT_PROCESS_MODE"] == "blocked_diagnostics" and "serve" in sys.argv:
+    stderr = sys.stderr
+    class StalledDiagnosticSink:
+        def write(self, text):
+            if text.startswith("U1_DIAGNOSTIC "):
+                record("diagnostic_blocked")
+                while True:
+                    time.sleep(1)
+            return stderr.write(text)
+
+        def flush(self):
+            stderr.flush()
+
+        def isatty(self):
+            return False
+
+    sys.stderr = StalledDiagnosticSink()
 """
 )
 
@@ -209,9 +227,13 @@ class Server:
     def diagnostics(self):
         return [
             json.loads(line.removeprefix("U1_DIAGNOSTIC "))
-            for line in (self.root.parent / "serve.log").read_text().splitlines()
-            if line.startswith("U1_DIAGNOSTIC ")
+            for line in (self.root.parent / "serve.log").read_text().splitlines(keepends=True)
+            if line.startswith("U1_DIAGNOSTIC ") and line.endswith("\n")
         ]
+
+    def wait_diagnostic(self, scope):
+        self.wait_for(lambda: any(r.get("scope") == scope for r in self.diagnostics()))
+        return next(r for r in self.diagnostics() if r.get("scope") == scope)
 
     def request(self, path, inputs=None, timeout=12):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
@@ -285,6 +307,26 @@ def _running(pid):
 
 
 @contextmanager
+def _full_pipe():
+    # Keep the read end open but unread until the CLI has exited. Unlike a
+    # selective mock this blocks Uvicorn and Python's normal stderr too.
+    reader, writer = os.pipe()
+    try:
+        os.set_blocking(writer, False)
+        for chunk in (b"x" * 4096, b"x"):
+            try:
+                while True:
+                    os.write(writer, chunk)
+            except BlockingIOError:
+                pass
+        os.set_blocking(writer, True)
+        yield writer
+    finally:
+        os.close(writer)
+        os.close(reader)
+
+
+@contextmanager
 def _serve(
     tmp_path,
     *,
@@ -294,6 +336,7 @@ def _serve(
     mode="normal",
     warmup=None,
     native_session=False,
+    stderr=None,
 ):
     fixture = tmp_path / "fixture"
     fixture.mkdir()
@@ -346,7 +389,7 @@ def _serve(
             cwd=tmp_path,
             env=env,
             stdout=log,
-            stderr=log,
+            stderr=log if stderr is None else stderr,
             start_new_session=True,
         )
         server = Server(process, port, fixture)
@@ -413,6 +456,46 @@ def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, 
             ["second"],
             ["hang"],
         ]
+        server.assert_children_stopped(deadline)
+
+
+@pytest.mark.parametrize("full_pipe", [False, True])
+def test_stalled_diagnostic_sink_preserves_responses_exit_and_cleanup(tmp_path, full_pipe):
+    from contextlib import nullcontext
+
+    with (
+        _full_pipe() if full_pipe else nullcontext() as stderr,
+        _serve(
+            tmp_path,
+            mode="normal" if full_pipe else "blocked_diagnostics",
+            native_session=True,
+            stderr=stderr,
+        ) as server,
+    ):
+        server.wait_for(server.ready)
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            active = clients.submit(server.request, "/infer", ["hang"])
+            server.wait_event("descendant")
+            dispatched = next(e["at"] for e in server.events() if e["kind"] == "predict")
+            queued = clients.submit(server.request, "/infer", ["must not execute"])
+            server.wait_for(
+                lambda: "guardrail_inference_queue_depth 1" in server.request("/metrics")[1],
+                seconds=1,
+            )
+            assert active.result(timeout=5)[0] == 504
+            assert queued.result(timeout=5)[0] == 503
+        deadline = dispatched + 2 + 10
+        server.wait_failed_exit(deadline)
+        assert server.process.returncode == 1
+        if not full_pipe:
+            blocked = [e for e in server.events() if e["kind"] == "diagnostic_blocked"]
+            assert len(blocked) == 1 and blocked[0]["pid"] == server.process.pid
+        term = next(e["at"] for e in server.events() if e["kind"] == "term")
+        assert 1.8 <= term - dispatched < 3
+        assert [e["inputs"] for e in server.events() if e["kind"] == "predict"] == [["hang"]]
+        staged = next(e for e in server.events() if e["kind"] == "staged")
+        assert not Path(staged["directory"]).exists()
+        server.assert_single_load()
         server.assert_children_stopped(deadline)
 
 
@@ -566,7 +649,7 @@ def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(tmp_pa
         else:
             status, _ = server.request("/infer", ["hang"])
             assert status == 504
-            report = next(r for r in server.diagnostics() if r.get("scope") == "http")
+            report = server.wait_diagnostic("http")
             assert report["phase"] == "worker"
             assert report["worker"]["phase"] == "inference"
             assert report["worker"]["operation"] == 2
@@ -601,7 +684,7 @@ def test_real_session_reports_hung_stage_then_drains_queue_without_progress(tmp_
         server.wait_for(server.ready)
         status, _ = server.request("/infer", ["hang"])
         assert status == 504
-        http_report = next(r for r in server.diagnostics() if r.get("scope") == "http")
+        http_report = server.wait_diagnostic("http")
         assert http_report["phase"] == "worker"
         assert http_report["worker"]["phase"] == phase
         assert server.process.poll() is None
@@ -624,6 +707,20 @@ def test_real_session_reports_hung_stage_then_drains_queue_without_progress(tmp_
         )
         server.assert_single_load()
         server.assert_children_stopped(time.monotonic() + 2)
+
+
+def test_startup_timeout_exits_with_undrained_stderr(tmp_path):
+    with (
+        _full_pipe() as stderr,
+        _serve(tmp_path, mode="load_hang", load_timeout=2, stderr=stderr) as server,
+    ):
+        server.wait_event("descendant")
+        deadline = next(e["at"] for e in server.events() if e["kind"] == "load") + 2 + 10
+        server.wait_failed_exit(deadline)
+        # Newer Uvicorn exits directly with STARTUP_FAILURE; older versions
+        # return to serve_http, which reports the failure through the CLI.
+        assert server.process.returncode in (1, 3)
+        server.assert_children_stopped(deadline)
 
 
 @pytest.mark.parametrize("mode,warmup", [("load_hang", None), ("normal", "hang")])

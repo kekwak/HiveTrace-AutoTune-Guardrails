@@ -393,7 +393,20 @@ def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]
     artifacts: dict[str, Any] = {}
     if path.exists():
         with module("v4_evidence").reference_folder(path) as root:
-            for name in ("candidate/resolved_run.json", "resolved_run.json", "requested_plan.json"):
+            # A stopped eval may contain a half-written, unregistered stage.
+            # Do not reopen its files while rendering the verified report.
+            stopped_eval = report.get("report_version") == 1 and report.get("status") in (
+                "running",
+                "failed",
+                "interrupted",
+                "timeout",
+            )
+            snapshots = (
+                ("requested_plan.json",)
+                if stopped_eval
+                else ("candidate/resolved_run.json", "resolved_run.json", "requested_plan.json")
+            )
+            for name in snapshots:
                 if (root / name).is_file():
                     saved = read_document(str(root / name)).get("config", {})
                     identity = {"status": "recorded", "variants": {}}
@@ -415,7 +428,8 @@ def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]
                     }
                     break
             observations: list[dict[str, Any]] = []
-            for job_file in sorted(root.rglob("jobs/*/job.json")):
+            jobs = () if stopped_eval else sorted(root.rglob("jobs/*/job.json"))
+            for job_file in jobs:
                 result_file = job_file.with_name("result.json")
                 if not result_file.is_file():
                     continue

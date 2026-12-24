@@ -186,6 +186,7 @@ class ClassificationAdapter(FamilyAdapter):
         from followup.team_smoke import preload_ort
         from .batch_ort import (check_session_shapes, load_artifact, placement_evidence,
                                 read_profile, record_placement)
+        from .v4_models import external_ort_output_directory
         shapes = {s: b for s, b in self._shapes(batches).items() if s not in self._ort_shapes}
         if not shapes:
             return
@@ -197,6 +198,9 @@ class ClassificationAdapter(FamilyAdapter):
         load_artifact(self)
         external = self.spec['execution'].get('onnx_artifact') is not None
         path = self._ort_artifact_path if external else self.directory / 'classifier.onnx'
+        temporary = external_ort_output_directory() if external else None
+        output_directory = Path(temporary.name) if temporary else self.directory
+        optimized_path = output_directory / 'classifier.optimized.onnx'
         try:
             self.model.forward = original
             if self.ort_session is None and not external:
@@ -220,8 +224,8 @@ class ClassificationAdapter(FamilyAdapter):
             options = ort.SessionOptions()
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             options.enable_profiling = True
-            options.profile_file_prefix = str(self.directory / 'classifier-shapes')
-            options.optimized_model_filepath = str(self.directory / 'classifier.optimized.onnx')
+            options.profile_file_prefix = str(output_directory / 'classifier-shapes')
+            options.optimized_model_filepath = str(optimized_path)
             session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
             session.disable_fallback()
             if external:
@@ -266,7 +270,7 @@ class ClassificationAdapter(FamilyAdapter):
             self._restore_forward = lambda: setattr(self.model, 'forward', original)
             self.ort_session = measured
             # Optimized graph records actual fusion products, not requested optimization level alone.
-            ops = sorted({node.op_type for node in onnx.load(str(self.directory / 'classifier.optimized.onnx'),
+            ops = sorted({node.op_type for node in onnx.load(str(optimized_path),
                                                             load_external_data=False).graph.node})
             record_placement(self, evidence, self._ort_shapes,
                              providers=measured.get_providers(), optimized_op_types=ops)
@@ -287,8 +291,8 @@ class ClassificationAdapter(FamilyAdapter):
                     pass
             raise
         finally:
-            if external:
-                (self.directory / 'classifier.optimized.onnx').unlink(missing_ok=True)
+            if temporary:
+                temporary.cleanup()
 
     def close(self):
         from .batch_ort import close_artifact

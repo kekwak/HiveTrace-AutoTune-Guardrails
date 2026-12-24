@@ -221,20 +221,54 @@ def _external_reference(tensor, onnx):
     return location, numbers['offset'] or 0, numbers['length'], expected
 
 
-def _check_quantization(graph, onnx, inherited_types=None, *, inferred):
+def _check_quantization(graph, onnx, inherited_types=None, *, inferred,
+                        inherited_origins=None):
     error = 'ONNX quantized operations or tensors are incompatible with FP32'
     quantized_ops = {'QuantizeLinear', 'DequantizeLinear', 'DynamicQuantizeLinear',
                      'QLinearMatMul', 'QLinearConv', 'MatMulInteger', 'ConvInteger'}
     if graph.quantization_annotation:
         raise ONNXArtifactError(error)
     types = dict(inherited_types or {})
+    narrow_types = {onnx.TensorProto.INT8, onnx.TensorProto.UINT8,
+                    onnx.TensorProto.INT16, onnx.TensorProto.UINT16}
+    origins = dict(inherited_origins or {})
+    # Top-level inputs are the adapter's IDs and attention mask, never weights.
+    # Local definitions shadow captured values; value_info alone does not define one.
+    for value in graph.input:
+        origins[value.name] = 'metadata' if inherited_types is None else 'unknown'
+    for node in graph.node:
+        for name in node.output:
+            origins.pop(name, None)
     for value in (*graph.input, *graph.output, *graph.value_info):
         if value.type.HasField('tensor_type'):
             types[value.name] = value.type.tensor_type.elem_type
+    def literal_origin(tensor):
+        if tensor.data_type not in narrow_types:
+            return 'unknown'
+        return 'narrow' if tensor.dims else 'narrow_scalar'
+
     for tensor in graph.initializer:
         types[tensor.name] = tensor.data_type
+        origins[tensor.name] = literal_origin(tensor)
     for tensor in graph.sparse_initializer:
         types[tensor.values.name] = tensor.values.data_type
+        origins[tensor.values.name] = (
+            'narrow' if tensor.values.data_type in narrow_types else 'unknown')
+
+    def origin(name):
+        state = origins.get(name, 'unknown')
+        if state == 'unknown' and types.get(name) in narrow_types:
+            return 'narrow'
+        return state
+
+    def join(states):
+        states = tuple(states)
+        if 'narrow' in states or 'narrow_scalar' in states:
+            return 'narrow'
+        if states and all(state == 'metadata' for state in states):
+            return 'metadata'
+        return 'unknown'
+
     for node in graph.node:
         if node.op_type in quantized_ops:
             raise ONNXArtifactError(error)
@@ -242,6 +276,12 @@ def _check_quantization(graph, onnx, inherited_types=None, *, inferred):
             for attribute in node.attribute:
                 if attribute.name == 'value' and attribute.HasField('t'):
                     types[node.output[0]] = attribute.t.data_type
+                    origins[node.output[0]] = literal_origin(attribute.t)
+                elif attribute.name == 'sparse_value' and attribute.HasField('sparse_tensor'):
+                    types[node.output[0]] = attribute.sparse_tensor.values.data_type
+                    origins[node.output[0]] = (
+                        'narrow' if attribute.sparse_tensor.values.data_type in narrow_types
+                        else 'unknown')
         if node.op_type == 'Cast' and node.output:
             for attribute in node.attribute:
                 if attribute.name == 'to':
@@ -259,13 +299,55 @@ def _check_quantization(graph, onnx, inherited_types=None, *, inferred):
             target = types.get(node.input[1])
         # The second inspection receives ONNX-inferred types, including Gather outputs.
         if (target == onnx.TensorProto.FLOAT and node.input
-                and types.get(node.input[0]) in (onnx.TensorProto.INT8, onnx.TensorProto.UINT8)):
+                and origin(node.input[0]) in ('narrow', 'narrow_scalar')):
             raise ONNXArtifactError(error)
+        # Only the data operand carries values: indices and CastLike's type reference
+        # must not turn token, shape, or otherwise floating data into narrow weights.
+        state = 'unknown'
+        if node.op_type == 'Constant' and node.output:
+            state = origin(node.output[0])
+        elif node.op_type in ('Shape', 'Size'):
+            state = 'metadata'
+        elif node.op_type in (
+                'Gather', 'GatherElements', 'GatherND', 'Identity', 'Cast', 'CastLike',
+                'Reshape', 'Transpose', 'Unsqueeze', 'Squeeze', 'Flatten', 'Expand',
+                'Slice', 'Split', 'Tile', 'DepthToSpace', 'SpaceToDepth',
+                'Compress') and node.input:
+            state = origin(node.input[0])
+            if state == 'narrow_scalar' and node.op_type not in ('Cast', 'CastLike', 'Identity'):
+                state = 'narrow'
+        elif node.op_type == 'Concat':
+            state = join(origin(name) for name in node.input if name)
+        elif node.op_type in ('Add', 'Sub', 'Mul', 'Div', 'Mod', 'Pow',
+                              'Neg', 'Abs', 'Min', 'Max'):
+            states = tuple(origin(name) for name in node.input if name)
+            # A scalar in 1 - attention_mask is not a weight table. Never
+            # waive a narrow tensor or a scalar used without a metadata input.
+            state = 'metadata' if 'metadata' in states and 'narrow' not in states else join(states)
+        elif node.op_type == 'Where':
+            state = join(origin(name) for name in node.input[1:] if name)
+        elif node.op_type in ('Scatter', 'ScatterElements', 'ScatterND'):
+            state = join(origin(name) for name in node.input[::2] if name)
+        elif node.op_type == 'Pad':
+            state = join(origin(name) for name in node.input[::2] if name)
+        # This is bounded value routing, not a proof for arbitrary ONNX operations.
+        for name in node.output:
+            origins[name] = state
+        branches = []
         for attribute in node.attribute:
             if attribute.HasField('g'):
-                _check_quantization(attribute.g, onnx, types, inferred=inferred)
+                outputs = _check_quantization(attribute.g, onnx, types, inferred=inferred,
+                                              inherited_origins=origins)
+                if node.op_type == 'If' and attribute.name in ('then_branch', 'else_branch'):
+                    branches.append(outputs)
             for child in attribute.graphs:
-                _check_quantization(child, onnx, types, inferred=inferred)
+                _check_quantization(child, onnx, types, inferred=inferred,
+                                    inherited_origins=origins)
+        if node.op_type == 'If' and len(branches) == 2:
+            for index, name in enumerate(node.output):
+                origins[name] = join(branch[index] if index < len(branch) else 'unknown'
+                                     for branch in branches)
+    return tuple(origin(value.name) for value in graph.output)
 
 
 def _inspect(model, contract, onnx, *, inferred=False):

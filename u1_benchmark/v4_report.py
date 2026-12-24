@@ -18,9 +18,10 @@ from zipfile import BadZipFile
 from .core import digest, sha, write
 from .precision import PrecisionTracker, validate_precision
 from .statistics import assess, assess_reference, baseline_diagnostics, quantile
-from .v4_config import PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, RESULT_VERSION, CACHE_POLICY, supported_result
+from .v4_config import (PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, RESULT_VERSION, CACHE_POLICY,
+                        ONNX_PLACEMENT_FORMAT, PROFILE_TRACES, QUALITY_EXCLUSIONS, supported_result)
 from .v4_evidence import assert_environment, environment_identity, reference_folder
-from .v4_planning import cells, schedule, smoke_plans, execution_plan, group_identity
+from .v4_planning import cells, schedule, smoke_plans, profile_plans, execution_plan, group_identity
 
 
 class InvalidArtifact(ValueError):
@@ -86,10 +87,16 @@ def onnx_summary(cfg):
             "automatic_acceptance": False}
 
 
-def verify_placement(check):
+def verify_placement(check, *, closed=False):
     """Validate the metadata-cpu-v1 observations, not just provider availability."""
     from followup.onnx_service import CPU_OPS
 
+    if closed:
+        require(isinstance(check, dict) and set(check) == {
+            "policy", "passed", "failures", "checked_shapes", "executed_providers", "cpu_events"
+        }, "invalid_external_onnx_fields")
+        require(isinstance(check["checked_shapes"], list) and check["checked_shapes"],
+                "missing_external_onnx_shape")
     counts, cpu = check.get("executed_providers"), check.get("cpu_events")
     require(check.get("policy") == "metadata-cpu-v1" and check.get("passed") is True
             and check.get("failures") == [] and isinstance(counts, dict)
@@ -101,6 +108,9 @@ def verify_placement(check):
         require(isinstance(event, dict) and event.get("op") in CPU_OPS
                 and checksum(event.get("node_sha256")) and event.get("failures") == [],
                 "invalid_external_onnx_cpu_event")
+        if closed:
+            require(set(event) == {"op", "node_sha256", "failures", "inputs", "outputs"},
+                    "invalid_external_onnx_cpu_fields")
         for field in ("inputs", "outputs"):
             tensors = event.get(field)
             require(isinstance(tensors, list) and tensors, "missing_external_onnx_cpu_shapes")
@@ -110,6 +120,12 @@ def verify_placement(check):
                 require(dtype in ("int32", "int64", "float", "bool") and isinstance(dims, list)
                         and all(type(n) is int and n >= 0 for n in dims) and math.prod(dims) <= 4,
                         "invalid_external_onnx_cpu_tensor")
+    shapes = set()
+    for shape in check.get("checked_shapes", []):
+        require(isinstance(shape, list) and len(shape) == 2
+                and all(type(n) is int and n > 0 for n in shape), "invalid_onnx_shape")
+        shapes.add(tuple(shape))
+    return shapes
 
 
 def frozen_config(cfg, variant_identities=None):
@@ -299,8 +315,9 @@ ARTIFACT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, Ind
 
 
 class Evidence:
-    def __init__(self, root):
+    def __init__(self, root, *, embedded=False):
         self.root = root
+        self.embedded = embedded
         self.resolved = read(safe(root, "resolved_run.json"))
         self.state = read(safe(root, "status.json"))
         r = self.resolved
@@ -313,6 +330,9 @@ class Evidence:
         require(isinstance(self.excluded, list) and (self.v6 or not self.excluded), "invalid_exclusions")
         self.sha = sha(safe(root, "resolved_run.json"))
         require(self.state.get("resolved_sha256") == self.sha, "resolved_hash_mismatch")
+        if "onnx_placement_format" in r:
+            require(r["onnx_placement_format"] == ONNX_PLACEMENT_FORMAT,
+                    "unsupported_onnx_placement_format")
         self.cfg = frozen_config(r["config"], r.get("variant_identities"))
         if "config_sha256" in r:
             require(checksum(r["config_sha256"]), "invalid_config_identity")
@@ -374,6 +394,7 @@ class Evidence:
                     for job in self.jobs if job["stage"] in ("preflight", "latency", "profile")), "unexpected_worker_cell")
         self.invalid_cells = set()
         self.onnx_shapes = set()
+        self.placement_cache = {}
         self.inherited, self.resume = 0, None
         if "resume" in r:
             from .v4_resume import verify_origin
@@ -395,6 +416,46 @@ class Evidence:
 
     def job_path(self, i, job):
         return safe(self.root, self.paths[i].parent)
+
+    def _placement_shapes(self, check, inventory):
+        require(isinstance(check, dict), "invalid_external_onnx_placement")
+        if "placement_sha256" not in check:
+            # Older eval archives kept the complete events in each result.
+            require("onnx_placement_format" not in self.resolved, "missing_onnx_placement_digest")
+            require(check.get("checked_shapes"), "missing_external_onnx_shape")
+            return verify_placement(check)
+        key = check["placement_sha256"]
+        require(set(check) == {"placement_sha256"} and checksum(key), "invalid_onnx_reference")
+        if (inventory, key) not in self.placement_cache:
+            path = safe(self.root, Path("ort-placement") / (key + ".json"))
+            require(path.is_file() and not path.is_symlink() and sha(path) == key,
+                    "invalid_onnx_placement_digest")
+            saved = read(path)
+            require(set(saved) == {"inventory_sha256", "placement"} and saved["inventory_sha256"] == inventory,
+                    "onnx_placement_graph_mismatch")
+            self.placement_cache[inventory, key] = verify_placement(saved["placement"], closed=True)
+        return self.placement_cache[inventory, key]
+
+    def check_ort(self, job, value, required_shapes, *, track=True):
+        execution = self.cfg[job["variant"]]["execution"]
+        if "onnx_artifact" not in execution:
+            return
+        require(required_shapes, "missing_external_onnx_shape")
+        metadata = value["metadata"]
+        ort = metadata.get("ort", {})
+        checks = ort.get("placement_validations") if isinstance(ort, dict) else None
+        require(isinstance(ort, dict) and ort.get("onnx_artifact") == execution["onnx_artifact"]
+                and ort.get("cpu_policy") == "metadata-cpu-v1"
+                and isinstance(ort.get("providers"), list) and "CUDAExecutionProvider" in ort["providers"]
+                and metadata.get("ort_profile_active_during_latency") is False
+                and isinstance(checks, list) and checks, "missing_external_onnx_evidence")
+        inventory = digest(execution["onnx_artifact"])
+        shapes = set()
+        for check in checks:
+            shapes.update(self._placement_shapes(check, inventory))
+        require(required_shapes <= shapes, "missing_external_onnx_shape")
+        if track:
+            self.onnx_shapes.update(shapes)
 
     def checked(self, i, job, allow_partial=False, track=True):
         path = self.job_path(i, job)
@@ -435,32 +496,9 @@ class Evidence:
         fields = ("artifacts", "preparation", "batch_policy", "attention", "linear_attention")
         metadata = value["metadata"]
         execution = self.cfg[job["variant"]]["execution"]
-        if ("onnx_artifact" in execution and value["status"] == "passed"
-                and job["stage"] in ("preflight", "latency")):
-            ort = metadata.get("ort", {})
-            checks = ort.get("placement_validations") if isinstance(ort, dict) else None
-            require(isinstance(ort, dict) and ort.get("onnx_artifact") == execution["onnx_artifact"]
-                    and ort.get("cpu_policy") == "metadata-cpu-v1"
-                    and isinstance(ort.get("providers"), list) and "CUDAExecutionProvider" in ort["providers"]
-                    and metadata.get("ort_profile_active_during_latency") is False
-                    and isinstance(checks, list) and checks
-                    and all(isinstance(c, dict) and c.get("passed") is True and c.get("checked_shapes") for c in checks),
-                    "missing_external_onnx_evidence")
-            shapes = set()
-            for check in checks:
-                verify_placement(check)
-                for shape in check["checked_shapes"]:
-                    require(isinstance(shape, list) and len(shape) == 2
-                            and all(type(n) is int and n > 0 for n in shape), "invalid_onnx_shape")
-                    shapes.add(tuple(shape))
-            batches = job.get("batches", value.get("plans", []))
-            lengths = {batch["padded_length"] for batch in batches}
-            if job["stage"] == "preflight":
-                lengths.add(job["bucket_max"])
-            require(all((job["batch_size"], length) in shapes for length in lengths),
-                    "missing_external_onnx_shape")
-            if track:
-                self.onnx_shapes.update(shapes)
+        if "onnx_artifact" in execution and value["status"] == "passed" and job["stage"] == "latency":
+            self.check_ort(job, value, {(job["batch_size"], b["padded_length"])
+                                        for b in job["batches"]}, track=track)
         observed = {field: digest(metadata[field]) for field in fields if field in metadata}
         previous = self.observed.get(job["variant"])
         if previous is not None:
@@ -523,6 +561,10 @@ def _preflights(evidence, cell, *, failed=()):
                 and value.get("over_limit_rejected") is True
                 and value.get("boundary_checked") == cfg["buckets"][job["bucket"]]["max"]
                 and job.get("bucket_max") == cfg["buckets"][job["bucket"]]["max"], "missing_preflight_proof")
+        # The latency-only batches field cannot define preflight coverage.
+        required_shapes = {(job["batch_size"], p["padded_length"]) for p in expected}
+        required_shapes.add((job["batch_size"], job["bucket_max"]))
+        evidence.check_ort(job, value, required_shapes)
         responses = value["responses"]
         require(len(responses) == len(expected), "preflight_response_count_mismatch")
         for values, plan in zip(responses, expected):
@@ -539,6 +581,23 @@ def _preflights(evidence, cell, *, failed=()):
     require(seen == required, "missing_preflight")
 
 
+def _check_traces(evidence, directory, value):
+    require(value.get("profiles") == list(PROFILE_TRACES), "missing_profile_evidence")
+    hashes = value.get("profile_sha256")
+    # The immutable run snapshot, not the presence of a mutable result field,
+    # determines whether an archive predates trace digests.
+    if "profile_trace_integrity" in evidence.resolved or "profile_sha256" in value:
+        require(evidence.resolved.get("profile_trace_integrity", "sha256") == "sha256"
+                and isinstance(hashes, dict) and set(hashes) == set(PROFILE_TRACES)
+                and all(checksum(h) for h in hashes.values()), "invalid_profile_hashes")
+    for name in PROFILE_TRACES:
+        path = safe(directory, name)
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
+                "missing_profile_trace")
+        if hashes is not None:
+            require(sha(path) == hashes[name], "profile_trace_hash_mismatch")
+
+
 def _profiles(evidence, cell):
     output = {}
     if f"{cell[0]}/{cell[1]}" in evidence.excluded:
@@ -550,7 +609,15 @@ def _profiles(evidence, cell):
         try:
             require(job["variant"] in variants and job["variant"] not in output, "unexpected_profile")
             value = evidence.checked(i, job, track=False)
-            require(value.get("profiles") == ["short.trace.json.gz", "long.trace.json.gz"], "missing_profile_evidence")
+            if evidence.embedded:
+                # Reference snapshots intentionally contain JSON evidence only.
+                output[job["variant"]] = {"status": "unavailable", "errors": ["reference_traces_not_embedded"]}
+                continue
+            if "onnx_artifact" in evidence.cfg[job["variant"]]["execution"]:
+                plans = profile_plans(evidence.data[job["bucket"]], job["batch_size"], job["seed"])
+                evidence.check_ort(job, value, {(job["batch_size"], p["padded_length"]) for p in plans},
+                                   track=False)
+            _check_traces(evidence, evidence.job_path(i, job), value)
             output[job["variant"]] = {"status": "passed", "profiles": value["profiles"], "errors": [],
                                       "worker_evidence": _worker_evidence(job, value)}
         except ARTIFACT_ERRORS as error:
@@ -612,7 +679,11 @@ def _series(records, main_labels=None):
 
 def _reference(evidence):
     root = safe(evidence.root, "reference")
-    manifest = read(safe(evidence.root, "reference.json"))
+    manifest_path = safe(evidence.root, "reference.json")
+    if "reference_manifest_sha256" in evidence.resolved:
+        require(sha(manifest_path) == evidence.resolved["reference_manifest_sha256"],
+                "reference_manifest_hash_mismatch")
+    manifest = read(manifest_path)
     require(checksum(manifest.get("sha256")) and isinstance(manifest.get("files"), dict),
             "invalid_reference_manifest")
     required = {"resolved_run.json", "status.json", "summary.json"}
@@ -627,7 +698,7 @@ def _reference(evidence):
                     for i, job in enumerate(ref.jobs) for filename in ("job.json", "result.json"))
     require(required <= manifest["files"].keys(), "unhashed_reference_jobs")
     require(ref.cfg["mode"] == "baseline" and not ref.cfg["pilot"], "reference_not_full_baseline")
-    verified = _build(root)[0]
+    verified = _build(root, embedded=True)[0]
     if evidence.v6:
         require(verified["status"] in ("baseline_complete", "baseline_partial_oom")
                 and ref.state["status"] == verified["status"]
@@ -883,6 +954,8 @@ def _quality_plan(rows, plan, size, seed, version=1):
     ids = [r["id"] for r in rows]
     random.Random(seed).shuffle(ids)
     indices, excluded = plan["indices"], plan["excluded"]
+    require(isinstance(excluded, dict) and all(reason in QUALITY_EXCLUSIONS for reason in excluded.values()),
+            "invalid_quality_exclusion")
     require(set(excluded) <= set(ids) and set(indices) <= set(ids)
             and set(ids) - set(excluded) <= set(indices), "quality_index_ids_mismatch")
     eligible = [key for key in ids if key not in excluded]
@@ -973,12 +1046,17 @@ def _quality(evidence):
             predictions = [json.loads(line, object_pairs_hook=_pairs, parse_constant=_constant)
                            for line in safe(evidence.root, path / "predictions.jsonl").read_text().splitlines() if line.strip()]
             require([p["id"] for p in predictions] == plan["ordered_ids"], "quality_prediction_order_mismatch")
+            batched = {key for batch in plan["batches"] for key in batch["ids"]}
             for p in predictions:
-                if p["id"] in plan["excluded"]:
+                if p["status"] == "passed":
+                    require(p["id"] in batched, "unbatched_quality_prediction")
+                elif p["id"] in plan["excluded"]:
                     require(p["status"] == plan["excluded"][p["id"]], "quality_exclusion_mismatch")
                 elif value["status"] == "passed":
-                    require(p["status"] == "passed", "unfinished_quality_prediction")
+                    raise InvalidArtifact("unfinished_quality_prediction")
             if any(p["status"] == "passed" for p in predictions):
+                evidence.check_ort(job, value, {(b["actual_batch_size"], b["padded_length"])
+                                                for b in plan["batches"]})
                 require(isinstance(value.get("backend_proof"), dict) and bool(value["backend_proof"])
                         and value["backend_proof"].get("status", "passed") == "passed", "missing_quality_backend_proof")
             calculated = metrics(rows, predictions, mapping)
@@ -1221,7 +1299,7 @@ def _coverage(result, cfg):
             result["status"] = "inconclusive"
 
 
-def _build(root):
+def _build(root, *, embedded=False):
     result = {"schema_version": 4, "result_version": 4, "protocol_version": PROTOCOL_VERSION,
               "resolved_sha256": None, "mode": None, "comparison": None, "status": "incomplete", "complete": False,
               "speed_status": "not_measured", "verdict_status": "not_measured", "cells": {},
@@ -1236,7 +1314,7 @@ def _build(root):
     try:
         if not safe(root, "resolved_run.json").exists() and safe(root, "config.json").exists():
             raise InvalidArtifact("unsupported_old_format_explicit_migration_required")
-        evidence = Evidence(root)
+        evidence = Evidence(root, embedded=embedded)
         cfg = evidence.cfg
         graph = onnx_summary(cfg)
         if graph:

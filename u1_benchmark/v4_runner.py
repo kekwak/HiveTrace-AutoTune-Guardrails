@@ -7,7 +7,8 @@ import uuid
 
 from .core import ROOT, digest, read, sha, write
 from .process import check_archive_target, finish_archive, invoke
-from .v4_config import ACCEPTANCE_VERSION, PROTOCOL_VERSION, RESULT_VERSION, validate_config
+from .v4_config import (ACCEPTANCE_VERSION, ONNX_PLACEMENT_FORMAT, PROTOCOL_VERSION,
+                        RESULT_VERSION, validate_config)
 from .v4_data import DataError, load_speed, verified
 from .v4_evidence import check_reference, check_requested_lock, copy_reference, immutable, read_reference, source_inventory, source_path, ReferenceMismatch
 from .v4_planning import cells, execution_plan, group_identity
@@ -168,9 +169,14 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         from .capabilities import variants
         resolved['capabilities'] = variants(cfg)
         resolved["cache_policy"] = CACHE_POLICY
+        if "onnx_artifact" in cfg.get("candidate", {}).get("execution", {}):
+            resolved["onnx_placement_format"] = ONNX_PLACEMENT_FORMAT
+        if cfg["profile_trace"]:
+            resolved["profile_trace_integrity"] = "sha256"
         if resume:
             resolved["resume"] = resume
         if reference:
+            resolved["reference_manifest_sha256"] = sha(directory / "reference.json")
             resolved["reference_compatibility"] = check_reference(cfg, reference, sources, indices, environment)
         if cfg["mode"] == "quality":
             resolved["quality_protocol_version"] = 2

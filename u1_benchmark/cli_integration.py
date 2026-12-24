@@ -6,9 +6,110 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import cli_events
-from .core import digest, read, write
+from .core import digest, read, sha, write
 from .process import check_archive_target, finish_archive
 from .v4_privacy import public_config
+
+
+def _graph_identity(graph):
+    if graph is None:
+        return None
+    return graph["inventory_sha256"], graph["target"]
+
+
+def _validate_stage_linkage(root, state, requested, reports):
+    """Join frozen launch identities, not merely individually valid reports."""
+    from .v4_report import safe
+
+    stages = {}
+    records = {item["name"]: item for item in state["stages"]}
+    expected_ids = requested.get("variant_identities", {})
+    config = requested.get("config", {})
+    for name, mode in (("baseline", "baseline"), ("candidate", "search"), ("quality", "quality")):
+        if name not in reports:
+            continue
+        path = safe(root, f"{name}/resolved_run.json")
+        linked = records.get(name, {}).get("resolved_sha256")
+        if not path.is_file():
+            if linked:
+                raise ValueError(f"Missing linked stage identity for {name}")
+            continue  # A short-circuited worker has no frozen evidence yet.
+        if "stage_linkage_version" in requested and not linked:
+            raise ValueError(f"Missing resolved stage digest for {name}")
+        resolved = read(path)
+        if "config" not in resolved and not reports[name].get("complete"):
+            continue
+        cfg = resolved["config"]
+        if cfg.get("mode") != mode or cfg.get("pilot") is not False:
+            raise ValueError(f"Stage role differs for {name}")
+        if linked is not None and sha(path) != linked:
+            raise ValueError(f"Resolved stage identity differs for {name}")
+        sides = ("baseline",) if name == "baseline" else ("baseline", "candidate")
+        if state.get("baseline_only"):
+            sides = ("baseline",)
+        for side in ("baseline", "candidate"):
+            if bool(side in cfg) != bool(side in sides):
+                raise ValueError(f"Stage variant differs for {name}")
+            if side in cfg and config and cfg[side] != config.get(side):
+                raise ValueError(f"Requested model differs for {name}/{side}")
+            identity = resolved.get("variant_identities", {}).get(side)
+            if identity is None and "variant_identities" not in resolved and side in cfg:
+                identity = digest(cfg[side])
+            if side in cfg and expected_ids and identity != expected_ids.get(side):
+                raise ValueError(f"Requested variant identity differs for {name}/{side}")
+        if config:
+            keys = (
+                ("quality_batch_sizes", "label_mapping", "seed")
+                if name == "quality"
+                else ("buckets", "batch_sizes_by_bucket", "seed")
+            )
+            for key in keys:
+                if cfg.get(key) != config.get(key):
+                    raise ValueError(f"Requested {key} differs for {name}")
+            source = "quality_data" if name == "quality" else "data"
+            if cfg.get(source, {}).get("manifest_sha256") != config.get(source, {}).get(
+                "manifest_sha256"
+            ):
+                raise ValueError(f"Requested manifest differs for {name}")
+        stages[name] = resolved
+    identities = {}
+    models = {}
+    for name, resolved in stages.items():
+        for side in ("baseline", "candidate"):
+            if side not in resolved["config"]:
+                continue
+            model = resolved["config"][side]
+            identity = resolved.get("variant_identities", {}).get(side)
+            if side in models and model != models[side]:
+                raise ValueError(f"Stage models differ for {name}/{side}")
+            if identity is not None and side in identities and identities[side] != identity:
+                raise ValueError(f"Stage variant identities differ for {name}/{side}")
+            models[side] = model
+            if identity is not None:
+                identities[side] = identity
+    # External references have no measured local baseline to bind. Their native
+    # report still authenticates the complete embedded reference snapshot.
+    if (
+        "candidate" in stages
+        and "baseline" not in stages
+        and (state.get("external_baseline_ref") is False or "baseline" in reports)
+    ):
+        raise ValueError("Missing measured local baseline")
+    if "baseline" in stages and "candidate" in stages:
+        reference_path = safe(root, "candidate/reference.json")
+        if not reference_path.is_file():
+            if not reports["candidate"].get("complete"):
+                return  # Resolution may fail before the reference is frozen.
+            raise ValueError("Missing candidate reference identity")
+        manifest = read(reference_path)
+        for name, expected in manifest["files"].items():
+            path = safe(root / "baseline", name)
+            if not path.is_file() or sha(path) != expected:
+                raise ValueError("Candidate reference differs from local baseline")
+        if manifest["files"].get("resolved_run.json") != sha(
+            safe(root, "baseline/resolved_run.json")
+        ):
+            raise ValueError("Candidate reference lacks local baseline identity")
 
 
 def report(directory, *, save=True):
@@ -32,27 +133,68 @@ def report(directory, *, save=True):
     native_quality = (root / "quality/resolved_run.json").is_file() or any(
         stage["name"] == "quality" for stage in state["stages"]
     )
+    requested_document = read(requested) if requested.is_file() else {}
+    stopped = state["status"] in ("running", "failed", "timeout", "interrupted")
+    recorded = {stage["name"] for stage in state["stages"]}
+    require_recorded = stopped and "stage_linkage_version" in requested_document
     if requested.is_file():
-        config = read(requested).get("config", {})
+        config = requested_document.get("config", {})
         native_quality |= bool(config.get("quality_data"))
         graph = onnx_summary(config)
         if graph:
             result["onnx"] = graph
     for name in ("baseline", "candidate", "quality"):
         target = root / name
+        if name == "baseline" and state.get("external_baseline_ref") is True:
+            continue
         if name == "quality" and not native_quality and requested.is_file():
+            continue
+        if require_recorded and name not in recorded:
+            # The runner has not returned, so no frozen identity was registered.
+            # Preserve only the early-failure display, never its job evidence.
+            if not (target / "resolved_run.json").exists() and (target / "status.json").is_file():
+                status = read(target / "status.json").get("status")
+                if status in ("failed", "timeout", "interrupted"):
+                    result[name] = {
+                        "status": status,
+                        "complete": False,
+                        "environment": None,
+                        "cells": {},
+                        "verdict_status": "not_measured",
+                        "speed_status": "not_measured",
+                        "memory_status": "unavailable",
+                    }
             continue
         if (target / "status.json").is_file():
             result[name] = build(target, save=False)
     candidate = result.get("candidate", {})
+    # The stages are independently replayable. Never join two valid reports
+    # just because they were placed under the same directory.
+    identity = _graph_identity(result.get("onnx"))
+    known = requested.is_file()
+    for name in ("candidate", "quality"):
+        stage = result.get(name, {})
+        quality = stage.get("quality", {})
+        if not (
+            stage.get("complete")
+            or stage.get("onnx")
+            or stage.get("cells")
+            or quality.get("quality_evaluated")
+            or quality.get("quality_by_batch_size")
+        ):
+            continue
+        observed = _graph_identity(stage.get("onnx"))
+        if known and observed != identity:
+            raise ValueError(f"ONNX identity differs for {name}")
+        identity, known = observed, True
+    _validate_stage_linkage(
+        root,
+        state,
+        requested_document,
+        {name: result[name] for name in ("baseline", "candidate", "quality") if name in result},
+    )
     if candidate:
-        if result.get("onnx") and candidate.get("complete") and not candidate.get("onnx"):
-            raise ValueError("Missing ONNX evidence in completed candidate")
         if candidate.get("onnx"):
-            if result.get("onnx") and (
-                candidate["onnx"]["inventory_sha256"] != result["onnx"]["inventory_sha256"]
-            ):
-                raise ValueError("ONNX identity differs from request")
             result["onnx"] = candidate["onnx"]
         result.update(
             status=candidate["status"],
@@ -102,6 +244,8 @@ def report(directory, *, save=True):
                 cell.pop(key, None)
     result["rule_evidence"] = []
     for path in sorted(root.glob("*/jobs/*/result.json")):
+        if require_recorded and path.relative_to(root).parts[0] not in recorded:
+            continue
         saved = read(path)
         backend = saved.get("backend_proof")
         proof = backend.get("team_rules") if isinstance(backend, dict) else None
@@ -140,7 +284,7 @@ def report(directory, *, save=True):
     result["quality_evaluated"] = quality.get("quality_evaluated", False)
     if quality.get("quality_by_batch_size") and not result.get("baseline_only"):
         result["team_quality"] = team_quality(root / "quality", quality)
-    if state["status"] in ("failed", "timeout", "interrupted"):
+    if stopped:
         result.update(status=state["status"], complete=False, error_type=state.get("error_type"))
     if save:
         write(root / "report.json", result)
@@ -185,15 +329,25 @@ def team_quality(directory, summary):
         QualityRow(r["id"], "", mapping["targets"][r["target"]], r.get("slices", {}))
         for r in resolved["quality_rows"]
     ]
+    # A worker may have passed even though offline validation rejected its
+    # inputs or placement. Only use pairs accepted by the native report.
+    cells = summary["quality_by_batch_size"]
+    results = {size: {"status": "unavailable"} for size in cells}
     pairs = {}
-    for path in sorted((directory / "jobs").glob("*/result.json")):
-        value = read(path)
-        job = value.get("job", read(path.parent / "job.json"))
-        if job["stage"] != "quality" or value.get("status") != "passed":
+    for path in sorted((directory / "jobs").glob("*/job.json")):
+        job = read(path)
+        if job["stage"] != "quality":
             continue
+        size = str(job["quality_batch_size"])
+        cell = cells.get(size, {})
+        comparison = cell.get("baseline_to_candidate", {})
+        if comparison.get("status") not in ("complete", "partial"):
+            continue
+        pairs.setdefault(size, {}).setdefault(job["variant"], []).append(path.parent)
+
+    def convert(folder):
         predictions = [
-            json.loads(line)
-            for line in (path.parent / "predictions.jsonl").read_text().splitlines()
+            json.loads(line) for line in (folder / "predictions.jsonl").read_text().splitlines()
         ]
         converted = []
         for item in predictions:
@@ -209,17 +363,29 @@ def team_quality(directory, summary):
                     mapping["verdicts"][item["score"]["label"]] if passed else None,
                 )
             )
-        pairs.setdefault(str(job["quality_batch_size"]), {})[job["variant"]] = converted
-    results = {}
+        return converted
+
     for size, sides in pairs.items():
-        comparison = summary["quality_by_batch_size"][size].get("baseline_to_candidate", {})
-        if set(sides) != {"baseline", "candidate"} or comparison.get("status", "").startswith(
-            "blocked_"
+        if set(sides) != {"baseline", "candidate"}:
+            continue
+        # Rejected repeats are absent from the verified summary. Never
+        # substitute a result by taking the last file from the directory.
+        variants = cells[size].get("variants", {})
+        if any(
+            len(paths) != len(variants.get(side, {}).get("repeats", [None]))
+            or any(read(p / "result.json").get("status") != "passed" for p in paths)
+            for side, paths in sides.items()
         ):
-            results[size] = {"status": "unavailable"}
-        else:
-            results[size] = compare_predictions(rows, sides["baseline"], sides["candidate"])
-    return {"status": "evaluated", "by_batch_size": results, "quality_preserved": None}
+            continue
+        results[size] = compare_predictions(
+            rows, convert(sides["baseline"][-1]), convert(sides["candidate"][-1])
+        )
+    evaluated = any(item.get("status") != "unavailable" for item in results.values())
+    return {
+        "status": "evaluated" if evaluated else "unavailable",
+        "by_batch_size": results,
+        "quality_preserved": None,
+    }
 
 
 def evaluate(document, output, baseline_ref=None, *, runner=None):
@@ -259,13 +425,24 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
         "baseline_reused": False,
         "stages": [],
         "requested_config_sha256": digest(cfg),
+        "external_baseline_ref": external_reference,
     }
     if baseline_only:
         state["baseline_only"] = True
     write(root / "status.json", state)
     # The local plan is executable and may contain user annotations and secrets.
     # Archive the measurement config, not arbitrary caller-supplied plan metadata.
-    immutable(root / "requested_plan.json", {"plan_version": 2, "config": public})
+    immutable(
+        root / "requested_plan.json",
+        {
+            "plan_version": 2,
+            "stage_linkage_version": 1,
+            "config": public,
+            "variant_identities": {
+                side: digest(cfg[side]) for side in ("baseline", "candidate") if side in cfg
+            },
+        },
+    )
     deadline = time.monotonic() + cfg["timeout_seconds"]
 
     def stage(name, config):
@@ -281,6 +458,9 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
                 isinstance(evidence, dict) and evidence.get("status") == "compatible"
             )
         record = {"name": name, "status": value["status"]}
+        resolved_path = root / name / "resolved_run.json"
+        if resolved_path.is_file():
+            record["resolved_sha256"] = sha(resolved_path)
         state["stages"].append(record)
         if value.get("archive_status") == "failed":
             # A failed status write can leave successful measurements on disk.
@@ -333,6 +513,9 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             result = report(root)
         except Exception as error:
             cli_events.failure(error)
+            if state["status"] not in ("failed", "timeout", "interrupted"):
+                state.update(status="failed", error_type=type(error).__name__)
+                write(root / "status.json", state)
             result = {**state, "report_error_type": type(error).__name__, "complete": False}
             write(root / "report.json", result)
         evaluation = {

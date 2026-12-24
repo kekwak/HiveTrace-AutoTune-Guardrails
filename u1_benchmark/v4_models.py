@@ -2,7 +2,9 @@
 from contextlib import nullcontext
 import gzip
 import json
+import os
 from pathlib import Path
+import tempfile
 
 from .core import digest, sha, write
 from .v4_preparation import source_path
@@ -160,6 +162,12 @@ def install_compile(a):
     a.metadata['compile'] = {'backend': 'inductor', 'mode': 'default', 'dynamic': True, 'fullgraph': True}
 
 
+def external_ort_output_directory():
+    # Keep generated graphs/profiles away from staged external-data filenames.
+    return tempfile.TemporaryDirectory(prefix='gt-ort-output-',
+                                       dir=os.environ.get('GT_ONNX_STAGING', '/tmp'))
+
+
 def prepare_ort(a, batches):
     """Export/configure per-instance ORT; no global validation-text substitutions."""
     import onnx
@@ -192,6 +200,8 @@ def prepare_ort(a, batches):
     load_artifact(a)
     external = a.spec['execution'].get('onnx_artifact') is not None
     path = a._ort_artifact_path if external else a.directory / 'encoder.onnx'
+    temporary = external_ort_output_directory() if external else None
+    output_directory = Path(temporary.name) if temporary else a.directory
     session = None
     try:
         encoder.forward = original
@@ -213,8 +223,8 @@ def prepare_ort(a, batches):
         options = ort.SessionOptions()
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         options.enable_profiling = True
-        options.profile_file_prefix = str(a.directory / 'ort-shapes')
-        options.optimized_model_filepath = str(a.directory / 'encoder.optimized.onnx')
+        options.profile_file_prefix = str(output_directory / 'ort-shapes')
+        options.optimized_model_filepath = str(output_directory / 'encoder.optimized.onnx')
         session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
         session.disable_fallback()
         if external:
@@ -276,8 +286,8 @@ def prepare_ort(a, batches):
                 pass
         raise
     finally:
-        if external:
-            (a.directory / 'encoder.optimized.onnx').unlink(missing_ok=True)
+        if temporary:
+            temporary.cleanup()
 
 
 def profile_backend(a, batch):
@@ -300,14 +310,18 @@ def profile_backend(a, batch):
     e = a.spec['execution']
     required = {'math': 'aten::_scaled_dot_product_attention_math',
                 'efficient': 'aten::_scaled_dot_product_efficient_attention'}.get(e['sdpa_backend'])
-    if required and required not in operators:
+    # ORT replaces the full classifier, unlike the encoder-only GLiNER adapter.
+    ort_classifier = (a.name == 'hf_sequence_classification' and a.backend == 'ort'
+                      and a._backend_installed and a.ort_session is not None)
+    if not ort_classifier and required and required not in operators:
         raise ValueError('Requested SDPA backend was not observed')
     sdpa_operators = [op for op in operators if op.startswith('aten::_scaled_dot_product_')]
     # Compiled/captured execution need not emit the eager CPU dispatcher event.
     # Keep concrete kernel names; do not infer a particular SDPA kernel from FX.
     compiled_sdpa = [op for op in a.metadata.get('team_rules', {}).get('compiled_targets', [])
                      if 'scaled_dot_product_attention' in op]
-    if a.metadata.get('attention') == 'sdpa' and not sdpa_operators and not compiled_sdpa:
+    if (not ort_classifier and a.metadata.get('attention') == 'sdpa'
+            and not sdpa_operators and not compiled_sdpa):
         raise ValueError('Loaded SDPA implementation was not observed')
     with gzip.open(str(trace) + '.gz', 'wb') as output:
         output.write(trace.read_bytes())
