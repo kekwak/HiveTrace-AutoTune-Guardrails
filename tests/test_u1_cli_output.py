@@ -514,7 +514,14 @@ def test_evaluate_subprocess_early_exit_and_timeout(monkeypatch, tmp_path, behav
     )
     monkeypatch.setattr(u1_bridge, "read_document", lambda _: {})
     monkeypatch.setattr(
-        u1_bridge, "validate_plan", lambda _: {"environment": "fake", "timeout_seconds": 0.1}
+        u1_bridge,
+        "validate_plan",
+        lambda _: {
+            "environment": "fake",
+            "timeout_seconds": 0.1,
+            "buckets": {"B1": {"min": 1, "max": 10}},
+            "data": {"path": "fake", "manifest_sha256": "a" * 64},
+        },
     )
     monkeypatch.setattr(u1_bridge, "_python", lambda _: sys.executable)
     original = subprocess.Popen

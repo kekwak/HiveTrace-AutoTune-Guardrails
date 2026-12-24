@@ -13,6 +13,9 @@ sys.path.insert(0, str(ROOT))
 
 
 def main():
+    from u1_benchmark.process import watch_parent
+
+    watch_parent()
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("eval", "infer"))
     parser.add_argument("--config", required=True)

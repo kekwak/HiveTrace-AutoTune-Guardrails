@@ -27,6 +27,11 @@ gt report runs/protectai
   `needs_inference_contract` проверьте модель через `gt inspect` и задайте
   [собственный конфиг](u1_handoff.md#своя-модель-и-нестандартный-runtime):
   `gt plan --config baseline.json --output plan.json`.
+- **Без замера.** Для `plan`, `run` и `serve` поле `data` не требуется.
+  [Пример для двух терминалов](cli-guide.md#запуск-без-датасета).
+  Прогресс `run`, `serve` и `eval` идёт в stderr. `--quiet` скрывает
+  обычные сообщения, `--stall-timeout 300` ограничивает паузу без событий
+  пятью минутами. Таймауты сервера и модели сохраняются.
 - **Среда и данные.** CLI требует Python 3.10+. Флаг `--setup-env` у `eval`,
   `run` и `serve` разрешает создать отдельную модельную среду (Linux x86_64,
   Python 3.13). Первый скоростной `eval` сам скачает и проверит

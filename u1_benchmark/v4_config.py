@@ -126,7 +126,40 @@ def validate_rule_comparison(spec, comparison):
         raise ConfigurationError("C9 requires comparison=parameter")
 
 
-def validate_config(raw):
+def normalize_environment(cfg):
+    """Resolve only the *declaration*. Never access an installer while planning."""
+    value = cfg.get("environment", {})
+    if isinstance(value, str) and value.strip():
+        return
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.utils import canonicalize_name
+    from .environment import RTX_PROFILES
+    from .env_lock import immutable
+    if not isinstance(value, dict) or value.keys() - {"profile", "packages"}:
+        raise ConfigurationError("Expected environment path or profile/packages")
+    profile, packages = value.get("profile", "team-rtx"), value.get("packages", {})
+    if not isinstance(profile, str) or profile not in RTX_PROFILES or not isinstance(packages, dict):
+        raise ConfigurationError("Invalid environment profile or packages")
+    if packages and "environment_lock" in cfg:
+        raise ConfigurationError("Choose package changes or an explicit environment_lock")
+    normalized = {}
+    for name, constraint in packages.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9]+(?:[-_.]+[a-zA-Z0-9]+)*", name):
+            raise ConfigurationError("Expected package name")
+        key = canonicalize_name(name)
+        if immutable(key) or key in normalized or not isinstance(constraint, str):
+            raise ConfigurationError("Protected, duplicate or invalid package")
+        try:
+            spec = str(SpecifierSet(constraint))
+        except InvalidSpecifier:
+            raise ConfigurationError("Expected a package version constraint") from None
+        if not spec or "===" in spec:
+            raise ConfigurationError("Expected a nonempty package version constraint")
+        normalized[key] = spec
+    cfg["environment"] = {"profile": profile, **({"packages": normalized} if normalized else {})}
+
+
+def validate_config(raw, *, require_data=True):
     cfg = deepcopy(read(raw) if isinstance(raw, (str, Path)) else raw)
     allowed = {"schema_version", "baseline", "candidate", "buckets", "batch_sizes_by_bucket", "quality_batch_sizes",
                "mode", "pilot", "profile_trace", "comparison", "seed", "timeout_seconds", "environment", "data",
@@ -136,6 +169,8 @@ def validate_config(raw):
     if set(cfg) - allowed:
         raise ConfigurationError("Unknown configuration fields")
     from .v4_privacy import validate_public_metadata
+    if not require_data:
+        normalize_environment(cfg)
     validate_public_metadata(cfg)
     if "environment_lock" in cfg:
         lock = cfg["environment_lock"]
@@ -183,9 +218,12 @@ def validate_config(raw):
         raise ConfigurationError("Search requires baseline-ref; baseline will not be rerun")
     if cfg["mode"] == "quality" and not cfg.get("quality_data"):
         raise ConfigurationError("Quality requires labeled data")
-    if cfg["mode"] != "quality" and not cfg.get("data"):
+    if require_data and cfg["mode"] != "quality" and not cfg.get("data"):
         raise ConfigurationError("Speed mode requires data")
     cfg["quality_batch_sizes"] = sizes(cfg["quality_batch_sizes"])
+    if not require_data and "buckets" not in cfg and "data" not in cfg:
+        from .rule_capabilities import inference_buckets
+        cfg["buckets"] = inference_buckets(cfg["baseline"])
     bounds = cfg.get("buckets", {})
     if cfg["mode"] != "quality" and not bounds:
         raise ConfigurationError("Explicit required buckets missing")

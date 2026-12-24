@@ -37,7 +37,7 @@ def installer(monkeypatch):
         assert command[3] == "install"
         calls.append(command)
         directory, lock = Path(command[4]), Path(command[5])
-        directory.mkdir(mode=0o700)
+        assert directory.is_dir() and not any(directory.iterdir())
         (directory / "venv/bin").mkdir(parents=True)
         (directory / "venv/bin/python").touch()
         (directory / "setup").mkdir()
@@ -107,7 +107,7 @@ def test_setup_hints_preserve_options_without_echoing_input(
     flags = (
         ["--output", str(tmp_path / "result")] if command == "eval" else ["--variant", "baseline"]
     )
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr("sys.argv", ["gt", command, "--config", str(path), *flags, *options])
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -139,7 +139,7 @@ def test_uninstallable_environment_has_no_retry_command(setup, tmp_path, monkeyp
     setup["environment"] = str(tmp_path / "missing")
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(u1_bridge.make_plan(setup, {"rule_features": {}})))
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr("sys.argv", ["gt", "eval", "--config", str(path), "--output", "unused"])
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -154,7 +154,7 @@ def test_unresolvable_retry_path_keeps_original_error(setup, tmp_path, monkeypat
 
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(u1_bridge.make_plan(setup, {"rule_features": {}})))
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(
         "sys.argv",
         [
@@ -508,6 +508,7 @@ def test_helper_uses_existing_tools_and_hash_only_install(tmp_path, monkeypatch,
         calls[1][0]
     )
     assert calls[2][0][-1] == "check"
+    assert [options["timeout"] for _, options in calls] == [120, 3600, 120]
     assert all(options["cwd"] == ROOT for _, options in calls)
     assert checks == [directory / "venv/bin/python"]
     state = json.loads((directory / "setup/status.json").read_text())

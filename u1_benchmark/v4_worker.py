@@ -147,6 +147,7 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
     sampler.inference()
     result["rows"] = []
     cli_events.stage("latency")
+    last_event = time.monotonic()
     for plan, group in zip(plans, groups, strict=True):
         torch.cuda.synchronize()
         with cell_operation(result, "inference"):
@@ -167,6 +168,9 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
         if result["compile_after"] != result["compile_before"]:
             raise ValueError("New compilation inside latency series")
         checkpoint()
+        if time.monotonic() - last_event >= 1:
+            cli_events.stage("latency", completed=len(result["rows"]))
+            last_event = time.monotonic()
 
 
 def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None, sampler=None, torch=None):

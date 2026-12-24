@@ -13,6 +13,8 @@ from guardrail_tuner.resources import UsageError
 
 @pytest.mark.parametrize("flag", ["--quality", "--quality-only"])
 def test_eval_quality_dispatch(tmp_path, monkeypatch, capsys, flag):
+    from test_u1_cli_integration import plan
+
     destination = tmp_path / "run"
     configs = ({"side": "baseline"}, {"side": "candidate"})
     calls = []
@@ -28,7 +30,7 @@ def test_eval_quality_dispatch(tmp_path, monkeypatch, capsys, flag):
         calls.append("quality")
 
     monkeypatch.setattr(u1_bridge, "evaluate", speed)
-    monkeypatch.setattr(u1_bridge, "read_document", lambda _: {})
+    monkeypatch.setattr(u1_bridge, "read_document", lambda _: plan())
     monkeypatch.setattr(u1_bridge, "display_report", lambda *args: {})
     monkeypatch.setattr(eval_quality, "quality_plan", lambda path: configs)
     monkeypatch.setattr(eval_quality, "run_quality", quality)
@@ -158,12 +160,12 @@ def test_quality_failure_keeps_speed_result(tmp_path, monkeypatch, capsys, error
     monkeypatch.setattr(
         u1_bridge,
         "read_document",
-        lambda path: json.loads(Path(path).read_text()) if Path(path).exists() else {},
+        lambda path: json.loads(Path(path).read_text()) if Path(path).exists() else plan(),
     )
     monkeypatch.setattr(u1_bridge, "display_report", lambda *args: {})
     monkeypatch.setattr(eval_quality, "quality_plan", lambda path: configs)
     monkeypatch.setattr(eval_quality, "run_quality", quality)
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -208,7 +210,7 @@ def test_quality_output_conflicts_precede_setup(tmp_path, monkeypatch, capsys, f
     calls = []
     monkeypatch.setattr(u1_bridge, "read_document", lambda _: {})
     monkeypatch.setattr(eval_quality, "quality_plan", lambda *a, **kw: calls.append("setup"))
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -298,7 +300,7 @@ def test_quality_only_keeps_exclusive_output_creation(tmp_path, monkeypatch, cap
     monkeypatch.setattr(u1_bridge, "read_document", lambda _: {})
     monkeypatch.setattr(eval_quality, "quality_plan", setup)
     monkeypatch.setattr(eval_quality, "run_quality", lambda *a: pytest.fail("quality started"))
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -325,6 +327,8 @@ def test_quality_only_keeps_exclusive_output_creation(tmp_path, monkeypatch, cap
 def test_quality_imports_fail_before_environment_and_speed(
     tmp_path, monkeypatch, capsys, flag, setup, missing
 ):
+    from test_u1_cli_integration import plan
+
     from u1_benchmark import cli_events
 
     destination = tmp_path / "run"
@@ -339,16 +343,16 @@ def test_quality_imports_fail_before_environment_and_speed(
             return SimpleNamespace(hf_hub_download=None, read_table=None)
         return original_import(name, *args, **kwargs)
 
+    document = plan()
     monkeypatch.setattr(builtins, "__import__", importing)
-    monkeypatch.setattr(eval_quality, "read_document", lambda _: {})
-    monkeypatch.setattr(u1_bridge, "read_document", lambda _: {})
+    monkeypatch.setattr(u1_bridge, "read_document", lambda _: document)
     monkeypatch.setattr(eval_quality, "validate_plan", lambda _: {"baseline": {}, "candidate": {}})
     monkeypatch.setattr(eval_quality, "execution", lambda *args: {"variant": {"adapter": "koala"}})
     monkeypatch.setattr(
         eval_quality, "resolve_environment", lambda *a, **kw: pytest.fail("environment setup")
     )
     monkeypatch.setattr(u1_bridge, "evaluate", lambda *a, **kw: pytest.fail("speed evaluation"))
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -414,7 +418,7 @@ def test_serve_imports_fail_before_environment(monkeypatch, capsys, setup, missi
         cli, "resolve_environment", lambda *a, **kw: pytest.fail("environment setup")
     )
     monkeypatch.setattr(u1_bridge, "serve_native", lambda *a, **kw: pytest.fail("listener"))
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -438,7 +442,7 @@ def test_serve_validation_precedes_optional_imports(monkeypatch, capsys):
     monkeypatch.setattr(
         cli, "resolve_environment", lambda *a, **kw: pytest.fail("environment setup")
     )
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(
         sys,
         "argv",

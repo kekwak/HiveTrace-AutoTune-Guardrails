@@ -6,14 +6,15 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
+import time
 import zipfile
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from . import progress
 from .chat_api import ChatAPI, InputRejected
 from .jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded, drain_diagnostics
 from .resources import UsageError, module
@@ -65,7 +66,7 @@ def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
 def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     if raw.get("candidate") is not None or raw.get("mode", "baseline") != "baseline":
         raise ValueError("plan --config requires a baseline-only U1 configuration")
-    config = module("v4_config").validate_config(raw)
+    config = module("v4_config").validate_config(raw, require_data=False)
     family = config["baseline"]["adapter"]
     proposal = module("rule_capabilities").propose(
         config["baseline"],
@@ -93,7 +94,7 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     if family == "halo" and "c7" in proposal["rules"]:
         candidate["execution"]["linear_attention"] = "fla"
     checked = module("v4_config").validate_config(
-        {**config, "mode": "smoke", "candidate": candidate}
+        {**config, "mode": "smoke", "candidate": candidate}, require_data=False
     )
     checked["mode"] = "search"
     return {
@@ -118,7 +119,7 @@ def make_onnx_plan(raw: dict[str, Any], path: str) -> dict[str, Any]:
     if raw.get("candidate") is not None or raw.get("mode", "baseline") != "baseline":
         raise UsageError("--onnx requires a baseline-only configuration.")
     validate = module("v4_config").validate_config
-    config = validate(raw)
+    config = validate(raw, require_data=False)
     candidate = deepcopy(config["baseline"])
     execution = candidate["execution"]
     if (
@@ -130,7 +131,7 @@ def make_onnx_plan(raw: dict[str, Any], path: str) -> dict[str, Any]:
         raise UsageError("--onnx requires an FP32 eager engineering baseline without rules.")
     execution["runtime"] = "ort"
     try:
-        checked = validate({**config, "mode": "smoke", "candidate": candidate})
+        checked = validate({**config, "mode": "smoke", "candidate": candidate}, require_data=False)
     except ValueError as error:
         raise UsageError("The configured adapter or input limit does not support ORT.") from error
     candidate = checked["candidate"]
@@ -199,7 +200,7 @@ def validate_plan(
         config["mode"] = "baseline"
     if baseline_only or execution_variant == "baseline":
         config.pop("candidate", None)
-    checked = module("v4_config").validate_config(config)
+    checked = module("v4_config").validate_config(config, require_data=False)
     declared = proposal.get("applicability")
     if declared is not None:
         caps = module("rule_capabilities")
@@ -240,7 +241,14 @@ def validate_plan(
 
 
 def read_document(path: str | Path) -> dict[str, Any]:
-    return _parse_document(Path(path).expanduser().read_text(encoding="utf-8"))
+    source = Path(path).expanduser()
+    document = _parse_document(source.read_text(encoding="utf-8"))
+    if document.get("plan_version") == 2:
+        config = document.get("config")
+        lock = config.get("environment_lock") if isinstance(config, dict) else None
+        if isinstance(lock, dict) and lock.get("path") == "./environment.lock.json":
+            lock["path"] = str(source.absolute().parent / "environment.lock.json")
+    return document
 
 
 def _parse_document(text: str) -> dict[str, Any]:
@@ -323,6 +331,7 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
         if not isinstance(saved, dict) or saved.get("version") != 2:
             raise ValueError("Expected execution.version=2; rebuild with gt plan --config")
         result = deepcopy(saved)
+        module("v4_config").normalize_environment(result)
     else:
         config = validate_plan(document, execution_variant=variant)
         selects_baseline = variant == "baseline"
@@ -474,13 +483,31 @@ def evaluation_destination(output: str, *, quality_only: bool = False) -> Path:
     return destination
 
 
+def speed_plan(document: dict[str, Any]) -> dict[str, Any]:
+    """Reject inference-only plans before setup, quality imports or data discovery."""
+    config = validate_plan(document)
+    if not config.get("data"):
+        raise UsageError(
+            "Speed evaluation requires indexed data. Add data.path, data.manifest_sha256 "
+            "and the measurement buckets to the baseline config, then rebuild with "
+            "gt plan --config <baseline.json> --output <new-plan.json>."
+        )
+    if config["data"]["manifest_sha256"] == "0" * 64:
+        raise UsageError("Replace the placeholder digest with the verified speed manifest SHA256.")
+    data = module("v4_data")
+    try:
+        data._bounds(config["buckets"])
+    except data.DataError as error:
+        raise UsageError("Correct the speed bucket names and non-overlapping lengths.") from error
+    return config
+
+
 def evaluate(
     path: str | dict[str, Any], output: str, baseline_ref: str | None, setup: bool = False
 ) -> dict[str, Any]:
-    events = module("cli_events")
-    events.stage("environment")
-    document = deepcopy(path) if isinstance(path, dict) else read_document(path)
-    cfg = validate_plan(document)
+    with progress.interruptible():
+        document = deepcopy(path) if isinstance(path, dict) else read_document(path)
+        cfg = speed_plan(document)
     destination = evaluation_destination(output)
     candidate = cfg.get("candidate", {})
     manifest = candidate.get("execution", {}).get("onnx_artifact")
@@ -488,7 +515,10 @@ def evaluate(
         # Fail before paying for baseline. Workers independently verify their own copies.
         graph = module("onnx_artifact")
         try:
-            with graph.verified_copy(manifest, candidate, _onnx_sizes(cfg)):
+            with (
+                progress.interruptible(),
+                graph.verified_copy(manifest, candidate, _onnx_sizes(cfg)),
+            ):
                 pass
         except graph.ONNXArtifactError as error:
             raise UsageError(str(error)) from error
@@ -498,17 +528,26 @@ def evaluate(
     if document.get("status") == "no_applicable_rules" and baseline_ref is not None:
         raise UsageError("No candidate to compare. Omit --baseline-ref to measure baseline only.")
     if not baseline_ref and document.get("status") == "no_applicable_rules":
-        print(
-            "guardrail-tuner: no applicable optimizations; measuring baseline only.",
-            file=sys.stderr,
+        progress.diagnostic(
+            "guardrail-tuner: no applicable optimizations; measuring baseline only."
         )
+    requested_env = cfg["environment"]
+    progress.stage("environment")
     cfg = resolve_environment(cfg, setup=setup)
-    cfg = prepare_data(cfg)
+    progress.stage("data")
+    with progress.interruptible():
+        cfg = prepare_data(cfg)
+    progress.stage("evaluation")
     cfg["mode"] = "search" if "candidate" in cfg else "baseline"
     # Pass the validated snapshot to the isolated interpreter, never re-read the caller's file.
     with tempfile.TemporaryDirectory(prefix="gt-plan-") as tmp:
         snapshot = Path(tmp) / "plan.json"
-        write_document(snapshot, {**document, "config": cfg})
+        resolved = {**document, "config": cfg}
+        resolved.pop("_launch_profile", None)
+        if isinstance(requested_env, dict):
+            resolved["_launch_profile"] = requested_env["profile"]
+        with progress.interruptible():
+            write_document(snapshot, resolved)
         return _evaluate_worker(snapshot, destination, baseline_ref, cfg)
 
 
@@ -535,7 +574,7 @@ def _evaluate_worker(
         text=True,
         errors="replace",
         start_new_session=True,
-        env=module("process").child_environment(),
+        env={**module("process").child_environment(), "U1_OWNER_PID": str(os.getpid())},
     ) as process:
         assert process.stderr is not None
         diagnostics: list[dict[str, Any]] = []
@@ -545,9 +584,8 @@ def _evaluate_worker(
             if safe and safe not in diagnostics:
                 diagnostics.append(safe)
                 if safe["kind"] == "warning":
-                    print(
-                        "guardrail-tuner: progress observation unavailable; run continues.",
-                        file=sys.stderr,
+                    progress.diagnostic(
+                        "guardrail-tuner: progress observation unavailable; run continues."
                     )
 
         reader = threading.Thread(
@@ -555,7 +593,18 @@ def _evaluate_worker(
         )
         reader.start()
         try:
-            process.wait(timeout=cfg["timeout_seconds"])
+            deadline = time.monotonic() + cfg["timeout_seconds"]
+            while True:
+                left = deadline - time.monotonic()
+                stall = progress.remaining_stall()
+                try:
+                    process.wait(timeout=left if stall is None else min(left, stall))
+                    break
+                except subprocess.TimeoutExpired:
+                    if stall is None or left <= stall:
+                        raise
+                    # New events may have advanced only the stall deadline.
+                    progress.check_stall()
         except BaseException as error:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -579,7 +628,8 @@ def _evaluate_worker(
         raise events.NativeFailure(
             events.error_record(code="worker_exit", phase="unknown", returncode=process.returncode)
         )
-    result = read_document(report)
+    with progress.interruptible():
+        result = read_document(report)
     if process.returncode and result.get("complete"):
         raise events.NativeFailure(
             events.error_record(code="worker_exit", phase="unknown", returncode=process.returncode)
@@ -589,6 +639,8 @@ def _evaluate_worker(
 
 class NativeInference:
     def __init__(self, config: dict[str, Any], control: WorkerControl | None = None) -> None:
+        if control is None:
+            progress.stage("worker_start")
         self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-", dir="/tmp")
         self.runner: PersistentJSONLRunner | None = None
         self.diagnostics: list[dict[str, Any]] = []
@@ -605,7 +657,11 @@ class NativeInference:
                     str(path),
                 ],
                 config["timeout_seconds"] if control is None else 0,
-                env={**module("process").child_environment(), "GT_ONNX_STAGING": self.temp.name},
+                env={
+                    **module("process").child_environment(),
+                    "GT_ONNX_STAGING": self.temp.name,
+                    "U1_OWNER_PID": str(os.getpid()),
+                },
                 on_exit=self.temp.cleanup,
                 diagnostic_sink=self.receive_diagnostic,
                 diagnostic_operations=True,
@@ -624,7 +680,9 @@ class NativeInference:
                 self.close()
             except Exception:
                 pass
-            if self.diagnostics and not isinstance(error, module("cli_events").NativeFailure):
+            if self.diagnostics and not isinstance(
+                error, (module("cli_events").NativeFailure, progress.StallTimeout)
+            ):
                 raise self.worker_failure() from error
             raise
 

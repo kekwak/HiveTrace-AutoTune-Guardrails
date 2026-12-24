@@ -94,6 +94,10 @@ def validate_public_metadata(config):
                 or not re.fullmatch("[0-9a-f]{64}", ref["manifest_sha256"])):
             raise ValueError("Expected data reference with path and manifest_sha256")
     for name in ("monitor_validation", "environment"):
+        if name == "environment" and isinstance(config.get(name), dict):
+            from .v4_config import normalize_environment
+            normalize_environment(dict(config))
+            continue
         if name in config and (not isinstance(config[name], str) or not config[name].strip()):
             raise ValueError(f"Expected {name} path")
     if "label_mapping" in config or "quality_data" in config:

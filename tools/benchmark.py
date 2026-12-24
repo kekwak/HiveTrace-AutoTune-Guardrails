@@ -97,6 +97,8 @@ def explain(result):
 
 
 def main():
+    from u1_benchmark.process import watch_parent
+    watch_parent()
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("setup")

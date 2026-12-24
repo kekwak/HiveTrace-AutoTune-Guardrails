@@ -9,6 +9,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any
 
+from . import progress
 from .model_env import EnvironmentError as ModelEnvironmentError
 from .model_env import resolve_environment
 from .resources import UsageError, module
@@ -86,7 +87,7 @@ def _setup_hint(args: argparse.Namespace) -> str | None:
         options += ["--output", str(Path(args.output).expanduser().resolve())]
         if args.baseline_ref:
             options += ["--baseline-ref", str(Path(args.baseline_ref).expanduser().resolve())]
-        for flag in ("quality", "quality_only", "quiet", "debug"):
+        for flag in ("quality", "quality_only", "debug"):
             if getattr(args, flag):
                 options.append("--" + flag.replace("_", "-"))
     elif args.command == "serve":
@@ -96,6 +97,10 @@ def _setup_hint(args: argparse.Namespace) -> str | None:
             options += ["--" + flag.replace("_", "-"), str(getattr(args, flag))]
     else:
         return None
+    if args.quiet:
+        options.append("--quiet")
+    if args.stall_timeout is not None:
+        options += ["--stall-timeout", str(args.stall_timeout)]
     return shlex.join([*options, "--setup-env"])
 
 
@@ -172,7 +177,7 @@ def _plan(args: argparse.Namespace) -> int:
             preset, raw = resolve_preset(root, args.model, args.revision)
         except PresetUnavailable as error:
             action = (
-                "Specify the adapter, weights, tokenizer, preparation, scoring and environment "
+                "Specify the adapter, weights, tokenizer, preparation and scoring "
                 "with gt plan --config <baseline.json>."
             )
             print(
@@ -296,7 +301,9 @@ def main() -> int:
         )
         subparser.add_argument("--revision", help="Hugging Face branch, tag or commit")
         if command == "plan":
-            subparser.add_argument("--config", help="Complete U1 baseline configuration")
+            subparser.add_argument(
+                "--config", help="Schema 4 baseline; speed data optional for plan, run and serve"
+            )
             subparser.add_argument(
                 "--onnx",
                 metavar="MODEL.onnx",
@@ -307,16 +314,15 @@ def main() -> int:
                 "--debug", action="store_true", help="Print the full executable plan JSON"
             )
     evaluation = commands.add_parser("eval", help="Measure a plan with the U1 protocol")
-    evaluation.add_argument("--config", required=True)
+    evaluation.add_argument(
+        "--config", required=True, help="Saved v2 plan; indexed data required unless --quality-only"
+    )
     evaluation.add_argument("--output", required=True)
     evaluation.add_argument("--baseline-ref")
     quality_mode = evaluation.add_mutually_exclusive_group()
     quality_mode.add_argument("--quality", action="store_true", help="Also evaluate tails_v2")
     quality_mode.add_argument("--quality-only", action="store_true", help="Evaluate only tails_v2")
     evaluation.add_argument("--debug", action="store_true", help="Print the full saved report JSON")
-    evaluation.add_argument(
-        "--quiet", action="store_true", help="Hide progress, not warnings or errors"
-    )
     offline = commands.add_parser("report", help="Rebuild a saved U1 report without model loading")
     offline.add_argument("input")
     offline.add_argument("--debug", action="store_true", help="Print the full saved report JSON")
@@ -355,12 +361,27 @@ def main() -> int:
     api.add_argument("--variant", choices=("baseline", "candidate"), help=variant_help)
     for command_parser in (evaluation, run, api):
         command_parser.add_argument(
+            "--stall-timeout",
+            type=progress.seconds,
+            metavar="SECONDS",
+            help="Stop active work after this many seconds without progress (default: warn only)",
+        )
+        command_parser.add_argument(
+            "--quiet", action="store_true", help="Hide progress, not warnings or errors"
+        )
+        command_parser.add_argument(
             "--setup-env",
             action="store_true",
-            help="Create a missing model environment from its pinned lock before execution",
+            help="Resolve package changes and create a missing isolated model environment",
         )
     args = parser.parse_args()
+    if args.command in ("eval", "run", "serve"):
+        with progress.session(args.stall_timeout, args.quiet):
+            return _dispatch(parser, args)
+    return _dispatch(parser, args)
 
+
+def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     diagnostic_phase = "startup"
     observation = None
     fresh_output = False
@@ -395,7 +416,12 @@ def main() -> int:
                 if args.quality_only and args.baseline_ref:
                     raise UsageError("--baseline-ref applies only to speed evaluation")
                 destination = evaluation_destination(args.output, quality_only=args.quality_only)
-                plan = read_document(args.config)
+                from .u1_bridge import speed_plan
+
+                with progress.interruptible():
+                    plan = read_document(args.config)
+                    if not args.quality_only:
+                        speed_plan(plan)
                 quality_configs = (
                     quality_plan(plan, setup=True) if args.setup_env else quality_plan(plan)
                 )
@@ -409,15 +435,19 @@ def main() -> int:
                 return 0
             # A timeout during validation must never recover another run's evidence.
             fresh_output = not Path(args.output).expanduser().resolve().exists()
-            with module("cli_events").Observation(quiet=args.quiet) as observation:
+            with module("cli_events").Observation(
+                quiet=args.quiet, on_stage=progress.evaluation_event, on_warning=progress.diagnostic
+            ) as observation:
                 result = (
                     evaluate(plan, args.output, args.baseline_ref, setup=True)
                     if args.setup_env
                     else evaluate(plan, args.output, args.baseline_ref)
                 )
             for diagnostic in observation.diagnostics():
-                print(json.dumps(diagnostic), file=sys.stderr)
-            shown = result if args.debug else display_report(result, args.output)
+                progress.diagnostic(json.dumps(diagnostic))
+            progress.stage("report")
+            with progress.interruptible():
+                shown = result if args.debug else display_report(result, args.output)
             speed_result = result
             speed_shown = shown
             if quality_configs is not None and (
@@ -459,7 +489,8 @@ def main() -> int:
                 serve_native,
             )
 
-            document = read_document(args.config)
+            with progress.interruptible():
+                document = read_document(args.config)
             execution_config = document.get("execution")
             if isinstance(execution_config, dict) and execution_config.get("version") == 1:
                 raise ValueError(
@@ -475,7 +506,8 @@ def main() -> int:
             if "plan_version" in document and args.variant is None:
                 parser.error("Select --variant baseline or --variant candidate for a plan")
             try:
-                selected = execution(document, args.variant or "candidate")
+                with progress.interruptible():
+                    selected = execution(document, args.variant or "candidate")
             except BaselineUnavailable as error:
                 print(
                     json.dumps(
@@ -498,7 +530,9 @@ def main() -> int:
                 except ImportError as exc:
                     raise UsageError("HTTP serving requires guardrail-tuner[serve]") from exc
             selected = resolve_environment(selected, setup=args.setup_env)
+            progress.check_stall()
             if args.command == "serve":
+                progress.idle()
                 serve_native(
                     selected,
                     args.port,
@@ -512,13 +546,15 @@ def main() -> int:
             else:
                 if args.messages and args.text:
                     raise ValueError("Use --messages or --text, not both")
-                inputs = (
-                    [json.loads(Path(args.messages).read_text())]
-                    if args.messages
-                    else args.text
-                    if args.text is not None
-                    else [sys.stdin.read()]
-                )
+                if args.messages:
+                    with progress.interruptible():
+                        inputs = [json.loads(Path(args.messages).read_text())]
+                elif args.text is not None:
+                    inputs = args.text
+                else:
+                    progress.idle()
+                    progress.notice("Waiting for input on stdin (finish with EOF)")
+                    inputs = [sys.stdin.read()]
                 _print_run_result(run_native(selected, inputs), args.debug)
             return 0
         print(json.dumps(inspect_model(args.model, args.revision), indent=2, ensure_ascii=False))
@@ -526,15 +562,17 @@ def main() -> int:
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, KeyboardInterrupt) as exc:
         if isinstance(exc, ServeError):
             parser.exit(1, None if exc.reported else f"guardrail-tuner: {exc}\n")
-        if native_command:
+        if native_command or isinstance(exc, progress.StallTimeout):
             try:
                 events = module("cli_events")
                 diagnostic = (
                     observation.errors[0]
-                    if observation and observation.errors
+                    if observation
+                    and observation.errors
+                    and not isinstance(exc, progress.StallTimeout)
                     else events.error_record(exc, phase=diagnostic_phase)
                 )
-                path = events.persist(diagnostic)
+                path = events.persist(diagnostic, progress.diagnostic)
             except (OSError, ValueError, ImportError):
                 diagnostic = {
                     "error_type": "RuntimeError",
@@ -563,10 +601,14 @@ def main() -> int:
                 and diagnostic_phase != "quality"
                 and observation
                 and fresh_output
-                and diagnostic["code"] in ("timeout", "worker_exit", "interrupted")
+                and diagnostic["code"] in ("timeout", "stall_timeout", "worker_exit", "interrupted")
             ):
                 hint = _launch_info(args, {}, interrupted=True)
-            if isinstance(exc, ModelEnvironmentError):
+            if isinstance(exc, progress.StallTimeout):
+                action = str(exc)
+                diagnostic["phase"] = exc.phase
+                hint.update(elapsed_seconds=exc.elapsed, stall_timeout_seconds=exc.limit)
+            elif isinstance(exc, ModelEnvironmentError):
                 action = exc.action
                 diagnostic["code"] = exc.code
                 if exc.can_setup and not args.setup_env:
@@ -607,10 +649,8 @@ def main() -> int:
                 ),
                 file=sys.stdout,
             )
-            parser.exit(
-                1,
-                "guardrail-tuner: " + action + "\n",
-            )
+            progress.diagnostic("guardrail-tuner: " + action)
+            parser.exit(1)
         if isinstance(exc, (RuntimeError, KeyboardInterrupt)):
             raise
         parser.exit(1, f"guardrail-tuner: {exc}\n")

@@ -7,6 +7,8 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 
+from . import progress
+
 
 class StandardDataError(ValueError):
     """Unavailable, incompatible, or corrupt standard data (safe for CLI output)."""
@@ -101,7 +103,7 @@ def _validate(path, snapshot, configs=()):
                         "baseline",
                         manifest_sha256=snapshot["manifest_sha256"],
                     )
-    except StandardDataError:
+    except (StandardDataError, progress.StallTimeout):
         raise
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise StandardDataError(
@@ -143,12 +145,14 @@ def _download(snapshot, offline):
     _read = _module("v4_data")._read
 
     prefix = _name(snapshot["remote_path"])
+    progress.stage("download")
     kwargs = {
         "repo_id": snapshot["repo"],
         "repo_type": "dataset",
         "revision": revision,
         "local_files_only": offline,
         "token": False,
+        **progress.hub_options(hf_hub_download),
     }
     manifest = Path(hf_hub_download(filename=f"{prefix}/manifest.json", **kwargs))
     if sha(manifest) != snapshot["manifest_sha256"]:
@@ -190,7 +194,9 @@ def _install(snapshot, configs, *, source=None, offline=False):
 
                 shutil.copyfile(manifest, staging / "manifest.json")
                 for name in files:
+                    progress.stage("download")
                     origin = hf_hub_download(filename=f"{prefix}/{name}", **kwargs)
+                    progress.stage("data")
                     destination = staging / name
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(origin, destination)
@@ -205,7 +211,7 @@ def _install(snapshot, configs, *, source=None, offline=False):
                         raise
                     _validate(target, snapshot, configs)
         return target
-    except StandardDataError:
+    except (StandardDataError, progress.StallTimeout):
         raise
     except Exception as exc:
         raise StandardDataError(
@@ -221,6 +227,11 @@ def preload_data(snapshot_id: str, source: Path) -> Path:
         raise StandardDataError("Unknown standard snapshot")
     snapshot = catalog["snapshots"][snapshot_id]
     return _install(snapshot, (), source=source)
+
+
+def standard_source() -> Path:
+    """Return the verified common pool for building a new local preparation index."""
+    return _install(_catalog()["snapshots"]["role-corpus-v4-20261112"], ())
 
 
 def prepare_data(config: dict, *, offline: bool = False) -> dict:
