@@ -106,6 +106,51 @@ def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _onnx_sizes(config: dict[str, Any]) -> list[int]:
+    sizes = {1}.union(*config["batch_sizes_by_bucket"].values())
+    if config.get("quality_data"):
+        sizes.update(config["quality_batch_sizes"])
+    return sorted(sizes)
+
+
+def make_onnx_plan(raw: dict[str, Any], path: str) -> dict[str, Any]:
+    """The adapter still owns preparation, scoring and the ORT tensor contract."""
+    if raw.get("candidate") is not None or raw.get("mode", "baseline") != "baseline":
+        raise UsageError("--onnx requires a baseline-only configuration.")
+    validate = module("v4_config").validate_config
+    config = validate(raw)
+    candidate = deepcopy(config["baseline"])
+    execution = candidate["execution"]
+    if (
+        config["comparison"] != "engineering"
+        or execution["runtime"] != "eager"
+        or execution["dtype"] != "float32"
+        or execution.get("rules")
+    ):
+        raise UsageError("--onnx requires an FP32 eager engineering baseline without rules.")
+    execution["runtime"] = "ort"
+    try:
+        checked = validate({**config, "mode": "smoke", "candidate": candidate})
+    except ValueError as error:
+        raise UsageError("The configured adapter or input limit does not support ORT.") from error
+    candidate = checked["candidate"]
+    graph = module("onnx_artifact")
+    try:
+        manifest = graph.describe(path, candidate, _onnx_sizes(checked))
+        graph.check_separation(manifest, candidate)
+    except graph.ONNXArtifactError as error:
+        raise UsageError(str(error)) from error
+    candidate["execution"]["onnx_artifact"] = manifest
+    checked["mode"] = "search"
+    return {
+        "plan_version": 2,
+        "status": "provenance_unverified",
+        "config": checked,
+        "comparison_design": "unpaired_reference",
+        "quality_evaluated": False,
+    }
+
+
 def validate_plan(
     document: dict[str, Any], *, execution_variant: str | None = None
 ) -> dict[str, Any]:
@@ -127,7 +172,8 @@ def validate_plan(
     if candidate is not None:
         if not isinstance(candidate, dict) or not isinstance(candidate.get("execution"), dict):
             raise ValueError("Invalid candidate execution")
-        module("v4_config").variant(candidate)
+        if execution_variant != "baseline" or "onnx_artifact" not in candidate["execution"]:
+            module("v4_config").variant(candidate)
         saved_rules = candidate["execution"].get("rules", [])
         if not isinstance(saved_rules, list) or not all(isinstance(r, str) for r in saved_rules):
             raise ValueError("Invalid candidate rules")
@@ -135,6 +181,11 @@ def validate_plan(
         raise ValueError("Plan must contain a complete candidate")
     if proposal.get("rules", []) != saved_rules:
         raise ValueError("Saved rules differ from candidate execution")
+    external_graph = candidate is not None and "onnx_artifact" in candidate["execution"]
+    if external_graph != (document.get("status") == "provenance_unverified"):
+        raise UsageError("The ONNX declaration changed. Rebuild with gt plan --config and --onnx.")
+    if external_graph and proposal:
+        raise UsageError("External ONNX plans cannot declare AutoTune rules.")
     if baseline_only:
         # Early v2 plans encoded an empty proposal as a duplicate of baseline.
         if saved_rules or proposal.get("rules") != []:
@@ -342,7 +393,20 @@ def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]
     artifacts: dict[str, Any] = {}
     if path.exists():
         with module("v4_evidence").reference_folder(path) as root:
-            for name in ("candidate/resolved_run.json", "resolved_run.json", "requested_plan.json"):
+            # A stopped eval may contain a half-written, unregistered stage.
+            # Do not reopen its files while rendering the verified report.
+            stopped_eval = report.get("report_version") == 1 and report.get("status") in (
+                "running",
+                "failed",
+                "interrupted",
+                "timeout",
+            )
+            snapshots = (
+                ("requested_plan.json",)
+                if stopped_eval
+                else ("candidate/resolved_run.json", "resolved_run.json", "requested_plan.json")
+            )
+            for name in snapshots:
                 if (root / name).is_file():
                     saved = read_document(str(root / name)).get("config", {})
                     identity = {"status": "recorded", "variants": {}}
@@ -364,7 +428,8 @@ def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]
                     }
                     break
             observations: list[dict[str, Any]] = []
-            for job_file in sorted(root.rglob("jobs/*/job.json")):
+            jobs = () if stopped_eval else sorted(root.rglob("jobs/*/job.json"))
+            for job_file in jobs:
                 result_file = job_file.with_name("result.json")
                 if not result_file.is_file():
                     continue
@@ -417,6 +482,16 @@ def evaluate(
     document = deepcopy(path) if isinstance(path, dict) else read_document(path)
     cfg = validate_plan(document)
     destination = evaluation_destination(output)
+    candidate = cfg.get("candidate", {})
+    manifest = candidate.get("execution", {}).get("onnx_artifact")
+    if manifest:
+        # Fail before paying for baseline. Workers independently verify their own copies.
+        graph = module("onnx_artifact")
+        try:
+            with graph.verified_copy(manifest, candidate, _onnx_sizes(cfg)):
+                pass
+        except graph.ONNXArtifactError as error:
+            raise UsageError(str(error)) from error
     from .model_env import resolve_environment
     from .standard_data import prepare_data
 
@@ -514,7 +589,7 @@ def _evaluate_worker(
 
 class NativeInference:
     def __init__(self, config: dict[str, Any], control: WorkerControl | None = None) -> None:
-        self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-")
+        self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-", dir="/tmp")
         self.runner: PersistentJSONLRunner | None = None
         self.diagnostics: list[dict[str, Any]] = []
         try:
@@ -530,8 +605,10 @@ class NativeInference:
                     str(path),
                 ],
                 config["timeout_seconds"] if control is None else 0,
-                env=module("process").child_environment(),
-                diagnostic_sink=self.diagnostics.append,
+                env={**module("process").child_environment(), "GT_ONNX_STAGING": self.temp.name},
+                on_exit=self.temp.cleanup,
+                diagnostic_sink=self.receive_diagnostic,
+                diagnostic_operations=True,
             )
             if control is not None:
                 control.attach(self.runner)
@@ -550,6 +627,12 @@ class NativeInference:
             if self.diagnostics and not isinstance(error, module("cli_events").NativeFailure):
                 raise self.worker_failure() from error
             raise
+
+    def receive_diagnostic(self, record: dict[str, Any]) -> None:
+        record = module("cli_events").sanitize(record)
+        if record and record["kind"] == "error" and record not in self.diagnostics:
+            self.diagnostics.append(record)
+            del self.diagnostics[:-8]
 
     def worker_failure(self) -> Any:
         events = module("cli_events")
@@ -601,7 +684,8 @@ class NativeInference:
     def close(self) -> None:
         if self.runner is not None:
             self.runner.close()
-        self.temp.cleanup()
+        else:
+            self.temp.cleanup()
 
 
 def run_native(config: dict[str, Any], inputs: list[Any]) -> dict[str, Any]:

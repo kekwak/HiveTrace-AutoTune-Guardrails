@@ -14,6 +14,17 @@ from u1_benchmark.core import read, write
 from u1_benchmark.v4_report import build
 
 
+def archive_plan(tmp_path, *, baseline_only=False):
+    archive = Archive(tmp_path / "contract", "baseline" if baseline_only else "search")
+    archive.cfg["environment"] = "/missing/environment"
+    return {
+        "plan_version": 2,
+        "status": "no_applicable_rules" if baseline_only else "unverified",
+        "config": archive.cfg,
+        "rules": {"rules": []},
+    }
+
+
 def empty_plan(adapter="nandi_generation", *, duplicate=False):
     raw = preset("nandi") if adapter == "nandi_generation" else preset("koala")
     proposal = u1_bridge.make_plan(raw, {"rule_features": {}})["rules"]
@@ -271,7 +282,7 @@ def test_early_candidate_failure_preserves_baseline_command_and_offline_report(
         raise RuntimeError("do not expose private failure text")
 
     output = tmp_path / "eval"
-    result = cli_integration.evaluate(plan(), output, runner=runner)
+    result = cli_integration.evaluate(archive_plan(tmp_path), output, runner=runner)
     assert result["candidate"]["environment"] is None
     monkeypatch.setattr(u1_bridge, "evaluate", lambda *args: result)
     monkeypatch.setattr("sys.argv", ["gt", "eval", "--config", "plan", "--output", str(output)])
@@ -294,7 +305,9 @@ def test_archive_failure_is_not_reported_as_success(tmp_path):
 
     output = tmp_path / "run"
     with patch("u1_benchmark.process.archive", side_effect=OSError("disk full")):
-        measured = cli_integration.evaluate(empty_plan(), output, runner=runner)
+        measured = cli_integration.evaluate(
+            archive_plan(tmp_path, baseline_only=True), output, runner=runner
+        )
     assert measured["status"] == "failed" and not measured["complete"]
     assert measured["baseline"]["status"] == "baseline_complete"
     assert read(output / ".private/evaluated_plan.json")["evaluation"]["status"] == "failed"
@@ -344,7 +357,9 @@ def test_failed_archive_and_failed_status_write_cannot_restore_success(tmp_path)
         patch.object(process, "archive", side_effect=OSError("cannot create zip")),
         patch.object(process, "write", fail_after_zip_error),
     ):
-        result = cli_integration.evaluate(empty_plan(), output, runner=runner)
+        result = cli_integration.evaluate(
+            archive_plan(tmp_path, baseline_only=True), output, runner=runner
+        )
     assert result["status"] == "failed"
     assert not result["complete"]
     assert result == u1_bridge.offline_report(output)
@@ -416,7 +431,9 @@ def test_nested_archive_failure_overrides_stale_candidate_success(tmp_path):
         assert build(directory, save=False)["complete"]
         return state
 
-    result = cli_integration.evaluate(plan(), root, str(baseline.root), runner=runner)
+    result = cli_integration.evaluate(
+        archive_plan(tmp_path), root, str(baseline.root), runner=runner
+    )
     assert result["status"] == "failed" and not result["complete"]
     assert result["stages"][-1]["archive_status"] == "failed"
     assert read(root / ".private/evaluated_plan.json")["evaluation"]["status"] == "failed"
@@ -434,7 +451,7 @@ def test_separate_cli_quality_does_not_change_speed_replay(tmp_path):
         Archive(directory, "search").reference(baseline)
         return {"status": build(directory, save=False)["status"]}
 
-    live = cli_integration.evaluate(plan(), root, str(baseline.root), runner=runner)
+    live = cli_integration.evaluate(archive_plan(tmp_path), root, str(baseline.root), runner=runner)
     assert live["complete"]
     write(root / "quality/status.json", {"status": "incomplete"})
     assert u1_bridge.offline_report(root) == live

@@ -33,8 +33,12 @@ def describe(spec):
             paths.update(compile='encoder tensor-forward', ort='encoder CUDA IOBinding; metadata-cpu-v1')
         constraints = ['Existing adapter contract; backend proof required']
     runtime = execution['runtime']
+    requested = dict(execution)
+    if 'onnx_artifact' in requested:
+        from .v4_privacy import public_onnx
+        requested['onnx_artifact'] = public_onnx(requested['onnx_artifact'])
     return {'status': 'runtime_check_required' if runtime in paths else 'unsupported',
-            'implementation': adapter, 'runtime_paths': paths, 'requested': dict(execution),
+            'implementation': adapter, 'runtime_paths': paths, 'requested': requested,
             'target': paths.get(runtime), 'constraints': constraints, 'gpu_verified': False}
 
 

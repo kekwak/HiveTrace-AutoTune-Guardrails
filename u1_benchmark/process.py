@@ -1,6 +1,7 @@
 import os
 import signal
 import subprocess
+import tempfile
 import time
 import zipfile
 from contextlib import contextmanager
@@ -24,9 +25,14 @@ def invoke(args, log, timeout):
         raise TimeoutError("Comparison deadline exhausted")
     start = time.monotonic()
     status, proc = "failed", None
+    # A killed model process cannot remove its own private graph copy.
+    staging = tempfile.TemporaryDirectory(prefix="gt-worker-", dir="/tmp") if "_worker_v4" in args else None
     try:
+        env = child_environment()
+        if staging:
+            env["GT_ONNX_STAGING"] = staging.name
         with log.open("w") as stream:
-            proc = subprocess.Popen([str(a) for a in args], cwd=ROOT, env=child_environment(),
+            proc = subprocess.Popen([str(a) for a in args], cwd=ROOT, env=env,
                                     stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 proc.wait(timeout=timeout)
@@ -42,6 +48,8 @@ def invoke(args, log, timeout):
             except ProcessLookupError:
                 pass
             proc.wait()
+        if staging:
+            staging.cleanup()
         write(log.with_suffix(".process.json"), {"status": status, "pid": proc.pid if proc else None,
               "returncode": proc.returncode if proc else None, "seconds": time.monotonic() - start})
     if status == "timeout":
@@ -113,7 +121,11 @@ def archive(directory, *, target=None):
                 continue
             rel = p.relative_to(directory)
             required = (rel.parts[0] in ("dataset", "sources", "setup")
+                        or (p.parent.name == "ort-placement" and p.suffix == ".json")
                         or len(rel.parts) == 1
+                        # A CLI archive nests stage snapshots and the search reference.
+                        or (p.parent.name in ("baseline", "candidate", "quality", "reference")
+                            and p.name in ("status.json", "resolved_run.json", "reference.json", "summary.json"))
                         or p.name in ("result.json", "runtime.json", "job.json", "scores.jsonl",
                                       "latencies.jsonl", "memory.json", "metadata_dataflow.json",
                                       "onnx_graph.json", "telemetry_before.json", "telemetry_after.json",

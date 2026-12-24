@@ -100,6 +100,46 @@ def validate_public_metadata(config):
         validate_mapping([], config.get("label_mapping"))
 
 
+def public_onnx(manifest):
+    """Do not retain the local graph location or external tensor names."""
+    from .onnx_artifact import validate_manifest
+    validate_manifest(manifest)
+    return {
+        "sha256": manifest["sha256"],
+        "size_bytes": manifest["size_bytes"],
+        "external_data": [
+            {"sha256": item["sha256"], "size_bytes": item["size_bytes"]}
+            for item in manifest["external_data"]
+        ],
+    }
+
+
+def restore_ort_identity(cleaned, metadata, manifest):
+    """Restore only typed, public proof fields after free-text redaction.
+
+    A private example can itself be 'data', 'Gather' or a provider name.
+    Never allowlist all strings from the graph or from adapter metadata.
+    """
+    ort = metadata.get("ort", {})
+    if not isinstance(ort, dict) or not ort.get("placement_validations"):
+        return
+    graph = public_onnx(manifest)
+    providers = ort.get("providers")
+    checks = ort["placement_validations"]
+    if (ort.get("onnx_artifact") != graph or ort.get("cpu_policy") != "metadata-cpu-v1"
+            or not isinstance(providers, list)
+            or not all(p in ("CUDAExecutionProvider", "CPUExecutionProvider") for p in providers)
+            or not isinstance(checks, list)
+            or not all(isinstance(c, dict) and set(c) == {"placement_sha256"}
+                       and isinstance(c["placement_sha256"], str)
+                       and re.fullmatch(r"[0-9a-f]{64}", c["placement_sha256"]) for c in checks)):
+        return
+    cleaned.setdefault("ort", {}).update(onnx_artifact=graph, cpu_policy="metadata-cpu-v1",
+                                         providers=providers, placement_validations=checks)
+    if metadata.get("ort_profile_active_during_latency") is False:
+        cleaned["ort_profile_active_during_latency"] = False
+
+
 def public_config(config):
     validate_public_metadata(config)
     def visit(value, hidden=False):
@@ -116,6 +156,11 @@ def public_config(config):
     for side in ("baseline", "candidate"):
         spec = result.get(side)
         if isinstance(spec, dict):
+            execution = spec.get("execution", {})
+            if "onnx_artifact" in execution:
+                from .onnx_artifact import check_separation
+                check_separation(execution["onnx_artifact"], spec)
+                execution["onnx_artifact"] = public_onnx(execution["onnx_artifact"])
             result[side] = public_external(spec)
     if "label_mapping" in config:
         result["label_mapping"] = deepcopy(config["label_mapping"])

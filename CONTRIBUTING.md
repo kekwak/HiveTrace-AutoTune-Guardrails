@@ -28,7 +28,7 @@ CLI поддерживает Python 3.10+, проверки CLI выполняю
 `quality` — PyArrow. Модельные зависимости не устанавливаются в CLI-среду:
 
 ```bash
-uv sync --locked --extra serve --extra quality
+uv sync --locked --extra serve --extra quality --extra onnx
 uv run --locked --no-sync guardrail-tuner --help
 uv run --locked --no-sync ruff check src
 uv run --locked --no-sync ruff format --check src
@@ -37,7 +37,8 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:.:tests uv run --locked --no-sync pytes
 ```
 
 Полный набор У1 использует отдельное Python 3.13 CPU-окружение с Transformers 5.20.1,
-GLiNER2 2.1.0, GLiClass 0.1.22 и Laya 0.3.20. Рецепт и команда находятся в job
+GLiNER2 2.1.0, GLiClass 0.1.22, Laya 0.3.20, ONNX 1.20.1 и CPU ONNX Runtime 1.23.2.
+Рецепт и команда находятся в job
 `u1-cpu` [CI](.github/workflows/ci.yml). Не устанавливайте их поверх CLI или GPU lock.
 После явной подготовки этой среды полный runner-набор запускается отдельно:
 

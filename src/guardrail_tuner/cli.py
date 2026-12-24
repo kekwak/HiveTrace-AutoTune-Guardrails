@@ -28,6 +28,7 @@ def _launch_info(
     candidate = result.get("candidate", {})
     accepted = (
         result.get("complete") is True
+        and not result.get("onnx")
         and result.get("status") in {"reference_pass", "confirm_pass"}
         and candidate.get("optimization_status") == "applied"
         and result.get("verdict_status") in {"unchanged", "within_tolerance"}
@@ -69,6 +70,7 @@ def _launch_info(
         "plan_file": str(path),
         "launch": {
             "variant": side,
+            **({"provenance": "provenance_unverified"} if result.get("onnx") else {}),
             "reason": result.get("status", "evaluation_interrupted"),
             "command": shlex.join(["gt", "serve", "--config", str(path), "--variant", side]),
         },
@@ -154,6 +156,7 @@ def _plan(args: argparse.Namespace) -> int:
     from .report_view import plan_view
     from .u1_bridge import (
         PresetUnavailable,
+        make_onnx_plan,
         make_plan,
         read_document,
         resolve_preset,
@@ -203,7 +206,9 @@ def _plan(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     try:
-        if isinstance(spec.get("adapter"), dict):
+        if args.onnx is not None:
+            result = make_onnx_plan(raw, args.onnx)
+        elif isinstance(spec.get("adapter"), dict):
             # An external adapter owns its artifact format, not necessarily HF.
             metadata: dict[str, Any] = {"rule_features": {}}
         elif spec.get("adapter") in (
@@ -238,7 +243,8 @@ def _plan(args: argparse.Namespace) -> int:
         raise events.NativeFailure(
             events.error_record(upstream, code="checkpoint_access", phase="startup")
         ) from error
-    result = make_plan(raw, metadata)
+    if args.onnx is None:
+        result = make_plan(raw, metadata)
     if not args.config and result["status"] == "needs_inference_contract":
         print(json.dumps(plan_view(result, None)))
         print(
@@ -291,6 +297,11 @@ def main() -> int:
         subparser.add_argument("--revision", help="Hugging Face branch, tag or commit")
         if command == "plan":
             subparser.add_argument("--config", help="Complete U1 baseline configuration")
+            subparser.add_argument(
+                "--onnx",
+                metavar="MODEL.onnx",
+                help="Compare a trusted local ONNX graph with --config instead of tuning rules",
+            )
             subparser.add_argument("--output", help="Write an executable version 2 plan")
             subparser.add_argument(
                 "--debug", action="store_true", help="Print the full executable plan JSON"
@@ -358,6 +369,8 @@ def main() -> int:
     native_command = args.command in ("plan", "eval", "report")
     try:
         if args.command == "plan":
+            if args.onnx is not None and not args.config:
+                parser.error("--onnx requires --config with a native baseline")
             if args.config and (args.model is not None or args.revision is not None):
                 parser.error("Use either MODEL [--revision REF] or --config, not both")
             if not args.config and not args.model:
@@ -512,7 +525,7 @@ def main() -> int:
         return 0
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, KeyboardInterrupt) as exc:
         if isinstance(exc, ServeError):
-            parser.exit(1, f"guardrail-tuner: {exc}\n")
+            parser.exit(1, None if exc.reported else f"guardrail-tuner: {exc}\n")
         if native_command:
             try:
                 events = module("cli_events")

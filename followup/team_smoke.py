@@ -118,7 +118,6 @@ def preload_ort(directory):
     import onnxruntime as ort
     # CUDA 12 libraries explicitly coexist with CUDA 13 PyTorch in this candidate environment.
     ort.preload_dlls(cuda=True, cudnn=True, directory='')
-    ort.print_debug_info()
     write(Path(directory) / 'ort_available.json', {'version': ort.__version__,
                                                 'providers': ort.get_available_providers()})
     return ort

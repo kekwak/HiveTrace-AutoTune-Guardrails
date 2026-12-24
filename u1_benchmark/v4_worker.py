@@ -13,8 +13,8 @@ from .messages import payload
 from .precision import PrecisionGuard
 from .v4_evidence import assert_environment, check_sources, configure_gpu
 from .v4_planning import materialize, smoke_plans
-from .v4_config import supported_result, verify_local_sources
-from .v4_privacy import clean_evidence, contains_private, private_values, public_config
+from .v4_config import PROFILE_TRACES, supported_result, verify_local_sources
+from .v4_privacy import clean_evidence, contains_private, private_values, public_config, restore_ort_identity
 
 
 def responses(values, expected):
@@ -233,21 +233,23 @@ def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None,
 def profile(adapter, rows, job, guard, result, directory, torch):
     plans = smoke_plans(rows, job["batch_size"], job["seed"])[:2]
     paths = []
-    for name, plan in zip(("short", "long"), plans, strict=True):
+    for name, plan in zip(PROFILE_TRACES, plans, strict=True):
         group = [payload(r) for r in materialize(plan, rows)]
         guard.call(adapter.prepare_batch_backend, [group])
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                               torch.profiler.ProfilerActivity.CUDA], record_shapes=True) as prof:
             guard.call(adapter.request_batch, group)
             torch.cuda.synchronize()
-        raw = directory / (name + ".trace.json")
+        target = directory / name
+        raw = target.with_suffix("")
         prof.export_chrome_trace(str(raw))
-        with raw.open("rb") as source, gzip.open(str(raw) + ".gz", "wb") as dest:
+        with raw.open("rb") as source, gzip.open(target, "wb") as dest:
             import shutil
             shutil.copyfileobj(source, dest)
         raw.unlink()
-        paths.append(raw.name + ".gz")
+        paths.append(name)
     result["profiles"] = paths
+    result["profile_sha256"] = {name: sha(directory / name) for name in paths}
 
 
 def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_module=None, sampler_factory=None,
@@ -274,10 +276,13 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
             result['precision_policy_version'] = adapter.metadata.get('precision', {}).get('version', 1)
         snapshot = deepcopy(result)
         texts = private_values(rows, config)
-        allowed = public_labels(adapter, config.get(job["variant"])) if adapter is not None else ()
+        spec = config.get(job["variant"], {})
+        allowed = public_labels(adapter, spec) if adapter is not None else ()
         for field in ("metadata", "backend_proof", "size", "responses"):
             if field in snapshot:
                 cleaned = clean_evidence(snapshot[field], texts, allowed)
+                if field == "metadata" and "onnx_artifact" in spec.get("execution", {}):
+                    restore_ort_identity(cleaned, snapshot[field], spec["execution"]["onnx_artifact"])
                 if field == "responses" and cleaned != snapshot[field]:
                     snapshot.update(status="failed", error_type="PrivateOutputError")
                 snapshot[field] = cleaned
@@ -347,6 +352,8 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
             cli_events.stage("load")
         load_start = time.monotonic()
         adapter = adapter_factory(config[job["variant"]], directory / ".private")
+        if "onnx_artifact" in config[job["variant"]]["execution"]:
+            adapter._ort_evidence_root = resolved_path.parent
         owns_load = lifecycle is None or job["stage_order"] == 0
         result["setup_seconds"] = time.monotonic() - load_start if owns_load else 0.0
         if owns_load:

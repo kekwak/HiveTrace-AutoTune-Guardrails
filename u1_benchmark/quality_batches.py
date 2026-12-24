@@ -8,6 +8,7 @@ from .datasets import jsonl
 from .messages import UnsupportedInput, payload, private_strings
 from .precision import PrecisionError, validate_precision
 from .quality import metrics
+from .v4_config import QUALITY_EXCLUSIONS
 
 
 def batch_sizes(cfg):
@@ -28,6 +29,8 @@ def ordered_ids(rows, seed):
 
 
 def make_plan(rows, indices, errors, size, seed):
+    if not all(reason in QUALITY_EXCLUSIONS for reason in errors.values()):
+        raise ValueError("Invalid quality exclusion reason")
     ids = ordered_ids(rows, seed)
     eligible = [key for key in ids if key not in errors]
     batches = []

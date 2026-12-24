@@ -11,6 +11,9 @@ Guardrail Tuner подбирает оптимизации для guardrail-мо�
 
 После [установки wheel](docs/cli-guide.md#установка) доступны две равнозначные команды:
 `gt` и `guardrail-tuner`. Для HTTP API установите пакет с extra `serve`.
+Для [сравнения с готовым ONNX](docs/cli-guide.md#сравнение-с-готовым-onnx) в сборке из текущих исходников
+установите extra `onnx` и передайте `gt plan --config baseline.json --onnx model.onnx --output plan.json`.
+В этом режиме CLI не подбирает правила и не рекомендует автоматически переходить на внешний граф.
 Клон репозитория не нужен. Для разработки из клона выполните
 `uv sync --locked --extra serve --extra quality` и активируйте `.venv`.
 

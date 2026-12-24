@@ -418,6 +418,18 @@ class V4ReportTests(unittest.TestCase):
         self.assertIn("stage_not_passed", result["cells"]["custom/4"]["profiles"]["variants"]["baseline"]["errors"])
         self.assertNotIn("stage_not_passed", result["errors"])
 
+    def test_legacy_profiles_require_files_but_not_new_hashes(self):
+        archive = Archive(self.root)
+        names = ["short.trace.json.gz", "long.trace.json.gz"]
+        path = archive.add({"stage": "profile", "variant": "baseline", "bucket": "custom", "batch_size": 4},
+                           {"profiles": names})
+        write(self.root / "status.json", archive.state)
+        for name in names:
+            (path / name).write_bytes(b"trace")
+        self.assertEqual(build(self.root, save=False)["profile_status"], "passed")
+        (path / names[1]).unlink()
+        self.assertEqual(build(self.root, save=False)["profile_status"], "failed")
+
     def test_missing_requested_profiles_do_not_veto_speed(self):
         archive = Archive(self.root, "confirm")
         archive.resolved["config"]["profile_trace"] = True

@@ -16,6 +16,7 @@ def plan_view(document: dict[str, Any], output: str | None) -> dict[str, Any]:
     config = document.get("config", {})
     baseline = config.get("baseline", {})
     proposal = document.get("rules", {})
+    graph = (config.get("candidate") or {}).get("execution", {}).get("onnx_artifact")
     descriptions = {
         "c7": ("FLA linear attention", "Model metadata declares linear-attention layers."),
         "c12": (
@@ -44,6 +45,7 @@ def plan_view(document: dict[str, Any], output: str | None) -> dict[str, Any]:
         **pick(document, "plan_version status missing comparison_design quality_evaluated"),
         "model": pick(baseline.get("weights"), "repo path revision"),
         "adapter": deepcopy(baseline.get("adapter")),
+        **({"onnx": pick(graph, "sha256 size_bytes")} if graph else {}),
         "baseline_execution": pick(
             baseline.get("execution"), "runtime dtype attention sdpa_backend linear_attention"
         ),
@@ -69,7 +71,9 @@ def plan_view(document: dict[str, Any], output: str | None) -> dict[str, Any]:
         if baseline
         else [],
         "notes": [
-            "No applicable optimization rules; speed evaluation measures baseline only."
+            "External ONNX: comparison only. Weight provenance is not verified."
+            if graph
+            else "No applicable optimization rules; speed evaluation measures baseline only."
             if document.get("status") == "no_applicable_rules"
             else (
                 "Rules wrap the baseline execution; applicability and speedup are not yet verified."
@@ -276,7 +280,7 @@ def report_view(
         "view_version": 1,
         **pick(
             report,
-            "status complete comparison_design baseline_reused "
+            "status complete comparison_design baseline_reused onnx "
             "speed_status verdict_status memory_status quality_evaluated error_type "
             "result_version acceptance_version coverage excluded_cells baseline_only",
         ),
@@ -387,7 +391,7 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
         "view_version": 2,
         **pick(
             view,
-            "status complete comparison_design quality_evaluated error_type errors "
+            "status complete comparison_design quality_evaluated error_type errors onnx "
             "result_version acceptance_version coverage excluded_cells baseline_only passed_cells "
             "all_cells_faster all_cells_meet_threshold "
             "all_available_cells_faster all_available_cells_meet_threshold",
@@ -420,6 +424,8 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
             cell.get("verdicts"),
             "status n changed_count unstable_count within_tolerance verdict_status",
         )
+        if "onnx" in view:
+            item["resources"] = deepcopy(cell.get("resources", {}))
         if view.get("baseline_only"):
             item.pop("verdicts", None)
             item.pop("verdict_status", None)
