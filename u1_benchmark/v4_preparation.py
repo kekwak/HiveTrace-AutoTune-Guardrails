@@ -148,7 +148,7 @@ def validate_settings(spec):
     _keys(p, prep_keys, name + ' preparation')
     _keys(s, score_keys, name + ' scoring')
     _keys(e, ('runtime', 'dtype', 'attention', 'sdpa_backend', 'linear_attention',
-              'compile_backend', 'compile_mode', 'dynamic', 'fullgraph', 'opset', 'cpu_policy'), 'execution')
+              'compile_backend', 'compile_mode', 'dynamic', 'fullgraph', 'opset', 'cpu_policy', 'onnx_artifact'), 'execution')
     if type(p.get('limit')) is not int or p['limit'] < 1:
         raise ValueError('preparation.limit must be a positive integer')
     defaults = {'runtime': 'eager', 'dtype': 'native_sdk' if name == 'laya' else
@@ -175,7 +175,7 @@ def validate_settings(spec):
     if name in ('gliner', 'shield') and e['attention'] != 'eager':
         raise ValueError(name + ' currently requires eager full attention')
     compile_keys = {'compile_backend', 'compile_mode', 'dynamic', 'fullgraph'}
-    ort_keys = {'opset', 'cpu_policy'}
+    ort_keys = {'opset', 'cpu_policy', 'onnx_artifact'}
     if (e['runtime'] != 'compile' and compile_keys & e.keys()) or (e['runtime'] != 'ort' and ort_keys & e.keys()):
         raise ValueError('Backend options do not match runtime')
     if e['runtime'] == 'compile':

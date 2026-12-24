@@ -35,6 +35,8 @@ class NativeAdapter:
         self.legacy = None
         self.model = None
         try:
+            from .batch_ort import load_artifact
+            load_artifact(self)
             self._configure_padding()
             v4_models.load_model(self)
             self._record_labels()
@@ -248,9 +250,13 @@ class NativeAdapter:
         if self.name == 'halo' and self.spec['execution']['linear_attention'] != 'native':
             proof['dispatch'] = deepcopy(self.metadata['batch_dispatch'])
         if self.backend == 'ort':
-            proof['providers'] = deepcopy(self.metadata['ort_evidence'])
-            proof['checked_shapes'] = deepcopy(self.metadata['batch_ort_checked_shapes'])
-            proof['profile_active_during_latency'] = False
+            if getattr(self, '_ort_inference', False):
+                from .batch_ort import inference_proof
+                proof = inference_proof(self)
+            else:
+                proof['providers'] = deepcopy(self.metadata['ort_evidence'])
+                proof['checked_shapes'] = deepcopy(self.metadata['batch_ort_checked_shapes'])
+                proof['profile_active_during_latency'] = False
         if self.backend == 'compile':
             proof['compile'] = {**self.metadata['compile'], 'compile_count': self.compile_count}
         self.metadata['backend_proof'] = proof
@@ -289,9 +295,13 @@ class NativeAdapter:
             raise ValueError('Loaded checkpoint weight files missing')
         exports = {p.name: p.stat().st_size for p in self.directory.glob('*')
                    if p.is_file() and (p.suffix in ('.onnx', '.data') or '.onnx.' in p.name)}
-        return {'unique_parameter_buffer_storage_bytes': sum(storages.values()),
+        result = {'unique_parameter_buffer_storage_bytes': sum(storages.values()),
                 'dtypes': sorted({str(t.dtype) for t in tensors}), 'checkpoint_files_bytes': checkpoint,
                 'export_files_bytes': exports, 'original_encoder_retained': getattr(self, 'ort_session', None) is not None}
+        if self.spec['execution'].get('onnx_artifact') is not None:
+            result['export_files_bytes'] = {}
+            result['onnx_artifact'] = self.metadata['ort']['onnx_artifact']
+        return result
 
     def close(self):
         for name in ('_restore_laya_encoding', '_restore_processor', '_restore_encoder'):
@@ -300,6 +310,8 @@ class NativeAdapter:
                 restore()
                 setattr(self, name, None)
         self.ort_session = None
+        from .batch_ort import close_artifact
+        close_artifact(self)
         if getattr(self, '_compile_count', 0):
             import torch
             torch._dynamo.reset()

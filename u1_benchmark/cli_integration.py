@@ -12,7 +12,7 @@ from .v4_privacy import public_config
 
 
 def report(directory, *, save=True):
-    from .v4_report import build
+    from .v4_report import build, onnx_summary
 
     root = Path(directory)
     state = read(root / "status.json")
@@ -33,7 +33,11 @@ def report(directory, *, save=True):
         stage["name"] == "quality" for stage in state["stages"]
     )
     if requested.is_file():
-        native_quality |= bool(read(requested).get("config", {}).get("quality_data"))
+        config = read(requested).get("config", {})
+        native_quality |= bool(config.get("quality_data"))
+        graph = onnx_summary(config)
+        if graph:
+            result["onnx"] = graph
     for name in ("baseline", "candidate", "quality"):
         target = root / name
         if name == "quality" and not native_quality and requested.is_file():
@@ -42,6 +46,14 @@ def report(directory, *, save=True):
             result[name] = build(target, save=False)
     candidate = result.get("candidate", {})
     if candidate:
+        if result.get("onnx") and candidate.get("complete") and not candidate.get("onnx"):
+            raise ValueError("Missing ONNX evidence in completed candidate")
+        if candidate.get("onnx"):
+            if result.get("onnx") and (
+                candidate["onnx"]["inventory_sha256"] != result["onnx"]["inventory_sha256"]
+            ):
+                raise ValueError("ONNX identity differs from request")
+            result["onnx"] = candidate["onnx"]
         result.update(
             status=candidate["status"],
             complete=candidate["complete"],
@@ -136,6 +148,11 @@ def report(directory, *, save=True):
             "# CLI evaluation",
             "",
             "Status: " + result["status"],
+            *(
+                ["External ONNX: provenance_unverified; no automatic approval."]
+                if result.get("onnx")
+                else []
+            ),
             "Comparison: baseline only; no candidate."
             if result.get("baseline_only")
             else "Comparison: unpaired reference; no independent replication.",
@@ -374,6 +391,7 @@ def inference_indices(adapter, guard, inputs, limit):
 
 def infer_session(config, stream, output, directory):
     import json
+    import time
 
     from .precision import PrecisionGuard
     from .v4_adapters import load_adapter
@@ -382,24 +400,76 @@ def infer_session(config, stream, output, directory):
 
     adapter = None
     proven_shapes = set()
+
+    def metadata():
+        if not bounded_ort:
+            return safe_metadata(adapter)
+        # Project before copying: proof trees and eval inventories can exceed transport limits.
+        keys = (
+            "precision",
+            "backend",
+            "backend_requested",
+            "backend_actual",
+            "variant_sha256",
+            "dtype",
+            "attention",
+            "linear_attention",
+            "labels",
+            "batch_policy",
+            "ort_profile_active_during_latency",
+            "prepared_compile_count",
+            "ort_evidence",
+        )
+        result = {k: adapter.metadata[k] for k in keys if k in adapter.metadata}
+        ort = adapter.metadata.get("ort", {})
+        result["ort"] = {
+            k: ort[k]
+            for k in ("providers", "cpu_policy", "original_encoder_retained", "checked_shape_count")
+            if k in ort
+        }
+        artifact = ort.get("onnx_artifact")
+        if artifact is not None:
+            external = artifact["external_data"]
+            result["ort"]["onnx_artifact"] = {
+                "sha256": artifact["sha256"],
+                "size_bytes": artifact["size_bytes"],
+                "external_data_count": len(external),
+                "external_data_size_bytes": sum(v["size_bytes"] for v in external),
+                "external_data_sha256": digest(external),
+            }
+        return deepcopy(result)
+
     try:
-        for line in stream:
+        for operation, line in enumerate(stream, 1):
             request = json.loads(line)
+            started = time.monotonic()
+            operation = request.get("diagnostic_operation", operation)
+
+            def stage(phase):
+                cli_events.operation_stage(operation, phase, started)
+
             if request.get("operation") == "load":
-                cli_events.stage("load")
+                stage("load")
                 if adapter is not None:
                     raise ValueError("Runtime already loaded")
                 check_requested_lock(config)
                 configure_gpu(config["environment"])
-                adapter = load_adapter(config["variant"], directory)
+                variant = config["variant"]
+                bounded_ort = (
+                    variant.get("adapter") in ("gliner", "hf_sequence_classification")
+                    and variant.get("execution", {}).get("runtime") == "ort"
+                )
+                adapter = load_adapter(variant, directory)
+                if bounded_ort:
+                    adapter._ort_inference = True
                 if callable(getattr(adapter, "set_graph_policy", None)):
                     adapter.set_graph_policy("single")
-                guard = PrecisionGuard(adapter, required=config["variant"]["adapter"] == "laya")
+                guard = PrecisionGuard(adapter, required=variant["adapter"] == "laya")
                 check_device = getattr(adapter, "check_device", guard.check)
                 guard.call(check_device)
-                value = {"status": "ready", "metadata": safe_metadata(adapter)}
+                value = {"status": "ready", "metadata": metadata()}
             elif request.get("operation") == "predict" and adapter is not None:
-                cli_events.stage("preparation")
+                stage("validation")
                 inputs = request.get("inputs")
                 if not isinstance(inputs, list) or not inputs:
                     raise ValueError("Expected nonempty input list")
@@ -409,6 +479,7 @@ def infer_session(config, stream, output, directory):
                         raise ValueError("Quality requests require batch size 1")
                     index = guard.call(adapter.index, inputs[0])
                     if index["total_tokens"] > adapter.limit:
+                        stage("complete")
                         output.write(
                             json.dumps({"status": "passed", "outputs": [{"status": "over_limit"}]})
                             + "\n"
@@ -421,6 +492,7 @@ def infer_session(config, stream, output, directory):
                         adapter, guard, inputs, config["variant"]["preparation"]["limit"]
                     )
                     if all_indices is None:
+                        stage("complete")
                         output.write(json.dumps({"status": "invalid_input"}) + "\n")
                         output.flush()
                         continue
@@ -432,26 +504,32 @@ def infer_session(config, stream, output, directory):
                     adapter, "graph_policy", None
                 ) == "single" and "u1" in getattr(adapter, "requested", ())
                 if not single_graph:
+                    stage("preparation")
                     guard.call(adapter.prepare_batch_backend, batches)
                 answers = []
-                cli_events.stage("inference")
                 for offset, batch in zip(range(0, len(inputs), config["batch_size"]), batches):
                     # A single resident CUDA graph must be prepared just before its batch.
                     if single_graph:
+                        stage("preparation")
                         guard.call(adapter.prepare_batch_backend, [batch])
+                    stage("validation")
                     guard.call(check_device)
                     indices = all_indices[offset : offset + len(batch)]
                     shape = (len(batch), max(item["total_tokens"] for item in indices))
                     if shape not in proven_shapes:
+                        stage("preflight")
                         guard.call(adapter.prove_batch_backend, batch)
                         proven_shapes.add(shape)
+                    stage("inference")
                     answers.extend(
                         responses(guard.call(adapter.verify_batch, batch, indices), len(batch))
                     )
+                    stage("validation")
                     guard.call(check_device)
-                value = {"status": "passed", "outputs": answers, "metadata": safe_metadata(adapter)}
+                value = {"status": "passed", "outputs": answers, "metadata": metadata()}
             else:
                 raise ValueError("Unexpected native worker operation")
+            stage("complete")
             output.write(json.dumps(value, allow_nan=False) + "\n")
             output.flush()
     except BaseException as error:

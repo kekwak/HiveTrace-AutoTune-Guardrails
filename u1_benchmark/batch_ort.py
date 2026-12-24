@@ -5,6 +5,88 @@ from pathlib import Path
 from .core import write
 
 
+def load_artifact(adapter):
+    """Keep a verified private graph alive for every session of this adapter."""
+    manifest = adapter.spec['execution'].get('onnx_artifact')
+    if manifest is None or getattr(adapter, '_ort_artifact_context', None) is not None:
+        return
+    from .onnx_artifact import verified_copy
+    from .v4_privacy import public_onnx
+    public = public_onnx(manifest)
+    context = verified_copy(manifest, adapter.spec, [1])
+    path = context.__enter__()
+    adapter._ort_artifact_context = context
+    adapter._ort_artifact_path = Path(path)
+    adapter.metadata.setdefault('ort', {})['onnx_artifact'] = public
+
+
+def close_artifact(adapter):
+    context = getattr(adapter, '_ort_artifact_context', None)
+    if context is not None:
+        adapter._ort_artifact_context = None
+        adapter._ort_artifact_path = None
+        context.__exit__(None, None, None)
+
+
+def placement_evidence(evidence, shapes, profile, *, external=False):
+    """Project private graph node names out of public placement evidence."""
+    from .core import digest
+    evidence = dict(evidence, checked_shapes=[list(s) for s in sorted(shapes)])
+    if external:
+        evidence['cpu_events'] = [
+            {**{k: v for k, v in event.items() if k != 'name'},
+             'node_sha256': digest(event['name'])} for event in evidence['cpu_events']]
+    else:
+        evidence['profile'] = profile.name
+    return evidence
+
+
+def record_placement(adapter, evidence, shapes, **settings):
+    """Retain detailed eval evidence, not event histories in long-lived inference."""
+    ort = dict(adapter.metadata.get('ort', {}))
+    ort.update(settings, cpu_policy='metadata-cpu-v1', original_encoder_retained=True)
+    if getattr(adapter, '_ort_inference', False):
+        evidence = {k: evidence[k] for k in ('policy', 'passed', 'executed_providers')}
+        ort.pop('placement_validations', None)
+        ort['checked_shape_count'] = len(shapes)
+        adapter.metadata.pop('batch_ort_checked_shapes', None)
+    else:
+        ort['placement_validations'] = ort.get('placement_validations', []) + [evidence]
+        adapter.metadata['batch_ort_checked_shapes'] = [list(s) for s in sorted(shapes)]
+    adapter.metadata.update(ort=ort, ort_evidence=evidence, ort_profile_active_during_latency=False)
+
+
+def inference_proof(adapter):
+    return {'runtime': 'ort', 'providers': adapter.metadata['ort_evidence'],
+            'checked_shape_count': len(adapter._ort_shapes), 'profile_active_during_latency': False}
+
+
+def check_session_shapes(session, shapes, output_name, width):
+    """Reject an incompatible external graph before handing ORT output pointers."""
+    inputs, outputs = session.get_inputs(), session.get_outputs()
+    if ({v.name for v in inputs} != {'input_ids', 'attention_mask'} or len(inputs) != 2
+            or len(outputs) != 1 or outputs[0].name != output_name
+            or any(v.type != 'tensor(int64)' or len(v.shape) != 2 for v in inputs)
+            or outputs[0].type != 'tensor(float)' or outputs[0].shape[-1:] != [width]):
+        raise ValueError('External ORT input/output contract differs from native model')
+    for shape in shapes:
+        expected = (*shape, width) if output_name == 'hidden' else (shape[0], width)
+        if (len(outputs[0].shape) != len(expected) or any(
+                isinstance(d, int) and d != n
+                for value, wanted in [(v, shape) for v in inputs] + [(outputs[0], expected)]
+                for d, n in zip(value.shape, wanted))):
+            raise ValueError('External ORT graph does not support actual batch shape')
+
+
+def read_profile(session, *, external=False):
+    profile = Path(session.end_profiling())
+    try:
+        return profile, json.loads(profile.read_text())
+    finally:
+        if external:
+            profile.unlink(missing_ok=True)
+
+
 def binding_forward(session, encoder, allowed_shapes, checked):
     """Keep input/output allocations alive until ORT has finished using their pointers."""
     def forward(input_ids=None, attention_mask=None, **kwargs):

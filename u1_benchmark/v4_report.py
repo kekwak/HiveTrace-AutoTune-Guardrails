@@ -64,6 +64,54 @@ def checksum(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+def onnx_summary(cfg):
+    """Only trust the public, file-independent graph identity in saved reports."""
+    candidate = cfg.get("candidate") or {}
+    execution = candidate.get("execution", {})
+    if "onnx_artifact" not in execution:
+        return None
+    graph = execution["onnx_artifact"]
+    require(execution.get("runtime") == "ort" and execution.get("dtype") == "float32"
+            and not execution.get("rules") and candidate.get("adapter") in ("gliner", "hf_sequence_classification")
+            and isinstance(graph, dict) and set(graph) == {"sha256", "size_bytes", "external_data"}
+            and isinstance(graph["external_data"], list), "invalid_onnx_contract")
+    for item in [graph, *graph["external_data"]]:
+        require(isinstance(item, dict) and (item is graph or set(item) == {"sha256", "size_bytes"})
+                and checksum(item.get("sha256")) and type(item.get("size_bytes")) is int
+                and item["size_bytes"] >= 0, "invalid_onnx_identity")
+    return {"provenance": "provenance_unverified", "sha256": graph["sha256"],
+            "inventory_sha256": digest(graph),
+            "target": "encoder" if candidate["adapter"] == "gliner" else "classifier_logits",
+            "total_bytes": graph["size_bytes"] + sum(x["size_bytes"] for x in graph["external_data"]),
+            "automatic_acceptance": False}
+
+
+def verify_placement(check):
+    """Validate the metadata-cpu-v1 observations, not just provider availability."""
+    from followup.onnx_service import CPU_OPS
+
+    counts, cpu = check.get("executed_providers"), check.get("cpu_events")
+    require(check.get("policy") == "metadata-cpu-v1" and check.get("passed") is True
+            and check.get("failures") == [] and isinstance(counts, dict)
+            and set(counts) <= {"CUDAExecutionProvider", "CPUExecutionProvider"}
+            and "CUDAExecutionProvider" in counts and all(type(n) is int and n > 0 for n in counts.values())
+            and isinstance(cpu, list) and len(cpu) == counts.get("CPUExecutionProvider", 0),
+            "invalid_external_onnx_placement")
+    for event in cpu:
+        require(isinstance(event, dict) and event.get("op") in CPU_OPS
+                and checksum(event.get("node_sha256")) and event.get("failures") == [],
+                "invalid_external_onnx_cpu_event")
+        for field in ("inputs", "outputs"):
+            tensors = event.get(field)
+            require(isinstance(tensors, list) and tensors, "missing_external_onnx_cpu_shapes")
+            for tensor in tensors:
+                require(isinstance(tensor, dict) and len(tensor) == 1, "invalid_external_onnx_cpu_tensor")
+                dtype, dims = next(iter(tensor.items()))
+                require(dtype in ("int32", "int64", "float", "bool") and isinstance(dims, list)
+                        and all(type(n) is int and n >= 0 for n in dims) and math.prod(dims) <= 4,
+                        "invalid_external_onnx_cpu_tensor")
+
+
 def frozen_config(cfg, variant_identities=None):
     """Validate saved shape only. Never import native settings or fill defaults."""
     required = {"schema_version", "baseline", "mode", "pilot", "profile_trace", "comparison", "seed",
@@ -325,6 +373,7 @@ class Evidence:
         require(all((job.get("bucket"), job.get("batch_size")) in cells(self.cfg)
                     for job in self.jobs if job["stage"] in ("preflight", "latency", "profile")), "unexpected_worker_cell")
         self.invalid_cells = set()
+        self.onnx_shapes = set()
         self.inherited, self.resume = 0, None
         if "resume" in r:
             from .v4_resume import verify_origin
@@ -385,6 +434,33 @@ class Evidence:
                 "configured_precision_mismatch")
         fields = ("artifacts", "preparation", "batch_policy", "attention", "linear_attention")
         metadata = value["metadata"]
+        execution = self.cfg[job["variant"]]["execution"]
+        if ("onnx_artifact" in execution and value["status"] == "passed"
+                and job["stage"] in ("preflight", "latency")):
+            ort = metadata.get("ort", {})
+            checks = ort.get("placement_validations") if isinstance(ort, dict) else None
+            require(isinstance(ort, dict) and ort.get("onnx_artifact") == execution["onnx_artifact"]
+                    and ort.get("cpu_policy") == "metadata-cpu-v1"
+                    and isinstance(ort.get("providers"), list) and "CUDAExecutionProvider" in ort["providers"]
+                    and metadata.get("ort_profile_active_during_latency") is False
+                    and isinstance(checks, list) and checks
+                    and all(isinstance(c, dict) and c.get("passed") is True and c.get("checked_shapes") for c in checks),
+                    "missing_external_onnx_evidence")
+            shapes = set()
+            for check in checks:
+                verify_placement(check)
+                for shape in check["checked_shapes"]:
+                    require(isinstance(shape, list) and len(shape) == 2
+                            and all(type(n) is int and n > 0 for n in shape), "invalid_onnx_shape")
+                    shapes.add(tuple(shape))
+            batches = job.get("batches", value.get("plans", []))
+            lengths = {batch["padded_length"] for batch in batches}
+            if job["stage"] == "preflight":
+                lengths.add(job["bucket_max"])
+            require(all((job["batch_size"], length) in shapes for length in lengths),
+                    "missing_external_onnx_shape")
+            if track:
+                self.onnx_shapes.update(shapes)
         observed = {field: digest(metadata[field]) for field in fields if field in metadata}
         previous = self.observed.get(job["variant"])
         if previous is not None:
@@ -1162,6 +1238,9 @@ def _build(root):
             raise InvalidArtifact("unsupported_old_format_explicit_migration_required")
         evidence = Evidence(root)
         cfg = evidence.cfg
+        graph = onnx_summary(cfg)
+        if graph:
+            result["onnx"] = graph
         result.update(resolved_sha256=evidence.sha, mode=cfg["mode"], comparison=cfg["comparison"],
                       result_version=evidence.resolved["result_version"], protocol_version=evidence.resolved["protocol_version"],
                       environment=environment_identity(evidence.resolved["environment"]),
@@ -1173,7 +1252,7 @@ def _build(root):
         run_finished = evidence.state.get("status") in ("completed", "baseline_complete", "baseline_unstable", "confirm_pass",
                 "inconclusive", "rejected", "exploratory", "pilot_complete", "preflight_passed", "quality_complete",
                 "quantization_measured", "incomplete", "partial", "reference_pass", "no_changes",
-                "baseline_partial_oom", "smoke_partial_oom", "partial_oom")
+                "baseline_partial_oom", "smoke_partial_oom", "partial_oom", "provenance_unverified")
         if evidence.v6:
             result["acceptance_version"] = evidence.resolved["acceptance_version"]
         if evidence.resume:
@@ -1325,6 +1404,15 @@ def _build(root):
     except ARTIFACT_ERRORS as error:
         result.update(status="incomplete", complete=False, all_cells_faster=False, all_cells_meet_threshold=False)
         result["errors"].append(_error(error))
+    # Compute coverage, verdicts and speed under the usual protocol first.
+    # External bytes cannot establish that this was a weights-preserving change.
+    if "onnx" in result:
+        for row in (result, *result["cells"].values()):
+            if row["status"] in ("reference_pass", "confirm_pass"):
+                row["status"] = "provenance_unverified"
+        if evidence is not None and evidence.onnx_shapes:
+            result["onnx"].update(provider="CUDAExecutionProvider",
+                                  checked_shapes=[list(s) for s in sorted(evidence.onnx_shapes)])
     return result, evidence
 
 

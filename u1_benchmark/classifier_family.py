@@ -57,6 +57,8 @@ class ClassificationAdapter(FamilyAdapter):
                 raise ValueError('Loaded checkpoint weight files missing')
             self.metadata.update(labels=self.labels, artifacts={'weight_files': inventory,
                 'weight_inventory_sha256': digest(inventory)}, linear_attention='reference')
+            from .batch_ort import load_artifact
+            load_artifact(self)
             self.check_device()
         except BaseException:
             if hasattr(self, 'preparer'):
@@ -141,9 +143,14 @@ class ClassificationAdapter(FamilyAdapter):
         if self.backend == 'ort':
             if self.ort_session is None or not self._ort_shapes:
                 raise ValueError('No validated classifier ORT execution')
-            proof.update(providers=self.metadata['ort_evidence'],
-                         checked_shapes=self.metadata['batch_ort_checked_shapes'],
-                         profile_active_during_latency=False)
+            if getattr(self, '_ort_inference', False):
+                from .batch_ort import inference_proof
+                proof = inference_proof(self)
+                self.metadata.update(backend_proof=proof, batch_backend_proof=proof)
+            else:
+                proof.update(providers=self.metadata['ort_evidence'],
+                             checked_shapes=self.metadata['batch_ort_checked_shapes'],
+                             profile_active_during_latency=False)
         return proof
 
     def _binding(self, session, allowed_shapes=None):
@@ -154,7 +161,7 @@ class ClassificationAdapter(FamilyAdapter):
             if kwargs or input_ids is None or attention_mask is None:
                 raise ValueError('ORT classifier needs explicit IDs and masks only')
             shape = tuple(input_ids.shape)
-            if (len(shape) != 2 or tuple(attention_mask.shape) != shape or not 0 < shape[1] <= self.limit
+            if (len(shape) != 2 or shape[0] < 1 or tuple(attention_mask.shape) != shape or not 0 < shape[1] <= self.limit
                     or (allowed_shapes is not None and shape not in allowed_shapes)):
                 raise ValueError('Unvalidated ORT classifier shape')
             inputs = {'input_ids': input_ids.contiguous(), 'attention_mask': attention_mask.contiguous()}
@@ -177,6 +184,8 @@ class ClassificationAdapter(FamilyAdapter):
         import torch
         from followup.onnx_service import prove_metadata_nodes, validate_events
         from followup.team_smoke import preload_ort
+        from .batch_ort import (check_session_shapes, load_artifact, placement_evidence,
+                                read_profile, record_placement)
         shapes = {s: b for s, b in self._shapes(batches).items() if s not in self._ort_shapes}
         if not shapes:
             return
@@ -185,10 +194,12 @@ class ClassificationAdapter(FamilyAdapter):
         if 'CUDAExecutionProvider' not in ort.get_available_providers():
             raise ValueError('ORT CUDA provider unavailable')
         original, session = self._native_forward, None
-        path = self.directory / 'classifier.onnx'
+        load_artifact(self)
+        external = self.spec['execution'].get('onnx_artifact') is not None
+        path = self._ort_artifact_path if external else self.directory / 'classifier.onnx'
         try:
             self.model.forward = original
-            if self.ort_session is None:
+            if self.ort_session is None and not external:
                 model = self.model
 
                 class Export(torch.nn.Module):
@@ -213,17 +224,33 @@ class ClassificationAdapter(FamilyAdapter):
             options.optimized_model_filepath = str(self.directory / 'classifier.optimized.onnx')
             session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
             session.disable_fallback()
+            if external:
+                check_session_shapes(session, shapes, 'logits', len(self.labels))
             proof = prove_metadata_nodes(onnx.load(options.optimized_model_filepath, load_external_data=False).graph)
-            write(self.directory / 'metadata_dataflow.json', proof)
+            if not external:
+                write(self.directory / 'metadata_dataflow.json', proof)
             self.model.forward = self._binding(session)
             self._backend_installed = True
-            for batch in shapes.values():
-                self.verify_batch(batch, [self.index(v) for v in batch])
-            torch.cuda.synchronize()
-            profile = Path(session.end_profiling())
+            observed = set()
+
+            def capture(module, args, kwargs):
+                ids = kwargs.get('input_ids', args[0] if args else None)
+                if ids is None:
+                    raise ValueError('Cannot observe ORT classifier input shape')
+                observed.add(tuple(ids.shape))
+
+            handle = self.model.register_forward_pre_hook(capture, with_kwargs=True)
+            try:
+                for batch in shapes.values():
+                    self.verify_batch(batch, [self.index(v) for v in batch])
+                torch.cuda.synchronize()
+            finally:
+                handle.remove()
+            profile, events = read_profile(session, external=external)
             session = None
-            evidence = validate_events(json.loads(profile.read_text()), {r['name'] for r in proof['proven']})
-            if not evidence['passed']:
+            evidence = validate_events(events, {r['name'] for r in proof['proven']})
+            evidence = placement_evidence(evidence, observed, profile, external=external)
+            if not evidence['passed'] or observed != set(shapes):
                 raise ValueError('Classifier ORT violates metadata-cpu-v1')
             options = ort.SessionOptions()
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -232,6 +259,8 @@ class ClassificationAdapter(FamilyAdapter):
             measured.disable_fallback()
             if 'CUDAExecutionProvider' not in measured.get_providers():
                 raise ValueError('Measured classifier ORT session has no CUDA provider')
+            if external:
+                check_session_shapes(measured, self._ort_shapes | set(shapes), 'logits', len(self.labels))
             self._ort_shapes.update(shapes)
             self.model.forward = self._binding(measured, self._ort_shapes)
             self._restore_forward = lambda: setattr(self.model, 'forward', original)
@@ -239,12 +268,11 @@ class ClassificationAdapter(FamilyAdapter):
             # Optimized graph records actual fusion products, not requested optimization level alone.
             ops = sorted({node.op_type for node in onnx.load(str(self.directory / 'classifier.optimized.onnx'),
                                                             load_external_data=False).graph.node})
-            self.metadata.update(ort_evidence=evidence, ort_profile_active_during_latency=False,
-                batch_ort_checked_shapes=[list(s) for s in sorted(self._ort_shapes)],
-                ort={'providers': measured.get_providers(), 'cpu_policy': 'metadata-cpu-v1',
-                     'optimized_op_types': ops, 'original_encoder_retained': True})
-            for batch in shapes.values():
-                self.request_batch(batch)
+            record_placement(self, evidence, self._ort_shapes,
+                             providers=measured.get_providers(), optimized_op_types=ops)
+            if not external:
+                for batch in shapes.values():
+                    self.request_batch(batch)
         except BaseException:
             self.model.forward = original
             self.ort_session, self._restore_forward = None, None
@@ -252,7 +280,26 @@ class ClassificationAdapter(FamilyAdapter):
             self._ort_shapes.clear()
             if session is not None:
                 try:
-                    session.end_profiling()
+                    profile = Path(session.end_profiling())
+                    if external:
+                        profile.unlink(missing_ok=True)
                 except Exception:
                     pass
             raise
+        finally:
+            if external:
+                (self.directory / 'classifier.optimized.onnx').unlink(missing_ok=True)
+
+    def close(self):
+        from .batch_ort import close_artifact
+        try:
+            super().close()
+        finally:
+            close_artifact(self)
+
+    def size(self):
+        result = super().size()
+        if self.spec['execution'].get('onnx_artifact') is not None:
+            result['export_files_bytes'] = {}
+            result['onnx_artifact'] = self.metadata['ort']['onnx_artifact']
+        return result

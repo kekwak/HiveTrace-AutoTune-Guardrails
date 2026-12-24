@@ -167,7 +167,8 @@ def prepare_ort(a, batches):
     import torch
     from followup.onnx_service import prove_metadata_nodes, validate_events
     from followup.team_smoke import preload_ort
-    from .batch_ort import binding_forward
+    from .batch_ort import (binding_forward, check_session_shapes, load_artifact,
+                            placement_evidence, read_profile, record_placement)
     ready = getattr(a, '_ort_ready', False)
     old_shapes = set(getattr(a, '_ort_shapes', ()))
     shapes_to_batches, payload_shapes = {}, {}
@@ -188,11 +189,13 @@ def prepare_ort(a, batches):
         raise ValueError('ORT CUDA provider unavailable')
     encoder = a.model.encoder
     original = a._ort_original if ready else encoder.forward
-    path = a.directory / 'encoder.onnx'
+    load_artifact(a)
+    external = a.spec['execution'].get('onnx_artifact') is not None
+    path = a._ort_artifact_path if external else a.directory / 'encoder.onnx'
     session = None
     try:
         encoder.forward = original
-        if not ready:
+        if not ready and not external:
             class Export(torch.nn.Module):
                 def __init__(self):
                     super().__init__()
@@ -214,8 +217,11 @@ def prepare_ort(a, batches):
         options.optimized_model_filepath = str(a.directory / 'encoder.optimized.onnx')
         session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
         session.disable_fallback()
+        if external:
+            check_session_shapes(session, shapes_to_batches, 'hidden', encoder.config.hidden_size)
         proof = prove_metadata_nodes(onnx.load(options.optimized_model_filepath, load_external_data=False).graph)
-        write(a.directory / 'metadata_dataflow.json', proof)
+        if not external:
+            write(a.directory / 'metadata_dataflow.json', proof)
         encoder.forward = binding_forward(session, encoder, set(), lambda: False)
         a._backend_installed = True
         shapes = set()
@@ -233,9 +239,10 @@ def prepare_ort(a, batches):
             torch.cuda.synchronize()
         finally:
             handle.remove()
-        profile = Path(session.end_profiling())
+        profile, events = read_profile(session, external=external)
         session = None
-        evidence = validate_events(json.loads(profile.read_text()), {r['name'] for r in proof['proven']})
+        evidence = validate_events(events, {r['name'] for r in proof['proven']})
+        evidence = placement_evidence(evidence, shapes, profile, external=external)
         if not evidence['passed'] or shapes != set(shapes_to_batches):
             raise ValueError('ORT metadata-cpu-v1 or shape validation failed')
         shapes.update(old_shapes)
@@ -246,26 +253,31 @@ def prepare_ort(a, batches):
         if 'CUDAExecutionProvider' not in measured.get_providers():
             raise ValueError('Measured ORT session has no CUDA provider')
         measured.disable_fallback()
+        if external:
+            check_session_shapes(measured, shapes, 'hidden', encoder.config.hidden_size)
         encoder.forward = binding_forward(measured, encoder, shapes, lambda: True)
         a.ort_session = measured
         a._ort_original, a._ort_shapes, a._ort_ready = original, shapes, True
         a._restore_encoder = lambda: setattr(encoder, 'forward', original)
-        a.metadata.update(ort_evidence=evidence, ort_profile_active_during_latency=False,
-                          batch_ort_checked_shapes=[list(s) for s in sorted(shapes)],
-                          ort={'providers': measured.get_providers(), 'cpu_policy': 'metadata-cpu-v1',
-                               'original_encoder_retained': True})
-        for batch in shapes_to_batches.values():
-            a.request_batch(batch)
+        record_placement(a, evidence, shapes, providers=measured.get_providers())
+        if not external:
+            for batch in shapes_to_batches.values():
+                a.request_batch(batch)
     except BaseException:
         encoder.forward = original
         a.ort_session, a._restore_encoder = None, None
         a._ort_ready, a._backend_installed, a._ort_shapes = False, False, set()
         if session is not None:
             try:
-                session.end_profiling()
+                profile = Path(session.end_profiling())
+                if external:
+                    profile.unlink(missing_ok=True)
             except Exception:
                 pass
         raise
+    finally:
+        if external:
+            (a.directory / 'encoder.optimized.onnx').unlink(missing_ok=True)
 
 
 def profile_backend(a, batch):

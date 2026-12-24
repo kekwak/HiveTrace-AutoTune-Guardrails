@@ -18,6 +18,7 @@ Those require separate tests. No network is used except loopback HTTP.
 
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import signal
@@ -197,6 +198,58 @@ def main():
             "Packaged pinned preset was not preserved",
         )
         require(planned["rules"]["rules"], "Pinned plan has no candidate rules")
+        # Planning an explicit graph must work without the model venv or any weights.
+        graph_path = work / "classifier.onnx"
+        graph_plan = work / "external.json"
+        command = [
+            gt,
+            "plan",
+            "--config",
+            runtime / "configs/v4/promptguard.json",
+            "--onnx",
+            graph_path,
+            "--output",
+            graph_plan,
+        ]
+        if importlib.util.find_spec("onnx") is None:
+            failure = json.loads(run(command, cwd, env, code=1))
+            require("onnx" in failure["action"], "Missing ONNX extra not explained")
+            require(not graph_plan.exists(), "Invalid graph produced a plan")
+        else:
+            from onnx import TensorProto, helper, save_model
+
+            inputs = [
+                helper.make_tensor_value_info(name, TensorProto.INT64, ["batch", "tokens"])
+                for name in ("input_ids", "attention_mask")
+            ]
+            output = helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", 2])
+            nodes = [
+                helper.make_node("Mul", ["input_ids", "attention_mask"], ["masked"]),
+                helper.make_node("Cast", ["masked"], ["values"], to=TensorProto.FLOAT),
+                helper.make_node("ReduceMean", ["values"], ["mean"], axes=[1], keepdims=1),
+                helper.make_node("Concat", ["mean", "mean"], ["logits"], axis=1),
+            ]
+            graph = helper.make_graph(nodes, "fixture", inputs, [output])
+            save_model(
+                helper.make_model(
+                    graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=10
+                ),
+                graph_path,
+            )
+            view = json.loads(run(command, cwd, env))
+            require(view["status"] == "provenance_unverified", "Unexpected ONNX acceptance")
+            expected = hashlib.sha256(graph_path.read_bytes()).hexdigest()
+            require(view["onnx"]["sha256"] == expected, "Wrong ONNX file")
+            graph_path.unlink()
+            failure = json.loads(
+                run(
+                    [gt, "eval", "--config", graph_plan, "--output", work / "missing-graph"],
+                    cwd,
+                    env,
+                    code=1,
+                )
+            )
+            require("ONNX" in failure["action"], "Lost graph was not rejected before setup")
         before = pinned.read_bytes()
         run([gt, "plan", model, "--output", pinned], cwd, env, code=1)
         require(pinned.read_bytes() == before, "Plan overwritten")

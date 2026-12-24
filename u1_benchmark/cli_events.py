@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 EVENT_FILE = "U1_CLI_EVENTS_FILE"
@@ -27,9 +28,11 @@ PHASES = {
     "inference",
     "startup",
     "shutdown",
+    "complete",
     "unknown",
 }
 ACTIONS = {
+    "onnx_invalid": "Check the ONNX graph, external data and hashes; rebuild with gt plan --onnx.",
     "invalid_configuration": "Verify the configuration and input contract.",
     "environment_missing": "Use --setup-env with a supported lock or supply an environment.",
     "reference_incompatible": "Use a complete baseline with matching data and execution settings.",
@@ -43,6 +46,7 @@ ACTIONS = {
     "runtime_failure": "Inspect the diagnostic file and pinned environment; no fallback was used.",
 }
 TYPE_CODES = {
+    "ONNXArtifactError": "onnx_invalid",
     "PinnedEnvironmentMissing": "environment_missing",
     "ReferenceMismatch": "reference_incompatible",
     "OutOfMemoryError": "out_of_memory",
@@ -100,6 +104,13 @@ def sanitize(record):
         if isinstance(record.get("phase"), str) and record["phase"] in PHASES
         else "unknown",
     }
+    if kind == "stage":
+        operation = record.get("operation")
+        elapsed = record.get("elapsed_seconds")
+        if type(operation) is int and 0 < operation < 2**63:
+            result["operation"] = operation
+            if type(elapsed) in (int, float) and 0 <= elapsed < float("inf"):
+                result["elapsed_seconds"] = elapsed
     for field in ("variant", "side"):
         if record.get(field) in ("baseline", "candidate", "a", "b"):
             result[field] = record[field]
@@ -213,6 +224,24 @@ def stage(phase, **context):
     _phase = phase if phase in PHASES else "unknown"
     if os.environ.get("U1_CLI_PROGRESS") == "1":
         _append(sanitize({"kind": "stage", "phase": _phase, **_job, **context}))
+
+
+def operation_stage(operation, phase, started):
+    """Inference supervision is independent of optional eval progress files."""
+    global _phase
+    _phase = phase if phase in PHASES else "unknown"
+    record = sanitize(
+        {
+            "kind": "stage",
+            "phase": _phase,
+            "operation": operation,
+            "elapsed_seconds": time.monotonic() - started,
+        }
+    )
+    try:
+        print("U1_DIAGNOSTIC " + json.dumps(record, allow_nan=False), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def failure(error, *, phase=None, stderr=False):

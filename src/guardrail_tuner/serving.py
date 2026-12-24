@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import sys
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable
@@ -11,7 +12,7 @@ from dataclasses import replace
 from typing import Any
 
 from .chat_api import MAX_INPUTS, APIError, ChatAPI, InputRejected, invalid_request
-from .jsonl_process import WorkerDeadlineExceeded
+from .jsonl_process import OperationDiagnostics, WorkerDeadlineExceeded
 from .serve_process import WorkerControl
 
 MAX_BODY_BYTES = 1_000_000
@@ -81,6 +82,14 @@ class InvalidInput(ValueError):
 
 class ServeError(ValueError):
     """Public server diagnostic, never derived from model output or request data."""
+
+
+class _ServeOperation(OperationDiagnostics):
+    worker_operation: int | None = None
+
+    def dispatch(self, control: WorkerControl, phase: str) -> None:
+        self.worker_operation = control.runner.operation + 1 if control.runner is not None else 1
+        self.stage(phase)
 
 
 def _valid_messages(value: Any) -> bool:
@@ -153,9 +162,9 @@ def create_app(
     if warmup_text is not None and not warmup_text.strip():
         raise ValueError("Warm-up text must not be empty")
 
-    pending: OrderedDict[asyncio.Future[Any], tuple[list[Any], float, float, ChatAPI | None]] = (
-        OrderedDict()
-    )
+    pending: OrderedDict[
+        asyncio.Future[Any], tuple[list[Any], float, float, ChatAPI | None, _ServeOperation]
+    ] = OrderedDict()
     readers: set[asyncio.Task[list[Any]]] = set()
     wake_worker = asyncio.Event()
     stopping = False
@@ -165,6 +174,24 @@ def create_app(
     status_counts: Counter[int] = Counter()
     timed_count = 0
     queue_seconds = inference_seconds = 0.0
+    operation = 0
+
+    def report_timeout(scope: str, diagnostic: _ServeOperation) -> None:
+        record = {"kind": "timeout", "scope": scope, **diagnostic.snapshot()}
+        if diagnostic.worker_operation is not None:
+            control = app.state.control
+            runner = control.runner if control is not None else None
+            record["worker"] = (
+                runner.diagnostics.snapshot(diagnostic.worker_operation)
+                if runner is not None
+                else {"phase": "unknown"}
+            )
+        try:
+            print(
+                "U1_DIAGNOSTIC " + json.dumps(record, allow_nan=False), file=sys.stderr, flush=True
+            )
+        except (OSError, ValueError):
+            pass
 
     def drain(force: bool = False) -> None:
         """Reject undispatched work; only a forced exit interrupts the active request."""
@@ -187,6 +214,9 @@ def create_app(
     async def lifespan(app: FastAPI) -> Any:
         nonlocal ready, failed, rules, timed_count, queue_seconds, inference_seconds, stopping
         control = WorkerControl()
+        app.state.control = control
+        startup_diagnostic = _ServeOperation()
+        startup_diagnostic.dispatch(control, "load")
         runtime: Any = None
         cleanup: asyncio.Future[None] | None = None
         stop_by = 0.0
@@ -215,6 +245,7 @@ def create_app(
             nonlocal runtime
             runtime = load(control)
             if warmup_text is not None:
+                startup_diagnostic.dispatch(control, "warmup")
                 runtime.predict([warmup_text])
             return rule_report()
 
@@ -229,7 +260,7 @@ def create_app(
                     except asyncio.TimeoutError:
                         refresh_health()
                     continue
-                future, (inputs, enqueued, deadline, api) = pending.popitem(last=False)
+                future, (inputs, enqueued, deadline, api, diagnostic) = pending.popitem(last=False)
                 if future.done():
                     continue
                 start = time.monotonic()
@@ -242,6 +273,7 @@ def create_app(
                 queue_seconds += start - enqueued
                 model_deadline = start + inference_timeout
                 app.state.active = (future, min(deadline, model_deadline))
+                diagnostic.dispatch(control, "worker")
                 try:
 
                     def predict() -> tuple[dict[str, Any], Any]:
@@ -259,6 +291,7 @@ def create_app(
                         error.body if api else {"error": "Invalid inference request"},
                     )
                 except WorkerDeadlineExceeded:
+                    report_timeout("worker", diagnostic)
                     failed = True
                     if not future.done():
                         future.set_result((504, {"error": "Inference deadline exceeded"}))
@@ -293,6 +326,7 @@ def create_app(
                     raise
                 raise RuntimeError("Model startup interrupted by shutdown") from None
             except WorkerDeadlineExceeded:
+                report_timeout("startup", startup_diagnostic)
                 app.state.failure = "Model startup deadline exceeded"
                 raise RuntimeError(app.state.failure) from None
             except Exception:
@@ -319,6 +353,7 @@ def create_app(
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(_BoundedSend)
     app.state.failure = None
+    app.state.control = None
     app.state.active = None
     app.state.drain = drain
     app.state.startup = None
@@ -353,7 +388,11 @@ def create_app(
             raise InvalidInput from None
 
     async def dispatch(request: Request, api: ChatAPI | None) -> JSONResponse:
+        nonlocal operation
         deadline = time.monotonic() + timeout
+        operation += 1
+        diagnostic = _ServeOperation(operation)
+        diagnostic.stage("http_read")
 
         def respond(
             status: int, payload: dict[str, Any], deadline: float | None = None
@@ -363,9 +402,13 @@ def create_app(
                 payload = APIError(status, codes[status], payload["error"]).body
             response = JSONResponse(payload, status_code=status)
             if deadline is not None and time.monotonic() >= deadline:
-                return respond(504, {"error": "Request deadline exceeded"})
+                return http_expired()
             status_counts[status] += 1
             return response
+
+        def http_expired() -> JSONResponse:
+            report_timeout("http", diagnostic)
+            return respond(504, {"error": "Request deadline exceeded"})
 
         if not ready or app.state.exit_requested:
             return respond(503, {"error": "Inference unavailable"})
@@ -375,7 +418,7 @@ def create_app(
         try:
             done, _ = await asyncio.wait([reader], timeout=deadline - time.monotonic())
             if not done:
-                return respond(504, {"error": "Request deadline exceeded"})
+                return http_expired()
             if stopping and reader.cancelled():
                 return respond(503, {"error": "Inference unavailable"}, deadline)
             inputs = reader.result()
@@ -392,18 +435,19 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await reader
         if time.monotonic() >= deadline:
-            return respond(504, {"error": "Request deadline exceeded"})
+            return http_expired()
         if not ready or app.state.exit_requested:
             return respond(503, {"error": "Inference unavailable"})
         if len(pending) >= queue_size:
             return respond(503, {"error": "Inference queue is full"})
         future = loop.create_future()
-        pending[future] = (inputs, time.monotonic(), deadline, api)
+        diagnostic.stage("queue")
+        pending[future] = (inputs, time.monotonic(), deadline, api, diagnostic)
         wake_worker.set()
         try:
             status, result = await asyncio.wait_for(future, timeout=deadline - time.monotonic())
         except asyncio.TimeoutError:
-            return respond(504, {"error": "Request deadline exceeded"})
+            return http_expired()
         finally:
             pending.pop(future, None)
         return respond(status, result, deadline)

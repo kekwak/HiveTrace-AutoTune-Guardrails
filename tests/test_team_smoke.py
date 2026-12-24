@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 from followup import team_smoke as smoke
@@ -33,7 +33,6 @@ class TeamEnvironmentSmokeTests(unittest.TestCase):
 
     def test_partial_scores_survive_next_input_failure(self):
         from types import SimpleNamespace
-        from unittest.mock import Mock
         score = {'p_safe': .9, 'p_unsafe': .1, 'logit_margin': -2., 'label': 'safe'}
         mask = SimpleNamespace(sum=lambda: 3)
         adapter = SimpleNamespace(prepare=Mock(side_effect=[{'attention_mask': mask}, ValueError('input')]),
@@ -65,6 +64,29 @@ class TeamEnvironmentSmokeTests(unittest.TestCase):
         actual['torch'] = '2.11.0+cu128'
         with self.assertRaisesRegex(RuntimeError, 'Installed pins differ'):
             smoke.check_versions(spec, actual)
+
+    def test_ort_preload_without_library_path(self):
+        providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+        ort = Mock(__version__='1.23.2')
+        ort.get_available_providers.return_value = providers
+        ort.print_debug_info.side_effect = KeyError('LD_LIBRARY_PATH')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, onnxruntime=ort), \
+                patch.dict(os.environ):
+            os.environ.pop('LD_LIBRARY_PATH', None)
+            self.assertIs(smoke.preload_ort(tmp), ort)
+            ort.preload_dlls.assert_called_once_with(cuda=True, cudnn=True, directory='')
+            ort.print_debug_info.assert_not_called()
+            self.assertNotIn('LD_LIBRARY_PATH', os.environ)
+            self.assertEqual(smoke.read(Path(tmp) / 'ort_available.json'),
+                             {'version': ort.__version__, 'providers': providers})
+
+    def test_ort_preload_propagates_library_errors(self):
+        ort = Mock()
+        ort.preload_dlls.side_effect = OSError('missing CUDA library')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, onnxruntime=ort):
+            with self.assertRaisesRegex(OSError, 'missing CUDA library'):
+                smoke.preload_ort(tmp)
+            self.assertFalse((Path(tmp) / 'ort_available.json').exists())
 
     def test_ort_needs_real_cuda_nodes_and_no_cpu_fallback(self):
         node = lambda provider: {'cat': 'Node', 'args': {'provider': provider}}

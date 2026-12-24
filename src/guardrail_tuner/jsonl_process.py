@@ -1,6 +1,7 @@
 """Single-flight persistent JSONL subprocess with bounded request time and cleanup."""
 
 import json
+import math
 import os
 import queue
 import signal
@@ -37,6 +38,88 @@ class WorkerDeadlineExceeded(TimeoutError):
     """Serve must report the timeout before waiting for the child to exit."""
 
 
+class OperationDiagnostics:
+    """One operation's confirmed stages; never retain request data or event history."""
+
+    PHASES = frozenset(
+        (
+            "load",
+            "warmup",
+            "http_read",
+            "queue",
+            "worker",
+            "validation",
+            "preparation",
+            "preflight",
+            "inference",
+            "complete",
+            "unknown",
+        )
+    )
+
+    def __init__(self, operation: int = 0) -> None:
+        self._lock = threading.Lock()
+        self.begin(operation)
+
+    def begin(self, operation: int) -> None:
+        with self._lock:
+            self.operation = operation
+            self.started = self.observed = time.monotonic()
+            self.phase = "unknown"
+            self.offset = 0.0
+            self.durations: dict[str, float] = {}
+
+    def _stage(self, phase: str, elapsed: float) -> None:
+        if self.phase != "unknown":
+            self.durations[self.phase] = self.durations.get(self.phase, 0.0) + elapsed - self.offset
+        self.phase = phase
+        self.offset = elapsed
+        self.observed = time.monotonic()
+
+    def stage(self, phase: str) -> None:
+        with self._lock:
+            self._stage(
+                phase if phase in self.PHASES else "unknown", time.monotonic() - self.started
+            )
+
+    def receive(self, record: dict[str, Any]) -> None:
+        operation = record.get("operation")
+        phase = record.get("phase")
+        value = record.get("elapsed_seconds")
+        if (
+            record.get("kind") != "stage"
+            or type(operation) is not int
+            or not isinstance(phase, str)
+            or phase not in self.PHASES
+            or not isinstance(value, (int, float))
+            or isinstance(value, bool)
+        ):
+            return
+        try:
+            elapsed = float(value)
+        except OverflowError:
+            return
+        if not math.isfinite(elapsed) or elapsed < 0:
+            return
+        with self._lock:
+            if operation == self.operation and elapsed >= self.offset:
+                self._stage(phase, elapsed)
+
+    def snapshot(self, operation: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            if operation is not None and operation != self.operation:
+                return {"operation": operation, "phase": "unknown"}
+            now = time.monotonic()
+            return {
+                "operation": self.operation,
+                "phase": self.phase,
+                "elapsed_seconds": max(0.0, now - self.started),
+                # This is time since observation, not proof of where unobserved time went.
+                "since_stage_event_seconds": max(0.0, now - self.observed),
+                "durations_seconds": dict(self.durations),
+            }
+
+
 class PersistentJSONLRunner:
     def __init__(
         self,
@@ -45,6 +128,8 @@ class PersistentJSONLRunner:
         *,
         env: dict[str, str] | None = None,
         diagnostic_sink: Callable[[dict[str, Any]], None] | None = None,
+        diagnostic_operations: bool = False,
+        on_exit: Callable[[], None] | None = None,
         response_limit: int | None = 4 * 1024 * 1024,
     ) -> None:
         self.timeout = timeout
@@ -52,6 +137,10 @@ class PersistentJSONLRunner:
         self.deadline: float | None = None
         self.closed = False
         self.diagnostic_sink = diagnostic_sink
+        self.diagnostic_operations = diagnostic_operations
+        self.on_exit = on_exit
+        self.operation = 0
+        self.diagnostics = OperationDiagnostics()
         self.stderr_thread: threading.Thread | None = None
         self.requests: queue.Queue[str | None] = queue.Queue(maxsize=1)
         self.responses: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
@@ -97,7 +186,13 @@ class PersistentJSONLRunner:
     def _drain_stderr(self) -> None:
         assert self.process.stderr is not None
         assert self.diagnostic_sink is not None
-        drain_diagnostics(self.process.stderr, self.diagnostic_sink)
+
+        def receive(record: dict[str, Any]) -> None:
+            self.diagnostics.receive(record)
+            assert self.diagnostic_sink is not None
+            self.diagnostic_sink(record)
+
+        drain_diagnostics(self.process.stderr, receive)
 
     def _worker(self) -> None:
         assert self.process.stdin is not None and self.process.stdout is not None
@@ -128,6 +223,10 @@ class PersistentJSONLRunner:
             self._diagnostic("worker_exit")
             raise ValueError(f"Runner exited with status {self.process.returncode}")
         try:
+            self.operation += 1
+            self.diagnostics.begin(self.operation)
+            if self.diagnostic_operations:
+                row = {**row, "diagnostic_operation": self.operation}
             request = json.dumps(row, allow_nan=False) + "\n"
             remaining = self.timeout
             if self.deadline is not None:
@@ -173,6 +272,9 @@ class PersistentJSONLRunner:
                     self._diagnostic("worker_exit")
         if os.name == "posix":
             self._stop(force=True)
+        on_exit = getattr(self, "on_exit", None)
+        if on_exit is not None and self.process.poll() is not None:
+            on_exit()
         try:
             self.requests.put_nowait(None)
         except queue.Full:

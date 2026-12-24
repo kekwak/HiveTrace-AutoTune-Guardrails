@@ -44,7 +44,7 @@ def validate_classifier(spec):
     elif {'threshold', 'positive_label'} & s.keys():
         raise ValueError('Threshold options require softmax_threshold')
     _keys(e, ('runtime', 'dtype', 'attention', 'sdpa_backend', 'linear_attention',
-              'compile_backend', 'compile_mode', 'dynamic', 'fullgraph', 'opset', 'cpu_policy'), 'classifier execution')
+              'compile_backend', 'compile_mode', 'dynamic', 'fullgraph', 'opset', 'cpu_policy', 'onnx_artifact'), 'classifier execution')
     for key, value in {'runtime': 'eager', 'dtype': 'float32', 'attention': 'native',
                        'sdpa_backend': None, 'linear_attention': 'reference'}.items():
         e.setdefault(key, value)
@@ -64,6 +64,8 @@ def validate_classifier(spec):
                 e.setdefault(key, value)
                 if e[key] != value or type(e[key]) is not type(value):
                     raise ValueError('Unsupported classifier backend option: ' + key)
+    if 'onnx_artifact' in e and e['runtime'] != 'ort':
+        raise ValueError('An ONNX artifact requires ORT')
     if e['runtime'] == 'ort' and e['dtype'] != 'float32':
         raise ValueError('Classifier ORT requires FP32')
     return result

@@ -86,6 +86,14 @@ def variant(spec):
     if not positive(spec["preparation"].get("limit")):
         raise ConfigurationError("Explicit positive input limit required")
     execution = spec["execution"]
+    if "onnx_artifact" in execution:
+        from .onnx_artifact import check_separation, validate_manifest
+        if (adapter not in ("gliner", "hf_sequence_classification")
+                or execution.get("runtime") != "ort" or execution.get("rules")
+                or execution.get("dtype") != "float32"):
+            raise ConfigurationError("An external graph requires a supported FP32 ORT adapter without rules")
+        validate_manifest(execution["onnx_artifact"])
+        check_separation(execution["onnx_artifact"], spec)
     if execution.get("runtime") not in {"eager", "compile", "ort"}:
         raise ConfigurationError("Explicit runtime required")
     if execution.get("dtype") not in {"float16", "float32", "bfloat16", "native_sdk"}:
@@ -133,6 +141,8 @@ def validate_config(raw):
                 or not isinstance(lock["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", lock["sha256"])):
             raise ConfigurationError("Expected environment_lock with path and sha256")
     variant(cfg.get("baseline"))
+    if "onnx_artifact" in cfg["baseline"]["execution"]:
+        raise ConfigurationError("An external ONNX graph must be the candidate")
     if cfg.get("candidate") is not None:
         variant(cfg["candidate"])
     else:
@@ -187,6 +197,10 @@ def validate_config(raw):
     cfg["batch_sizes_by_bucket"] = {b: sizes(v) for b, v in grid.items()}
     if "candidate" in cfg:
         a, b = cfg["baseline"], cfg["candidate"]
+        if "onnx_artifact" in b["execution"]:
+            if (cfg["comparison"] != "engineering" or a["adapter"] != b["adapter"]
+                    or a["execution"]["runtime"] != "eager" or a["execution"].get("rules")):
+                raise ConfigurationError("Expected a native eager baseline and matching external ORT candidate")
         if declared_inputs(a) != declared_inputs(b) or a["scoring"] != b["scoring"]:
             raise ConfigurationError("Comparison requires identical preparation and task/scoring")
         if cfg["comparison"] == "engineering" and (a["weights"] != b["weights"] or a["execution"]["dtype"] != b["execution"]["dtype"]):

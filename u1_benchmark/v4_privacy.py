@@ -100,6 +100,20 @@ def validate_public_metadata(config):
         validate_mapping([], config.get("label_mapping"))
 
 
+def public_onnx(manifest):
+    """Do not retain the local graph location or external tensor names."""
+    from .onnx_artifact import validate_manifest
+    validate_manifest(manifest)
+    return {
+        "sha256": manifest["sha256"],
+        "size_bytes": manifest["size_bytes"],
+        "external_data": [
+            {"sha256": item["sha256"], "size_bytes": item["size_bytes"]}
+            for item in manifest["external_data"]
+        ],
+    }
+
+
 def public_config(config):
     validate_public_metadata(config)
     def visit(value, hidden=False):
@@ -116,6 +130,11 @@ def public_config(config):
     for side in ("baseline", "candidate"):
         spec = result.get(side)
         if isinstance(spec, dict):
+            execution = spec.get("execution", {})
+            if "onnx_artifact" in execution:
+                from .onnx_artifact import check_separation
+                check_separation(execution["onnx_artifact"], spec)
+                execution["onnx_artifact"] = public_onnx(execution["onnx_artifact"])
             result[side] = public_external(spec)
     if "label_mapping" in config:
         result["label_mapping"] = deepcopy(config["label_mapping"])

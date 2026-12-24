@@ -103,7 +103,7 @@ if os.environ["GT_PROCESS_MODE"] == "no_threads":
 )
 
 
-def _v2_config(fixture):
+def _v2_config(fixture, *, native_session=False):
     # Replace only the locked interpreter with a CPU fixture speaking native JSONL.
     interpreter = fixture / "venv/bin/python"
     interpreter.parent.mkdir(parents=True)
@@ -113,16 +113,72 @@ def _v2_config(fixture):
         + """
 for line in sys.stdin:
     req = json.loads(line)
+    started = time.monotonic()
+    def stage(phase):
+        print("U1_DIAGNOSTIC " + json.dumps(dict(kind="stage", phase=phase,
+              operation=req["diagnostic_operation"], elapsed_seconds=time.monotonic()-started)),
+              file=sys.stderr, flush=True)
     if req["operation"] == "load":
+        stage("load")
         runtime = load({})
         answer = {"status": "ready"}
     else:
+        stage("inference")
         answer = {"status": "passed", "outputs": runtime.predict(req["inputs"])}
     answer["metadata"] = {"team_rules": runtime.rule_report()}
+    stage("complete")
     print(json.dumps(answer), flush=True)
 """
     )
     interpreter.chmod(0o700)
+    if native_session:
+        interpreter.write_text(
+            f"#!{sys.executable}\n"
+            + _RUNTIME
+            + """
+# Mirror tools/u1_cli_worker.py: the model process strips PYTHONPATH and
+# its interpreter does not have to contain an installed copy of the CLI.
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[1] / "src"))
+from guardrail_tuner.resources import module
+
+class Adapter:
+    requested = ("u1",)
+
+    def __init__(self):
+        self.runtime = load({})
+        private = Path(os.environ["GT_ONNX_STAGING"]) / "gt-onnx-fixture"
+        private.mkdir()
+        (private / "model.onnx").write_bytes(b"private")
+        record("staged", directory=str(private))
+        self.metadata = {"team_rules": self.runtime.rule_report()}
+
+    def set_graph_policy(self, policy):
+        self.graph_policy = policy
+
+    def index(self, value):
+        return {"total_tokens": len(value)}
+
+    def prepare_batch_backend(self, batches):
+        record("prepare")
+        if os.environ["GT_PROCESS_MODE"] == "preparation_hang":
+            hang()
+
+    def prove_batch_backend(self, batch):
+        record("proof")
+
+    def verify_batch(self, batch, indices):
+        return [{"label": item["label"]} for item in self.runtime.predict(batch)]
+
+    def close(self):
+        self.runtime.close()
+
+module("v4_adapters").load_adapter = lambda *args: Adapter()
+module("v4_evidence").configure_gpu = lambda *args: None
+module("v4_evidence").check_requested_lock = lambda *args: None
+config = json.loads(Path(sys.argv[sys.argv.index("--config") + 1]).read_text())
+module("cli_integration").infer_session(config, sys.stdin, sys.stdout, root)
+"""
+        )
     preset = Path(__file__).resolve().parents[1] / "configs/v4/koala.json"
     return {
         "version": 2,
@@ -148,6 +204,13 @@ class Server:
             json.loads(line)
             for line in path.read_text().splitlines(keepends=True)
             if line.endswith("\n")
+        ]
+
+    def diagnostics(self):
+        return [
+            json.loads(line.removeprefix("U1_DIAGNOSTIC "))
+            for line in (self.root.parent / "serve.log").read_text().splitlines()
+            if line.startswith("U1_DIAGNOSTIC ")
         ]
 
     def request(self, path, inputs=None, timeout=12):
@@ -230,12 +293,13 @@ def _serve(
     load_timeout=5,
     mode="normal",
     warmup=None,
+    native_session=False,
 ):
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     (fixture / "sitecustomize.py").write_text(_SITECUSTOMIZE)
     config = tmp_path / "plan.json"
-    config.write_text(json.dumps({"execution": _v2_config(fixture)}))
+    config.write_text(json.dumps({"execution": _v2_config(fixture, native_session=native_session)}))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -251,7 +315,9 @@ def _serve(
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "CUDA_VISIBLE_DEVICES": "",
+        "U1_CLI_PROGRESS": "0",
     }
+    env.pop("U1_CLI_EVENTS_FILE", None)
     command = [
         sys.executable,
         "-m",
@@ -338,6 +404,8 @@ def test_serve_single_load_success_then_fatal_hang_cleans_descendants(tmp_path, 
         deadline = dispatched + 2 + 10
         server.wait_failed_exit(deadline)
         assert "Inference deadline exceeded" in (tmp_path / "serve.log").read_text()
+        # HTTP has an eight-second budget; the worker's two-second expiry is not HTTP expiry.
+        assert [record["scope"] for record in server.diagnostics()] == ["worker"]
         server.assert_single_load()
         assert [event["inputs"] for event in server.events() if event["kind"] == "predict"] == [
             ["warmup"],
@@ -498,6 +566,10 @@ def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(tmp_pa
         else:
             status, _ = server.request("/infer", ["hang"])
             assert status == 504
+            report = next(r for r in server.diagnostics() if r.get("scope") == "http")
+            assert report["phase"] == "worker"
+            assert report["worker"]["phase"] == "inference"
+            assert report["worker"]["operation"] == 2
         server.wait_event("descendant")
         dispatched = next(event["at"] for event in server.events() if event["kind"] == "predict")
         assert time.monotonic() < dispatched + 3
@@ -506,11 +578,52 @@ def test_serve_http_expiry_does_not_cancel_independent_inference_deadline(tmp_pa
         assert server.request("/livez")[0] == 200
         deadline = dispatched + 3 + 10
         server.wait_failed_exit(deadline)
+        report = next(r for r in server.diagnostics() if r.get("scope") == "worker")
+        assert report["phase"] == "worker"
+        assert report["worker"]["phase"] == "inference"
+        if not disconnect:
+            http_report = next(r for r in server.diagnostics() if r.get("scope") == "http")
+            assert report["operation"] == http_report["operation"]
+            assert report["elapsed_seconds"] > http_report["elapsed_seconds"]
         # The first TERM marks timeout detection, independent of the shutdown grace.
         term = next(event["at"] for event in server.events() if event["kind"] == "term")
         assert 2.8 <= term - dispatched < 4
         server.assert_single_load()
         server.assert_children_stopped(deadline)
+
+
+@pytest.mark.parametrize("phase", ["preparation", "inference"])
+def test_real_session_reports_hung_stage_then_drains_queue_without_progress(tmp_path, phase):
+    mode = "preparation_hang" if phase == "preparation" else "normal"
+    with _serve(
+        tmp_path, native_session=True, mode=mode, http_timeout=1.5, inference_timeout=3
+    ) as server:
+        server.wait_for(server.ready)
+        status, _ = server.request("/infer", ["hang"])
+        assert status == 504
+        http_report = next(r for r in server.diagnostics() if r.get("scope") == "http")
+        assert http_report["phase"] == "worker"
+        assert http_report["worker"]["phase"] == phase
+        assert server.process.poll() is None
+        # Enqueue late enough that the fatal worker limit precedes this HTTP limit.
+        time.sleep(0.5)
+        assert server.request("/infer", ["must not execute"])[0] == 503
+        server.wait_failed_exit(time.monotonic() + 10)
+        fatal = next(r for r in server.diagnostics() if r.get("scope") == "worker")
+        assert fatal["operation"] == http_report["operation"]
+        assert fatal["worker"]["operation"] == http_report["worker"]["operation"] == 2
+        assert fatal["worker"]["phase"] == phase
+        assert fatal["elapsed_seconds"] > http_report["elapsed_seconds"]
+        assert "validation" in fatal["worker"]["durations_seconds"]
+        assert "hang" not in json.dumps(server.diagnostics())
+        staged = next(e for e in server.events() if e["kind"] == "staged")
+        assert not Path(staged["directory"]).exists()
+        assert not any(
+            event["kind"] == "predict" and event["inputs"] == ["must not execute"]
+            for event in server.events()
+        )
+        server.assert_single_load()
+        server.assert_children_stopped(time.monotonic() + 2)
 
 
 @pytest.mark.parametrize("mode,warmup", [("load_hang", None), ("normal", "hang")])
@@ -521,6 +634,10 @@ def test_serve_startup_deadline_includes_loading_and_warmup(tmp_path, mode, warm
         assert not server.ready()
         deadline = loaded + 2 + 10
         server.wait_failed_exit(deadline)
+        report = next(r for r in server.diagnostics() if r.get("scope") == "startup")
+        assert report["phase"] == ("load" if mode == "load_hang" else "warmup")
+        assert report["worker"]["phase"] == ("load" if mode == "load_hang" else "inference")
+        assert "hang" not in json.dumps(report)
         server.assert_single_load()
         server.assert_children_stopped(deadline)
         predictions = [event["inputs"] for event in server.events() if event["kind"] == "predict"]
