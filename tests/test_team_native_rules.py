@@ -9,7 +9,7 @@ import pytest
 
 from guardrail_tuner.u1_bridge import execution, make_plan, validate_plan
 from u1_benchmark.core import read
-from u1_benchmark.rule_capabilities import scope
+from u1_benchmark.rule_capabilities import contract_exclusions, scope
 from u1_benchmark.team_rules import RuleAdapter, split_rules
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +44,7 @@ def plan(name, **changes):
         ("koala", ["c12", "c8", "u4", "u1"]),
         ("llama", ["c12", "c8", "u4", "u1"]),
         ("protectai", ["c12", "c8", "u4", "u1"]),
-        ("accuknox", ["c7", "c12"]),
+        ("accuknox", ["c7"]),
     ],
 )
 def test_all_native_plans(name, rules):
@@ -58,6 +58,82 @@ def test_all_native_plans(name, rules):
     assert cfg["baseline"]["preparation"] == cfg["candidate"]["preparation"]
     assert execution(value, "candidate")["variant"] == cfg["candidate"]
     assert not value["rules"]["source"]["integration_gpu_verified"]
+
+
+@pytest.mark.parametrize("name", ["halo", "shield", "hive", "open", "accuknox", "nandi"])
+def test_c12_is_excluded_for_every_decoder(name):
+    spec = read(ROOT / "configs/v4" / (name + ".json"))["baseline"]
+    assert "c12" in contract_exclusions(spec)
+
+
+@pytest.mark.parametrize("name", ["gliner", "koala", "llama", "protectai", "lunaris"])
+def test_c12_stays_available_for_encoders(name):
+    spec = read(ROOT / "configs/v4" / (name + ".json"))["baseline"]
+    assert "c12" not in contract_exclusions(spec)
+
+
+def test_decoder_plan_reports_why_c12_is_skipped():
+    assert "limited to encoders" in plan("accuknox")["rules"]["skipped"]["c12"]
+
+
+def test_explicit_c12_is_rejected_for_a_decoder():
+    spec = read(ROOT / "configs/v4/accuknox.json")["baseline"]
+    spec["execution"]["rules"] = ["c7", "c12"]
+    with pytest.raises(ValueError, match="C12 is limited to encoders"):
+        split_rules(spec)
+
+
+def loaded(model, rules):
+    native = SimpleNamespace(
+        model=model,
+        tokenizer=SimpleNamespace(pad_token_id=0),
+        metadata={},
+        compile_count=0,
+        request_batch=Mock(),
+        close=Mock(),
+    )
+    return RuleAdapter(native, read(ROOT / "configs/v4/protectai.json")["baseline"], rules)
+
+
+def tiny_classifier(kind):
+    import torch
+    import transformers
+
+    size = dict(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1)
+    size.update(num_attention_heads=2, pad_token_id=0)
+    if kind == "deberta-v2":
+        config = transformers.DebertaV2Config(**size)
+        return transformers.DebertaV2ForSequenceClassification(config)
+    if kind == "llama":
+        config = transformers.LlamaConfig(num_key_value_heads=2, **size)
+        return transformers.LlamaForSequenceClassification(config)
+    layer = torch.nn.Module()
+    for name in ("q_proj", "k_proj", "v_proj"):
+        setattr(layer, name, torch.nn.Linear(4, 4))
+    return layer
+
+
+@pytest.mark.parametrize("kind,owner", [("llama", "llama"), ("custom", "unknown network")])
+def test_loaded_decoder_or_unknown_network_never_gets_c12(kind, owner):
+    wrapped = loaded(tiny_classifier(kind).eval(), ["c12"])
+    try:
+        wrapped._install()
+        assert wrapped.ruled.applied == []
+        assert wrapped.structural_skipped["c12"] == (
+            "C12 is limited to encoders; projections belong to " + owner
+        )
+    finally:
+        wrapped.close()
+
+
+def test_loaded_encoder_keeps_c12():
+    wrapped = loaded(tiny_classifier("deberta-v2").eval(), ["c12"])
+    try:
+        wrapped._install()
+        assert wrapped.ruled.applied == ["c12"]
+        assert not wrapped.structural_skipped
+    finally:
+        wrapped.close()
 
 
 def test_noop_plan_has_only_baseline_and_rejects_reference(tmp_path):

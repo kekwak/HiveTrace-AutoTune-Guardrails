@@ -39,6 +39,32 @@ def split_rules(spec):
     return native, rules
 
 
+def projection_owners_outside_encoders(model, groups):
+    """Networks that own separate projections and are not transformers masked-LM encoders."""
+    import torch
+    from transformers import PreTrainedModel
+    from transformers.models.auto.modeling_auto import MODEL_FOR_MASKED_LM_MAPPING_NAMES
+
+    networks = {name: m for name, m in model.named_modules() if isinstance(m, PreTrainedModel)}
+    owners = set()
+    for name, m in model.named_modules():
+        if not any(
+            all(isinstance(getattr(m, n, None), torch.nn.Linear) for n in names) for names in groups
+        ):
+            continue
+        while name and name not in networks:
+            name = name.rpartition(".")[0]
+        config = getattr(networks.get(name), "config", None)
+        kind = getattr(config, "model_type", None)
+        if (
+            kind not in MODEL_FOR_MASKED_LM_MAPPING_NAMES
+            or getattr(config, "is_decoder", False)
+            or getattr(config, "is_encoder_decoder", False)
+        ):
+            owners.add(kind or "unknown network")
+    return sorted(owners)
+
+
 def rules_module():
     import importlib
 
@@ -112,6 +138,14 @@ class RuleAdapter:
             structural.remove("c12")
             self.structural_skipped["c12"] = (
                 "No compatible separate projections; may already be fused"
+            )
+        owners = (
+            projection_owners_outside_encoders(model, module.GROUPS) if "c12" in structural else []
+        )
+        if owners:
+            structural.remove("c12")
+            self.structural_skipped["c12"] = (
+                "C12 is limited to encoders; projections belong to " + ", ".join(owners)
             )
         if "c8" in structural and not any(hasattr(m, "get_rel_embedding") for m in model.modules()):
             structural.remove("c8")
