@@ -7,11 +7,13 @@ Guardrail Tuner подбирает оптимизации для guardrail-мо�
 [Протокол измерений](docs/measurement_protocol_v1.md) · [Результаты RTX 5090](results/u1_handoff/2026-12-15-v6/README.md) ·
 [Разработка](CONTRIBUTING.md)
 
-В этой ветке: [Docker и запуск на Runpod](docs/container.md) и
-[интерактивный навык Codex](.agents/skills/optimize-guardrail/SKILL.md).
-Навык помогает сверить нативный контракт, выбрать между `gt` и отдельным
-запуском vLLM и уточняет, нужен ли план, запрос, API или измерение.
-Эти изменения не входят в ранее выпущенный wheel v0.1.0.
+В этой ветке: [Docker и запуск на Runpod](docs/container.md) и два навыка
+Codex в репозитории (не входят в wheel v0.1.0):
+
+- [`$prepare-guardrail-config`](.agents/skills/prepare-guardrail-config/SKILL.md)
+  «Подготовь baseline.json для ProtectAI по пресету, только для run, без запуска».
+- [`$optimize-guardrail`](.agents/skills/optimize-guardrail/SKILL.md)
+  «Проверь совместимость с vLLM и покажи план оптимизаций gt без замера».
 
 ## Основной сценарий
 

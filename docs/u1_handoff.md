@@ -689,7 +689,11 @@ python tools/benchmark.py report --output runs/protectai-resumed
 [выбор среды](cli-guide.md#среда-новой-модели). Старый путь к venv остаётся допустим.
 В [контейнере](container.md) CLI доступен без активации venv.
 
-Для замера новой модели [навык](../.agents/skills/optimize-guardrail/SKILL.md)
+Для создания или проверки `baseline.json` без запуска используйте
+[prepare-guardrail-config](../.agents/skills/prepare-guardrail-config/SKILL.md).
+Он проверяет структуру, но не загружает модель и не строит индекс.
+
+Для замера новой модели [optimize-guardrail](../.agents/skills/optimize-guardrail/SKILL.md)
 помогает переиспользовать проверенный индекс либо подготовить новый из исходного
 корпуса в совместимом checkout. Затем создайте новый план с реальными границами
 бакетов, сеткой, `data.path` и `data.manifest_sha256`. Сверьте правила с прежним
