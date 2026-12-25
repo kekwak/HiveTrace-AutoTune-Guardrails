@@ -243,11 +243,15 @@ def validate_plan(
 def read_document(path: str | Path) -> dict[str, Any]:
     source = Path(path).expanduser()
     document = _parse_document(source.read_text(encoding="utf-8"))
-    if document.get("plan_version") == 2:
+    if (
+        document.get("plan_version") == 2
+        and document.pop("environment_lock_relative_to", None) == "plan"
+    ):
         config = document.get("config")
         lock = config.get("environment_lock") if isinstance(config, dict) else None
-        if isinstance(lock, dict) and lock.get("path") == "./environment.lock.json":
-            lock["path"] = str(source.absolute().parent / "environment.lock.json")
+        if not isinstance(lock, dict) or lock.get("path") != "./environment.lock.json":
+            raise ValueError("Invalid portable environment lock path")
+        lock["path"] = str(source.absolute().parent / "environment.lock.json")
     return document
 
 

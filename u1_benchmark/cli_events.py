@@ -31,6 +31,19 @@ PHASES = {
     "complete",
     "unknown",
 }
+# Local CLI phases are valid in stall reports, not in the worker event stream.
+STALL_PHASES = PHASES | {
+    "environment_wait",
+    "environment_check",
+    "environment_resolve",
+    "environment_download",
+    "environment_install",
+    "data",
+    "download",
+    "worker_start",
+    "request",
+    "evaluation",
+}
 ACTIONS = {
     "onnx_invalid": "Check the ONNX graph, external data and hashes; rebuild with gt plan --onnx.",
     "invalid_configuration": "Verify the configuration and input contract.",
@@ -100,12 +113,19 @@ def sanitize(record):
         return {"kind": kind, "code": "observation_unavailable"}
     if kind not in ("stage", "error"):
         return None
+    stall = kind == "error" and record.get("code") == "stall_timeout"
+    phases = STALL_PHASES if stall else PHASES
     result = {
         "kind": kind,
         "phase": record.get("phase")
-        if isinstance(record.get("phase"), str) and record["phase"] in PHASES
+        if isinstance(record.get("phase"), str) and record["phase"] in phases
         else "unknown",
     }
+    if stall:
+        for field in ("elapsed_seconds", "stall_timeout_seconds"):
+            value = record.get(field)
+            if type(value) in (int, float) and 0 <= value < float("inf"):
+                result[field] = value
     if kind == "stage":
         completed = record.get("completed")
         if type(completed) is int and 0 < completed < 2**63:
@@ -291,10 +311,13 @@ def persist(record, on_warning=None):
 class Observation:
     """Observe only the current evaluation's private event file, outside model calls."""
 
-    def __init__(self, *, quiet=False, on_stage=None, on_warning=None):
+    def __init__(self, *, quiet=False, on_stage=None, on_warning=None, stall_timeout=None):
         self.quiet = quiet
         self.on_stage = on_stage
         self.on_warning = on_warning
+        self.poll_seconds = 0.1 if on_stage else 1.0
+        if on_stage and stall_timeout is not None:
+            self.poll_seconds = min(self.poll_seconds, max(0.001, stall_timeout / 4))
         self.errors = []
         self.warning = False
         self.offset = 0
@@ -326,7 +349,7 @@ class Observation:
             if self.on_stage:
                 self.on_stage(record)
                 return
-            if self.quiet:
+            if self.quiet or "completed" in record:
                 return
             details = " ".join(
                 f"{k}={record[k]}"
@@ -371,7 +394,7 @@ class Observation:
             self.warn()
 
     def watch(self):
-        while not self.stop.wait(0.1 if self.on_stage else 1):
+        while not self.stop.wait(self.poll_seconds):
             self.drain()
 
     def __enter__(self):

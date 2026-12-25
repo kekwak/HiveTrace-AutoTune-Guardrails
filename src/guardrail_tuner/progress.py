@@ -43,8 +43,11 @@ _active: _Progress | None = None
 
 
 class StallTimeout(TimeoutError):
-    def __init__(self, phase: str, elapsed: float, limit: float) -> None:
+    def __init__(
+        self, phase: str, elapsed: float, limit: float, event: dict[str, Any] | None = None
+    ) -> None:
         self.phase = phase
+        self.event = event or {"phase": phase}
         self.elapsed = elapsed
         self.limit = limit
         super().__init__(
@@ -68,6 +71,7 @@ class _Progress:
         self.lock = threading.RLock()
         self.start = self.last = time.monotonic()
         self.phase = ""
+        self.event: dict[str, Any] | None = None
         self.count = -1
         self.reminder = 30
         self.warned = False
@@ -115,7 +119,9 @@ class _Progress:
                 prefix = "Warning: " if warning else ""
                 self.emit(f"{prefix}{self.phase}: no new progress for {age}s", warning)
 
-    def observe(self, phase: str, count: int | None, label: str) -> None:
+    def observe(
+        self, phase: str, count: int | None, label: str, event: dict[str, Any] | None = None
+    ) -> None:
         with self.lock:
             now = time.monotonic()
             if self.phase and phase and self.limit is not None and now - self.last >= self.limit:
@@ -125,6 +131,7 @@ class _Progress:
             if not changed and (count is None or count <= self.count):
                 return
             self.phase = phase
+            self.event = event
             self.last = now
             self.count = count if count is not None else -1
             self.warned = False
@@ -170,7 +177,7 @@ def evaluation_event(record: dict[str, Any]) -> None:
     phase = str(record["phase"])
     label = f"{phase} {detail}".rstrip()
     if phase != "unknown" and "operation" not in record:
-        current.observe(label, record.get("completed"), "guardrail-tuner: " + label)
+        current.observe(label, record.get("completed"), "guardrail-tuner: " + label, record)
 
 
 def hub_options(download: Any) -> dict[str, Any]:
@@ -230,7 +237,7 @@ def check_stall() -> None:
         with current.lock:
             age = time.monotonic() - current.last
             if current.phase and age >= current.limit:
-                raise StallTimeout(current.phase, age, current.limit)
+                raise StallTimeout(current.phase, age, current.limit, current.event)
 
 
 @contextmanager

@@ -436,7 +436,10 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             # A timeout during validation must never recover another run's evidence.
             fresh_output = not Path(args.output).expanduser().resolve().exists()
             with module("cli_events").Observation(
-                quiet=args.quiet, on_stage=progress.evaluation_event, on_warning=progress.diagnostic
+                quiet=args.quiet,
+                on_stage=progress.evaluation_event,
+                on_warning=progress.diagnostic,
+                stall_timeout=args.stall_timeout,
             ) as observation:
                 result = (
                     evaluate(plan, args.output, args.baseline_ref, setup=True)
@@ -572,6 +575,17 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     and not isinstance(exc, progress.StallTimeout)
                     else events.error_record(exc, phase=diagnostic_phase)
                 )
+                if isinstance(exc, progress.StallTimeout):
+                    # Keep the worker's structured cell fields, not the rendered log label.
+                    diagnostic = events.sanitize(
+                        {
+                            **exc.event,
+                            **diagnostic,
+                            "phase": exc.event["phase"],
+                            "elapsed_seconds": exc.elapsed,
+                            "stall_timeout_seconds": exc.limit,
+                        }
+                    )
                 path = events.persist(diagnostic, progress.diagnostic)
             except (OSError, ValueError, ImportError):
                 diagnostic = {
@@ -606,7 +620,6 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 hint = _launch_info(args, {}, interrupted=True)
             if isinstance(exc, progress.StallTimeout):
                 action = str(exc)
-                diagnostic["phase"] = exc.phase
                 hint.update(elapsed_seconds=exc.elapsed, stall_timeout_seconds=exc.limit)
             elif isinstance(exc, ModelEnvironmentError):
                 action = exc.action

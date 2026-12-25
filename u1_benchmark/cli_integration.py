@@ -403,6 +403,7 @@ def _launch_document(document, private):
         raise ValueError("Resolved environment lock changed before evaluation")
     config["environment"] = {"profile": profile}
     lock["path"] = "./environment.lock.json"
+    saved["environment_lock_relative_to"] = "plan"
     return saved
 
 

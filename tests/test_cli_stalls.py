@@ -7,7 +7,10 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from test_u1_cli_integration import plan
@@ -21,6 +24,82 @@ from u1_benchmark import cli_events
 def test_invalid_limits(bad):
     with pytest.raises(ValueError):
         progress.seconds(bad)
+
+
+@pytest.mark.parametrize("failure,expected", [(None, [1, 2, 3]), (2, [1])])
+def test_native_quality_progress_only_for_saved_batches(tmp_path, failure, expected):
+    from test_u1_quality_batches import (
+        CFG,
+        OutOfMemoryError,
+        PassthroughPrecision,
+        QualityAdapter,
+        quality_rows,
+    )
+
+    from u1_benchmark import v4_worker
+
+    rows, guard = quality_rows(7), PassthroughPrecision()
+    adapter = QualityAdapter(rows, guard)
+    adapter.fail_batch = failure
+    events = []
+    outcome = pytest.raises(OutOfMemoryError) if failure else nullcontext()
+    with cli_events.Observation(on_stage=events.append), outcome:
+        v4_worker.quality(
+            adapter, rows, {**CFG, "quality_batch_size": 3}, guard, {}, tmp_path, lambda: None
+        )
+    assert [e["completed"] for e in events if "completed" in e] == expected
+    assert "PRIVATE" not in json.dumps(events)
+
+
+@pytest.mark.parametrize("limit,seconds", [(10, 2), (0.5, 0.125)])
+def test_speed_batch_progress_resets_stall_outside_timer(monkeypatch, limit, seconds):
+    from u1_benchmark import v4_worker
+
+    now = 0.0
+    clock = SimpleNamespace(
+        monotonic=lambda: now, time=lambda: now, perf_counter_ns=lambda: int(now * 1e9)
+    )
+    monkeypatch.setattr(progress, "time", clock)
+    monkeypatch.setattr(v4_worker, "time", clock)
+    monkeypatch.setenv("U1_CLI_PROGRESS", "1")
+    observation = cli_events.Observation(on_stage=progress.evaluation_event, stall_timeout=limit)
+    counts = {"warmup": [], "latency": []}
+
+    def receive(record):
+        nonlocal now
+        if "completed" in record:
+            counts[record["phase"]].append(record["completed"])
+            now += 0.03125  # Event delivery must not add time to the measured batch.
+        observation.receive(record)
+
+    monkeypatch.setattr(cli_events, "_append", receive)
+
+    def request(group):
+        nonlocal now
+        now += seconds
+        progress.check_stall()
+        return [{"label": "safe"} for _ in group]
+
+    rows = [{"id": "a", "text": "demo", "index": {"input_sha256": "0" * 64, "total_tokens": 1}}]
+    plans = v4_worker.smoke_plans(rows, 1) * 2
+    adapter = SimpleNamespace(prepare_batch_backend=Mock(), request_batch=request, compile_count=0)
+    guard = SimpleNamespace(call=lambda fn, *args: fn(*args))
+    result = {}
+    with progress.session(limit, True):
+        v4_worker.latency(
+            adapter, rows, {"batches": plans}, guard, result, Mock(), Mock(), progress.check_stall
+        )
+        assert counts["warmup"] == list(range(1, 21))
+        assert counts["latency"] == list(range(1, 7))
+        assert [row["latency_ms"] for row in result["rows"]] == [seconds * 1000] * 6
+        now += limit
+        with pytest.raises(progress.StallTimeout, match="latency"):
+            progress.check_stall()
+
+
+def test_observer_polls_before_short_deadline():
+    observer = cli_events.Observation(on_stage=progress.evaluation_event, stall_timeout=0.05)
+    assert 0 < observer.poll_seconds < 0.05
 
 
 def test_no_false_progress(monkeypatch, capsys):
@@ -94,11 +173,74 @@ def test_parent_io_stall(monkeypatch, tmp_path, capsys, flags):
     failure = json.loads(streams.out)
     assert failure["code"] == "stall_timeout" and failure["phase"] == "data"
     assert failure["stall_timeout_seconds"] == 0.25 and failure["elapsed_seconds"] >= 0.25
+    stored = json.loads(Path(failure["diagnostic_path"]).read_text())
+    for field in ("code", "phase", "elapsed_seconds", "stall_timeout_seconds"):
+        assert stored[field] == failure[field]
     assert "--stall-timeout" in streams.err and "Checking configuration" not in streams.err
     if flags:
         assert json.loads((dest / "quality/status.json").read_text())["status"] == "incomplete"
     if flags == ["--quality"]:
         assert failure["speed"]["complete"] and (dest / "report.json").exists()
+
+
+def test_worker_stall_persists_stage_and_cell(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    clock = [0]
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def stalled(*args):
+        progress.evaluation_event(
+            {
+                "kind": "stage",
+                "phase": "latency",
+                "variant": "candidate",
+                "bucket": "B2",
+                "batch_size": 4,
+                "completed": 1,
+            }
+        )
+        clock[0] = 11
+        progress.check_stall()
+
+    monkeypatch.setattr(bridge, "evaluate", stalled)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gt",
+            "eval",
+            "--config",
+            "plan.json",
+            "--output",
+            str(tmp_path / "run"),
+            "--stall-timeout",
+            "10",
+        ],
+    )
+    with pytest.raises(SystemExit) as err:
+        cli.main()
+    assert err.value.code == 1
+    failure = json.loads(capsys.readouterr().out)
+    stored = json.loads(Path(failure["diagnostic_path"]).read_text())
+    assert stored["phase"] == failure["phase"] == "latency"
+    assert stored["variant"] == "candidate" and stored["bucket"] == "B2"
+    assert stored["batch_size"] == 4
+    assert stored["elapsed_seconds"] == failure["elapsed_seconds"] == 11
+    assert stored["stall_timeout_seconds"] == failure["stall_timeout_seconds"] == 10
+
+
+def test_stall_diagnostic_rejects_arbitrary_content():
+    record = cli_events.sanitize(
+        {
+            "kind": "error",
+            "code": "stall_timeout",
+            "phase": "PRIVATE",
+            "elapsed_seconds": float("nan"),
+            "stall_timeout_seconds": "PRIVATE",
+        }
+    )
+    assert record["phase"] == "unknown"
+    assert "elapsed_seconds" not in record and "stall_timeout_seconds" not in record
 
 
 def test_stdin_is_not_an_active_worker(monkeypatch, tmp_path, capsys):

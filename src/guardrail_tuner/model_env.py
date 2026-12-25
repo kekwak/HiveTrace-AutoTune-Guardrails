@@ -195,7 +195,7 @@ def _run(command, root, timeout=None):
         ) from None
 
 
-def _verify(directory, checksum, root, selected, origin, *, builtin=False):
+def _verify(directory, checksum, root, selected, origin, *, builtin=False, legacy=False):
     stage("environment_check")
     for item in (directory, directory / "venv", directory / "venv/bin", directory / "setup"):
         _safe(item, builtin=builtin)
@@ -213,15 +213,27 @@ def _verify(directory, checksum, root, selected, origin, *, builtin=False):
     state = _read(status)
     if "runtime" in state and str(executable) != state["runtime"]["base"]:
         raise EnvironmentError("Environment interpreter path differs from installed runtime")
+    legacy_receipt = (
+        legacy
+        and origin == "bundled"
+        and _read(saved).get("format_version") == 1
+        and state.get("status") == "passed"
+        and state.get("profile") == selected
+        and state.get("cuda_primitive_passed") is True
+    )
     if (
-        state.get("status") != "installed"
-        or state.get("inventory_verified") is not True
-        or (state.get("lock_sha256") != checksum)
-    ):
+        not legacy_receipt
+        and (state.get("status") != "installed" or state.get("inventory_verified") is not True)
+    ) or state.get("lock_sha256") != checksum:
         raise EnvironmentError(
             "Environment setup is incomplete; existing environments are never repaired"
         )
-    if _read(profile) != {"profile": selected, "custom_lock": origin == "custom"}:
+    expected_profile = (
+        {"profile": selected}
+        if legacy_receipt
+        else {"profile": selected, "custom_lock": origin == "custom"}
+    )
+    if _read(profile) != expected_profile:
         raise EnvironmentError("Installed profile does not match the requested lock")
     _run(
         [
@@ -479,7 +491,15 @@ def _ensure(directory, lock, checksum, selected, origin, root, *, setup, builtin
                 _safe(marker, file=True, builtin=builtin)
                 if _read(marker) != identity:
                     raise EnvironmentError("Environment path or lock differs; use a fresh path")
-            _verify(directory, checksum, root, selected, origin, builtin=builtin)
+            _verify(
+                directory,
+                checksum,
+                root,
+                selected,
+                origin,
+                builtin=builtin,
+                legacy=legacy and not os.path.lexists(marker),
+            )
             return
         if not setup:
             _missing()
@@ -556,6 +576,8 @@ def _resolve_environment(config: dict, *, setup: bool = False) -> dict:
         selected = "team-rtx"
     elif cached and declared:
         selected = data["profile"]
+        if cached[2] and selected == "custom":
+            raise EnvironmentError("A custom lock requires an explicit environment path")
     elif cached or value in _PROFILES:
         trusted = _trusted_profile(result, root)
         if cached and not trusted:
@@ -580,7 +602,15 @@ def _resolve_environment(config: dict, *, setup: bool = False) -> dict:
         return result
 
     api = module("env_lock")
-    base = root / "env" / (api.PROFILES[selected] + ".lock.json") if managed else None
+    # Trust the lock without turning an explicit destination into a managed path.
+    if not managed and declared and data.get("format_version") == 1:
+        trusted = _trusted_profile(result, root)
+        if not trusted:
+            raise EnvironmentError("Legacy lock differs from the trusted preset")
+        selected = trusted[0]
+    base = (
+        root / "env" / (api.PROFILES[selected] + ".lock.json") if selected in api.PROFILES else None
+    )
     origin = "bundled"
     delta = portable and value.get("packages")
     if declared:

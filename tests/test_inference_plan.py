@@ -101,6 +101,21 @@ def test_empty_proposal_is_baseline_only():
         bridge.execution(doc, "candidate")
 
 
+def test_ordinary_plan_keeps_lock_relative_to_cwd(tmp_path, monkeypatch):
+    from u1_benchmark.core import sha
+
+    monkeypatch.chdir(tmp_path)
+    lock = tmp_path / "environment.lock.json"
+    lock.write_text('{"fixture":true}')
+    cfg = minimal()
+    cfg["environment_lock"] = {"path": "./environment.lock.json", "sha256": sha(lock)}
+    plan = tmp_path / "plans" / "plan.json"
+    plan.parent.mkdir()
+    bridge.write_document(plan, bridge.make_plan(cfg, {"rule_features": {}}))
+    saved = bridge.execution(bridge.read_document(plan), "baseline")
+    assert saved["environment_lock"] == cfg["environment_lock"]
+
+
 def test_evaluated_plan_survives_cache_removal(tmp_path):
     from u1_benchmark.cli_integration import _launch_document
     from u1_benchmark.core import sha
