@@ -59,12 +59,28 @@ def check(repository, name, tag, state, pushed=None):
     base = f"/{scope}/{owner['login']}/packages"
     path = f"{base}/container/{name}"
     new = state == "confirmed-free"
+    personal = owner["type"] == "User"
+    require(
+        not (personal and state.startswith("private:")),
+        "Personal private package identity cannot be verified; publication blocked",
+    )
+    if personal and new:
+        require(
+            os.environ.get("GITHUB_RUN_ATTEMPT") == "1",
+            "Personal first publication requires GITHUB_RUN_ATTEMPT == 1; reconcile GHCR manually",
+        )
+        require(
+            not pushed, "Personal first publication requires authenticated registry verification"
+        )
     package = get(path, allow_missing=new and not pushed)
     if new and not pushed:
         # A 404 alone cannot distinguish a hidden package from an unused name.
         # Require the owner's SHA-specific approval AND a consistent visible listing.
         require(package is None, "Expected an unused package name")
-        for row in pages(base + "?package_type=container"):
+        listing = base + "?package_type=container"
+        if personal:
+            listing += "&visibility=public"
+        for row in pages(listing):
             require(row["name"].lower() != name, "Conflict in package listing")
         return
 
@@ -142,15 +158,43 @@ def publish(repository, name, tag, state, target):
             flush=True,
         )
         output = docker("push", target)
-    digests = re.findall(r"\bdigest:\s+(sha256:[a-f0-9]{64})\b", output)
-    require(len(digests) == 1, "Ambiguous push result; inspect the tag manually")
-    digest = digests[0]
-    receipt = f"{target} ({env['GITHUB_SHA']}): {target.split(':')[0]}@{digest}"
-    print(receipt, flush=True)
-    with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-        print(f"Push receipt: {receipt}\n", file=summary, flush=True)
-        check(repository, name, tag, state, pushed=digest)
-        print("Verified package, visibility and tag digest in GHCR.", file=summary)
+        digests = re.findall(r"\bdigest:\s+(sha256:[a-f0-9]{64})\b", output)
+        require(len(digests) == 1, "Ambiguous push result; inspect the tag manually")
+        digest = digests[0]
+        receipt = f"{target} ({env['GITHUB_SHA']}): {target.split(':')[0]}@{digest}"
+        print(receipt, flush=True)
+        with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+            print(f"Push receipt: {receipt}\n", file=summary, flush=True)
+            print(
+                "Owner must reconcile GHCR, including after failure, and manually invalidate "
+                "this approval after the receipt. No automatic retry or new release/tag "
+                "with stale approval.",
+                file=summary,
+                flush=True,
+            )
+            if repository["owner"]["type"] == "User" and state == "confirmed-free":
+                print(
+                    "Pending owner manual metadata check before making the package public: "
+                    "owner, package identity, repository link, visibility and all versions/tags. "
+                    "Registry digest verification does not verify package metadata.",
+                    file=summary,
+                    flush=True,
+                )
+                remote = docker("buildx", "imagetools", "inspect", target)
+                # Only the unindented top-level digest, never a platform manifest digest.
+                lines = re.findall(r"^Digest:.*$", remote, re.MULTILINE)
+                require(
+                    len(lines) == 1
+                    and re.fullmatch(r"Digest:[ \t]*" + re.escape(digest) + r"[ \t]*", lines[0]),
+                    "Ambiguous remote tag or digest mismatch; reconcile GHCR manually",
+                )
+                print(
+                    "Remote tag digest matches push receipt; metadata check remains pending.",
+                    file=summary,
+                )
+            else:
+                check(repository, name, tag, state, pushed=digest)
+                print("Verified package, visibility and tag digest in GHCR.", file=summary)
 
 
 def main():

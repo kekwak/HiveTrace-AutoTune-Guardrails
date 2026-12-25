@@ -39,12 +39,12 @@ def registry(monkeypatch, package=PACKAGE, rows=(VERSION,)):
 
 
 @pytest.mark.parametrize("message", ["Not Found", "Package not found.", "Unexpected response"])
-def test_personal_first_release_needs_listing_and_post_push_read(monkeypatch, message):
+def test_personal_first_release_needs_public_conflict_checks(monkeypatch, message):
     owner = dict(REPO["owner"], type="User")
     repo = dict(REPO, owner=owner)
     path = "/users/Team/packages"
     package = path + "/container/tuner"
-    listing = path + "?package_type=container&per_page=100&page=1"
+    listing = path + "?package_type=container&visibility=public&per_page=100&page=1"
     responses = {package: (404, {"message": message}), listing: (200, [])}
     calls = []
 
@@ -64,6 +64,7 @@ def test_personal_first_release_needs_listing_and_post_push_read(monkeypatch, me
             pass
 
     monkeypatch.setenv("GH_TOKEN", "test")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setattr(release.http.client, "HTTPSConnection", lambda *a, **kw: Connection())
     if message == "Unexpected response":
         with pytest.raises(SystemExit, match="Ambiguous 404"):
@@ -74,14 +75,121 @@ def test_personal_first_release_needs_listing_and_post_push_read(monkeypatch, me
     responses[listing] = (403, {})
     with pytest.raises(SystemExit, match="403"):
         release.check(repo, "tuner", TAG, "confirmed-free")
-    with pytest.raises(SystemExit, match="404"):
+    with pytest.raises(SystemExit, match="authenticated registry"):
         release.check(repo, "tuner", TAG, "confirmed-free", pushed=DIGEST)
-    responses[package] = (200, dict(PACKAGE, owner=owner))
-    responses[package + "/versions?per_page=100&page=1"] = (
-        200,
-        [dict(VERSION, metadata={"container": {"tags": [TAG]}})],
+    responses[listing] = (200, [PACKAGE])
+    with pytest.raises(SystemExit, match="Conflict"):
+        release.check(repo, "tuner", TAG, "confirmed-free")
+    responses[package] = (200, dict(PACKAGE, owner=owner, visibility="public"))
+    with pytest.raises(SystemExit, match="unused"):
+        release.check(repo, "tuner", TAG, "confirmed-free")
+
+
+@pytest.mark.parametrize("attempt", [None, "", "0", "2", "01"])
+def test_personal_first_release_blocks_retries_before_any_remote_check(monkeypatch, attempt):
+    repo = dict(REPO, owner=dict(REPO["owner"], type="User"))
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
+    if attempt is not None:
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", attempt)
+    monkeypatch.setattr(release, "get", lambda *a, **kw: pytest.fail("Unexpected API call"))
+    with pytest.raises(SystemExit, match="GITHUB_RUN_ATTEMPT == 1"):
+        release.check(repo, "tuner", TAG, "confirmed-free")
+
+
+def test_personal_private_identity_blocked_without_trusting_api(monkeypatch):
+    repo = dict(REPO, owner=dict(REPO["owner"], type="User"))
+    monkeypatch.setattr(release, "get", lambda *a, **kw: pytest.fail("Unexpected API call"))
+    with pytest.raises(SystemExit, match="identity cannot be verified"):
+        release.check(repo, "tuner", TAG, "private:3")
+
+
+def test_personal_public_keeps_rest_verification(monkeypatch):
+    owner = dict(REPO["owner"], type="User")
+    registry(monkeypatch, dict(PACKAGE, owner=owner, visibility="public"))
+    release.check(dict(REPO, owner=owner), "tuner", TAG, "public:3:" + DIGEST)
+
+
+@pytest.mark.parametrize(
+    "remote",
+    [
+        f"Name: {TARGET}\nDigest: {DIGEST}\n",
+        f"Digest: {DIGEST}\nManifests:\n  Digest: {IMAGE_ID}\n",
+        f"Digest: {IMAGE_ID}\n  Digest: {DIGEST}\n",
+        f"Digest: {DIGEST}\nDigest: {DIGEST}\n",
+        f"  Digest: {DIGEST}\n",
+        "Digest: invalid\n",
+        "",
+        None,
+    ],
+)
+def test_personal_remote_digest_and_receipt(monkeypatch, tmp_path, remote):
+    repo = dict(REPO, owner=dict(REPO["owner"], type="User"))
+    summary = tmp_path / "summary"
+    monkeypatch.setattr(
+        release.os,
+        "environ",
+        {
+            "CHECKED_IMAGE_ID": IMAGE_ID,
+            "GITHUB_EVENT_NAME": "release",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_ACTOR": "test-actor",
+            "GH_TOKEN": "test-stdin-only",
+            "GITHUB_SHA": "f" * 40,
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
     )
-    release.check(repo, "tuner", TAG, "confirmed-free", pushed=DIGEST)
+    checks = []
+    configs = set()
+    commands = []
+
+    def get(path, **kw):
+        checks.append(path)
+        assert kw == {"allow_missing": True}
+        return None
+
+    def pages(path):
+        checks.append(path)
+        assert path == "/users/Team/packages?package_type=container&visibility=public"
+        return []
+
+    def docker(cmd, *, env, input, **kw):
+        assert "GH_TOKEN" not in env and "test-stdin-only" not in str(cmd)
+        config = Path(env["DOCKER_CONFIG"])
+        assert config.is_dir()
+        configs.add(config)
+        commands.append(cmd[1])
+        assert input == ("test-stdin-only\n" if cmd[1] == "login" else None)
+        output = ""
+        if cmd[1] == "image":
+            output = IMAGE_ID
+        if cmd[1] == "push":
+            output = f"{TAG}: digest: {DIGEST} size: 1234\n"
+        if cmd[1] == "buildx":
+            assert cmd == ["docker", "buildx", "imagetools", "inspect", TARGET]
+            assert "Push receipt" in summary.read_text()
+            if remote is None:
+                raise subprocess.CalledProcessError(1, cmd)
+            output = remote
+        return subprocess.CompletedProcess(cmd, 0, stdout=output)
+
+    monkeypatch.setattr(release, "get", get)
+    monkeypatch.setattr(release, "pages", pages)
+    monkeypatch.setattr(release.subprocess, "run", docker)
+    success = remote is not None and remote.startswith(("Name:", f"Digest: {DIGEST}\nManifests:"))
+    if success:
+        release.publish(repo, "tuner", TAG, "confirmed-free", TARGET)
+    else:
+        with pytest.raises(subprocess.CalledProcessError if remote is None else SystemExit):
+            release.publish(repo, "tuner", TAG, "confirmed-free", TARGET)
+    assert commands == ["tag", "login", "image", "push", "buildx"]
+    assert len(checks) == 2 and len(configs) == 1
+    assert all(not path.exists() for path in configs)
+    text = summary.read_text()
+    assert all(
+        value in text for value in (TARGET, DIGEST, "Pending owner manual metadata", "invalidate")
+    )
+    assert "Verified" not in text
+    assert ("matches push receipt" in text) == success
 
 
 def test_free_name_needs_specific_approval(monkeypatch, tmp_path, capsys):
