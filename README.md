@@ -7,8 +7,11 @@ Guardrail Tuner подбирает оптимизации для guardrail-мо�
 [Протокол измерений](docs/measurement_protocol_v1.md) · [Результаты RTX 5090](results/u1_handoff/2026-12-15-v6/README.md) ·
 [Разработка](CONTRIBUTING.md)
 
-В этой ветке: [Docker и запуск на Runpod](docs/container.md) и два навыка
-Codex в репозитории (не входят в wheel v0.1.0):
+[Что изменилось в v0.2.0](docs/releases/v0.2.0.md) ·
+[Docker и запуск на Runpod](docs/container.md) ·
+[Опубликованные сборки](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/releases)
+
+Два навыка Codex доступны из клона репозитория и не входят в wheel:
 
 - [`$prepare-guardrail-config`](.agents/skills/prepare-guardrail-config/SKILL.md)
   «Подготовь baseline.json для ProtectAI по пресету, только для run, без запуска».
@@ -19,11 +22,11 @@ Codex в репозитории (не входят в wheel v0.1.0):
 
 После [установки wheel](docs/cli-guide.md#установка) доступны две равнозначные команды:
 `gt` и `guardrail-tuner`. Для HTTP API установите пакет с extra `serve`.
-Для [сравнения с готовым ONNX](docs/cli-guide.md#сравнение-с-готовым-onnx) в сборке из текущих исходников
+Для [сравнения с готовым ONNX](docs/cli-guide.md#сравнение-с-готовым-onnx) в v0.2.0
 установите extra `onnx` и передайте `gt plan --config baseline.json --onnx model.onnx --output plan.json`.
 В этом режиме CLI не подбирает правила и не рекомендует автоматически переходить на внешний граф.
 Клон репозитория не нужен. Для разработки из клона выполните
-`uv sync --locked --extra serve --extra quality` и активируйте `.venv`.
+`uv sync --locked --extra serve --extra quality --extra onnx` и активируйте `.venv`.
 
 **1. Получить план.** CLI (Python 3.10+) читает метаданные без весов и GPU.
 Для модели из [16 пресетов](docs/standard_data.md) укажите точный Hugging Face ID:
