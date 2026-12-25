@@ -2,6 +2,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 from contextlib import contextmanager
@@ -18,6 +19,24 @@ def child_environment():
     return env
 
 
+def watch_parent():
+    """Stop this worker and its helpers if the owning process disappears."""
+    expected = os.environ.pop("U1_OWNER_PID", None)
+    if expected is None or os.name != "posix":
+        return
+    owner = int(expected)
+    worker = os.getpid()
+    if os.getsid(0) != worker:
+        raise RuntimeError("Parent monitoring requires an isolated worker session")
+
+    def guard():
+        while os.getppid() == owner:
+            time.sleep(0.5)
+        os.killpg(worker, signal.SIGKILL)
+
+    threading.Thread(target=guard, daemon=True, name="u1-owner").start()
+
+
 def invoke(args, log, timeout):
     log = Path(log)
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -31,6 +50,8 @@ def invoke(args, log, timeout):
         env = child_environment()
         if staging:
             env["GT_ONNX_STAGING"] = staging.name
+        if staging or "_runtime_v4" in args:
+            env["U1_OWNER_PID"] = str(os.getpid())
         with log.open("w") as stream:
             proc = subprocess.Popen([str(a) for a in args], cwd=ROOT, env=env,
                                     stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)

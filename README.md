@@ -7,6 +7,14 @@ Guardrail Tuner подбирает оптимизации для guardrail-мо�
 [Протокол измерений](docs/measurement_protocol_v1.md) · [Результаты RTX 5090](results/u1_handoff/2026-12-15-v6/README.md) ·
 [Разработка](CONTRIBUTING.md)
 
+В этой ветке: [Docker и запуск на Runpod](docs/container.md) и два навыка
+Codex в репозитории (не входят в wheel v0.1.0):
+
+- [`$prepare-guardrail-config`](.agents/skills/prepare-guardrail-config/SKILL.md)
+  «Подготовь baseline.json для ProtectAI по пресету, только для run, без запуска».
+- [`$optimize-guardrail`](.agents/skills/optimize-guardrail/SKILL.md)
+  «Проверь совместимость с vLLM и покажи план оптимизаций gt без замера».
+
 ## Основной сценарий
 
 После [установки wheel](docs/cli-guide.md#установка) доступны две равнозначные команды:
@@ -27,6 +35,12 @@ gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
 `plan.json` содержит исполняемый план. Вывод терминала показывает предложенные
 правила, но не доказывает ускорение. Для [своей модели](docs/u1_handoff.md#своя-модель-и-нестандартный-runtime)
 используйте `gt inspect` и `gt plan --config baseline.json --output plan.json`.
+
+Для одного запроса или API можно пропустить измерение: `plan`, `run` и `serve`
+работают [без скоростного корпуса](docs/cli-guide.md#запуск-без-датасета).
+Например, `gt run --config plan.json --variant baseline --text "Hello" --setup-env`.
+Этапы запуска видны в stderr. Если нужен предел ожидания без новых событий,
+задайте `--stall-timeout` в секундах; по умолчанию CLI только предупреждает.
 
 **2. Измерить эффект.** Для штатных моделей нужны Linux x86_64, Python 3.13
 и совместимая GPU. `--setup-env` разрешает создать отдельную модельную среду

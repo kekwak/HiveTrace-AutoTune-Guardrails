@@ -16,8 +16,9 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from typing import Any, TextIO
 
+from . import progress
 from .chat_api import MAX_INPUTS, APIError, ChatAPI, InputRejected, invalid_request
-from .jsonl_process import OperationDiagnostics, WorkerDeadlineExceeded
+from .jsonl_process import OperationDiagnostics, WorkerDeadlineExceeded, check_worker_stall
 from .serve_process import WorkerControl
 
 MAX_BODY_BYTES = 1_000_000
@@ -162,6 +163,9 @@ def _server_logging() -> Iterator[_DiagnosticWriter]:
 
     handler = Handler()
     handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    session = progress._active
+    if session and session.quiet:
+        handler.setLevel(logging.WARNING)
     previous = {}
     try:
         # Config(access_log=False) also mutates uvicorn.access with log_config=None.
@@ -183,9 +187,78 @@ def _server_logging() -> Iterator[_DiagnosticWriter]:
 class _ServeOperation(OperationDiagnostics):
     worker_operation: int | None = None
 
+    def __init__(self, operation: int = 0) -> None:
+        super().__init__(operation)
+        # The shared clock belongs exclusively to the single active worker.
+        self.session = progress._active
+        self.limit = self.session.limit if self.session else None
+
+    def stalled(self, deadline: float) -> bool:
+        return (
+            self.worker_operation is None
+            and self.limit is not None
+            and self.observed + self.limit < deadline
+            and time.monotonic() >= self.observed + self.limit
+        )
+
+    async def wait_http(self, future: asyncio.Future[Any], deadline: float) -> bool:
+        reminder = 30
+        warned = False
+        observed = self.observed
+        while True:
+            now = time.monotonic()
+            if now >= deadline or self.stalled(deadline):
+                return False
+            if future.done():
+                return True
+            until = deadline
+            if self.worker_operation is None and self.session is not None:
+                if self.limit is not None:
+                    until = min(until, self.observed + self.limit)
+                if self.observed != observed:
+                    observed, reminder, warned = self.observed, 30, False
+                age = int(now - observed)
+                if age >= reminder:
+                    warning = age >= 120 and not warned
+                    prefix = "Warning: " if warning else ""
+                    message = f"{prefix}HTTP {self.operation} {self.phase}: no progress for {age}s"
+                    self.session.emit(message, warning=warning)
+                    warned |= warning
+                    reminder = age + 30
+                until = min(until, observed + reminder)
+            await asyncio.wait([future], timeout=until - now)
+
     def dispatch(self, control: WorkerControl, phase: str) -> None:
         self.worker_operation = control.runner.operation + 1 if control.runner is not None else 1
         self.stage(phase)
+
+
+async def _supervise(control: WorkerControl, fn: Callable[[], Any], deadline: float) -> Any:
+    """Cover the entire call, including time before the JSONL runner is attached."""
+    if progress.remaining_stall() is None:
+        return await control.call(fn, deadline)
+    task = asyncio.create_task(control.call(fn, deadline))
+    try:
+        while not task.done():
+            check_worker_stall(deadline)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WorkerDeadlineExceeded
+            stall = progress.remaining_stall()
+            if stall is not None:
+                remaining = min(remaining, stall)
+            await asyncio.wait([task], timeout=remaining)
+        check_worker_stall(deadline)
+        if time.monotonic() >= deadline:
+            raise WorkerDeadlineExceeded
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        elif not task.cancelled():
+            task.exception()
 
 
 def _valid_messages(value: Any) -> bool:
@@ -273,8 +346,25 @@ def create_app(
     operation = 0
     diagnostic_writer: _DiagnosticWriter | None = None
 
-    def report_timeout(scope: str, diagnostic: _ServeOperation) -> None:
+    def report_timeout(
+        scope: str, diagnostic: _ServeOperation, stall: progress.StallTimeout | None = None
+    ) -> None:
         record = {"kind": "timeout", "scope": scope, **diagnostic.snapshot()}
+        if stall is not None:
+            record.update(
+                code="stall_timeout",
+                last_stage=stall.phase,
+                stalled_seconds=stall.elapsed,
+                limit_seconds=stall.limit,
+                action="Check the last stage or increase --stall-timeout for long operations.",
+            )
+        else:
+            record["limit_seconds"] = {
+                "startup": load_timeout,
+                "worker": inference_timeout,
+                "http": timeout,
+            }[scope]
+            record["action"] = "Check the last stage and the deadline for this operation."
         if diagnostic.worker_operation is not None:
             control = app.state.control
             runner = control.runner if control is not None else None
@@ -323,6 +413,8 @@ def create_app(
                 return
             stop_by = time.monotonic() + SHUTDOWN_GRACE
             drain()
+            if control.runner is not None:
+                control.runner.diagnostics.finish()
             cleanup = control.stop(runtime)
 
         def rule_report() -> Any:
@@ -341,6 +433,10 @@ def create_app(
             nonlocal runtime
             runtime = load(control)
             if warmup_text is not None:
+                if stopping or app.state.exit_requested or time.monotonic() >= control.deadline:
+                    raise WorkerDeadlineExceeded
+                progress.check_stall()
+                progress.stage("warmup")
                 startup_diagnostic.dispatch(control, "warmup")
                 runtime.predict([warmup_text])
             return rule_report()
@@ -360,7 +456,7 @@ def create_app(
                 if future.done():
                     continue
                 start = time.monotonic()
-                if start >= deadline:
+                if start >= deadline or diagnostic.stalled(deadline):
                     future.set_result((504, {"error": "Request deadline exceeded"}))
                     continue
                 if not ready or app.state.exit_requested:
@@ -370,6 +466,7 @@ def create_app(
                 model_deadline = start + inference_timeout
                 app.state.active = (future, min(deadline, model_deadline))
                 diagnostic.dispatch(control, "worker")
+                progress.stage("request")
                 try:
 
                     def predict() -> tuple[dict[str, Any], Any]:
@@ -379,20 +476,25 @@ def create_app(
                         payload = api.completion(outputs) if api else {"outputs": outputs}
                         return payload, rule_report()
 
-                    payload, rules = await control.call(predict, model_deadline)
+                    payload, rules = await _supervise(control, predict, model_deadline)
                     result = (200, payload)
                 except InputRejected as error:
                     result = (
                         error.status,
                         error.body if api else {"error": "Invalid inference request"},
                     )
-                except WorkerDeadlineExceeded:
-                    report_timeout("worker", diagnostic)
+                except (WorkerDeadlineExceeded, progress.StallTimeout) as error:
+                    stall = error if isinstance(error, progress.StallTimeout) else None
+                    report_timeout("worker", diagnostic, stall)
                     failed = True
                     if not future.done():
                         future.set_result((504, {"error": "Inference deadline exceeded"}))
                     # A cancelled/expired HTTP future does not cancel model supervision.
-                    app.state.failure = "Inference deadline exceeded"
+                    app.state.failure = (
+                        f"Inference stall_timeout: {stall}"
+                        if stall
+                        else "Inference deadline exceeded"
+                    )
                     try:
                         stop()
                     finally:
@@ -403,6 +505,7 @@ def create_app(
                     stop()
                     result = (500, {"error": "Inference failed"})
                 finally:
+                    progress.idle()
                     app.state.active = None
                     inference_seconds += time.monotonic() - start
                     timed_count += 1
@@ -411,7 +514,10 @@ def create_app(
 
         worker = None
         try:
-            startup = asyncio.create_task(control.call(initialize, time.monotonic() + load_timeout))
+            progress.stage("worker_start")
+            startup = asyncio.create_task(
+                _supervise(control, initialize, time.monotonic() + load_timeout)
+            )
             app.state.startup = startup
             try:
                 if app.state.exit_requested:
@@ -421,15 +527,22 @@ def create_app(
                 if not app.state.exit_requested:
                     raise
                 raise RuntimeError("Model startup interrupted by shutdown") from None
-            except WorkerDeadlineExceeded:
-                report_timeout("startup", startup_diagnostic)
-                app.state.failure = "Model startup deadline exceeded"
+            except (WorkerDeadlineExceeded, progress.StallTimeout) as error:
+                stall = error if isinstance(error, progress.StallTimeout) else None
+                report_timeout("startup", startup_diagnostic, stall)
+                app.state.failure = (
+                    f"Model startup stall_timeout: {stall}"
+                    if stall
+                    else "Model startup deadline exceeded"
+                )
                 raise RuntimeError(app.state.failure) from None
             except Exception:
                 app.state.failure = "Inference runtime failed to initialize"
                 raise RuntimeError(app.state.failure) from None
             finally:
                 app.state.startup = None
+            progress.idle()
+            progress.quiet_requests()
             ready = True
             failed = False
             stopping = False
@@ -460,17 +573,23 @@ def create_app(
     app.state.request_exit = lambda: None
     app.state.refresh_health = lambda: None
 
-    async def read_inputs(request: Request, api: ChatAPI | None) -> list[Any]:
+    async def read_inputs(
+        request: Request, api: ChatAPI | None, diagnostic: _ServeOperation, deadline: float
+    ) -> list[Any]:
         content = bytearray()
         try:
             if api and int(request.headers.get("content-length", "0")) > MAX_BODY_BYTES:
                 raise APIError(413, "request_too_large", "Request body exceeds 1 MB.")
             async for chunk in request.stream():
+                if time.monotonic() >= deadline or diagnostic.stalled(deadline):
+                    raise InvalidInput  # The waiting dispatcher reports the earlier deadline.
                 if len(content) + len(chunk) > MAX_BODY_BYTES:
                     if api:
                         raise APIError(413, "request_too_large", "Request body exceeds 1 MB.")
                     raise InvalidInput
                 content.extend(chunk)
+                if chunk:
+                    diagnostic.stage("http_read")
             body = json.loads(content)
             inputs = api.parse(body) if api else parse_inputs(body, allow_messages)
             # Reject isolated surrogate escapes before sending JSON to the native worker.
@@ -506,17 +625,22 @@ def create_app(
             return response
 
         def http_expired() -> JSONResponse:
-            report_timeout("http", diagnostic)
+            stall = None
+            if diagnostic.stalled(deadline):
+                assert diagnostic.limit is not None
+                stall = progress.StallTimeout(
+                    diagnostic.phase, time.monotonic() - diagnostic.observed, diagnostic.limit
+                )
+            report_timeout("http", diagnostic, stall)
             return respond(504, {"error": "Request deadline exceeded"})
 
         if not ready or app.state.exit_requested:
             return respond(503, {"error": "Inference unavailable"})
         loop = asyncio.get_running_loop()
-        reader = asyncio.create_task(read_inputs(request, api))
+        reader = asyncio.create_task(read_inputs(request, api, diagnostic, deadline))
         readers.add(reader)
         try:
-            done, _ = await asyncio.wait([reader], timeout=deadline - time.monotonic())
-            if not done:
+            if not await diagnostic.wait_http(reader, deadline):
                 return http_expired()
             if stopping and reader.cancelled():
                 return respond(503, {"error": "Inference unavailable"}, deadline)
@@ -533,6 +657,8 @@ def create_app(
                 reader.cancel()
                 with suppress(asyncio.CancelledError):
                     await reader
+            elif not reader.cancelled():
+                reader.exception()  # Consume errors superseded by an earlier deadline.
         if time.monotonic() >= deadline:
             return http_expired()
         if not ready or app.state.exit_requested:
@@ -544,11 +670,12 @@ def create_app(
         pending[future] = (inputs, time.monotonic(), deadline, api, diagnostic)
         wake_worker.set()
         try:
-            status, result = await asyncio.wait_for(future, timeout=deadline - time.monotonic())
-        except asyncio.TimeoutError:
-            return http_expired()
+            if not await diagnostic.wait_http(future, deadline):
+                return http_expired()
+            status, result = future.result()
         finally:
             pending.pop(future, None)
+            future.cancel()
         return respond(status, result, deadline)
 
     @app.post("/infer")
@@ -654,6 +781,11 @@ def serve_http(
     )
 
     class InferenceServer(uvicorn.Server):
+        async def startup(self, sockets: Any = None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started and not self.should_exit:
+                progress.notice("HTTP server ready")
+
         def handle_exit(self, sig: int, frame: Any) -> None:
             super().handle_exit(sig, frame)
             # A second Ctrl+C must break our wait, but Uvicorn's force_exit

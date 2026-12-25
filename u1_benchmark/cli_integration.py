@@ -388,6 +388,25 @@ def team_quality(directory, summary):
     }
 
 
+def _launch_document(document, private):
+    """Keep a movable launch plan without changing the measured worker snapshot."""
+    if "_launch_profile" not in document:
+        return document
+    saved = deepcopy(document)
+    profile = saved.pop("_launch_profile")
+    config = saved["config"]
+    lock = config["environment_lock"]
+    target = private / "environment.lock.json"
+    with target.open("xb") as stream:
+        stream.write(Path(lock["path"]).read_bytes())
+    if sha(target) != lock["sha256"]:
+        raise ValueError("Resolved environment lock changed before evaluation")
+    config["environment"] = {"profile": profile}
+    lock["path"] = "./environment.lock.json"
+    saved["environment_lock_relative_to"] = "plan"
+    return saved
+
+
 def evaluate(document, output, baseline_ref=None, *, runner=None):
     from .v4_config import validate_config
     from .v4_evidence import immutable
@@ -418,6 +437,7 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     # Retain the exact launch contract even if the outer worker is killed mid-run.
     private = root / ".private"
     private.mkdir(mode=0o700)
+    document = _launch_document(document, private)
     write(private / "evaluated_plan.json", document)
     external_reference = baseline_ref is not None
     state = {

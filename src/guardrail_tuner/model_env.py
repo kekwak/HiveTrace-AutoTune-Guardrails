@@ -5,13 +5,21 @@ import json
 import os
 import platform
 import re
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import time
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
+
+from .progress import check_stall, notice, remaining_stall, stage
+from .resources import module
 
 
 class EnvironmentError(ValueError):
@@ -73,22 +81,113 @@ def _trusted_profile(config, root):
     return next(iter(matches), None)
 
 
-def _run(command, root, timeout=120):
+def _interval():
+    check_stall()
+    remaining = remaining_stall()
+    return min(0.2, remaining) if remaining is not None else 0.2
+
+
+def _event(line, operation):
+    if not line.startswith(b"GT_PROGRESS ") or len(line) > 256:
+        return
+    try:
+        value = json.loads(line[12:])
+    except ValueError:
+        return
+    phases = {"resolve": ("resolve",), "install": ("download", "install", "check")}
+    if not isinstance(value, dict) or value.get("phase") not in phases.get(operation, ()):
+        return
+    count = value.get("completed")
+    if type(count) is int and count >= 0:
+        stage("environment_" + value["phase"], completed=count)
+
+
+def _watch(command, root, env, timeout):
+    deadline = time.monotonic() + timeout
+
+    def interval():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Model environment operation timed out")
+        return min(remaining, _interval())
+
+    # Keep pip and the resolver in our worker's process group, never the waiter's.
+    with (
+        subprocess.Popen(
+            command,
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        ) as process,
+        selectors.DefaultSelector() as selector,
+    ):
+        try:
+            assert process.stdout is not None
+            selector.register(process.stdout, selectors.EVENT_READ)
+            pending = b""
+            while True:
+                if not selector.select(interval()):
+                    continue
+                block = os.read(process.stdout.fileno(), 65536)
+                if not block:
+                    break
+                *lines, pending = (pending + block).split(b"\n")
+                pending = pending[:257]
+                for line in lines:
+                    _event(line, command[3])
+            while process.poll() is None:
+                try:
+                    process.wait(timeout=interval())
+                except subprocess.TimeoutExpired:
+                    pass
+            interval()
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command)
+        except BaseException:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise
+
+
+def _run(command, root, timeout=None):
     env = os.environ.copy()
     for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
         env.pop(name, None)
     env.update(PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+    args = [str(arg) for arg in command]
+    if timeout is None:
+        timeout = 3900 if len(args) > 3 and args[3] in ("install", "resolve") else 120
     try:
+        if len(args) > 3 and args[3] in {"install", "resolve", "verify"}:
+            env["U1_OWNER_PID"] = str(os.getpid())
+            return _watch(args, root, env, timeout)
+        remaining = remaining_stall()
         return subprocess.run(
-            [str(arg) for arg in command],
+            args,
             cwd=root,
             env=env,
             capture_output=True,
             text=True,
             check=True,
-            timeout=timeout,
+            timeout=min(timeout, remaining) if remaining is not None else timeout,
         )
+    except TimeoutError:
+        raise
     except (OSError, subprocess.SubprocessError):
+        check_stall()
+        if len(args) > 3 and args[3] == "resolve":
+            raise EnvironmentError(
+                "Cannot resolve the requested packages against the pinned GPU stack",
+                code="environment_setup_failed",
+                action="Check constraints, wheel availability and connectivity; "
+                "PyTorch, CUDA, cuDNN and Triton cannot be changed.",
+            ) from None
         raise EnvironmentError(
             "Environment verification/setup failed; no existing venv was changed",
             code="environment_setup_failed",
@@ -96,17 +195,46 @@ def _run(command, root, timeout=120):
         ) from None
 
 
-def _verify(directory, lock, root):
-    if directory.is_symlink() or not (directory / "venv/bin/python").is_file():
-        raise EnvironmentError("Environment is incomplete or unsafe")
+def _verify(directory, checksum, root, selected, origin, *, builtin=False, legacy=False):
+    stage("environment_check")
+    for item in (directory, directory / "venv", directory / "venv/bin", directory / "setup"):
+        _safe(item, builtin=builtin)
+    python = directory / "venv/bin/python"
+    executable = python.resolve(strict=True)
+    _safe(executable, file=True, builtin=True)
     saved = directory / "setup/lock.json"
-    if not saved.is_file() or _sha(saved) != _sha(lock):
+    _safe(saved, file=True, builtin=builtin)
+    if _sha(saved) != checksum:
         raise EnvironmentError("Environment lock differs; existing environments are never repaired")
     status = directory / "setup/status.json"
-    if status.is_file() and _read(status).get("status") not in ("installed", "passed"):
+    profile = directory / "setup/profile.json"
+    for item in (status, profile):
+        _safe(item, file=True, builtin=builtin)
+    state = _read(status)
+    if "runtime" in state and str(executable) != state["runtime"]["base"]:
+        raise EnvironmentError("Environment interpreter path differs from installed runtime")
+    legacy_receipt = (
+        legacy
+        and origin == "bundled"
+        and _read(saved).get("format_version") == 1
+        and state.get("status") == "passed"
+        and state.get("profile") == selected
+        and state.get("cuda_primitive_passed") is True
+    )
+    if (
+        not legacy_receipt
+        and (state.get("status") != "installed" or state.get("inventory_verified") is not True)
+    ) or state.get("lock_sha256") != checksum:
         raise EnvironmentError(
             "Environment setup is incomplete; existing environments are never repaired"
         )
+    expected_profile = (
+        {"profile": selected}
+        if legacy_receipt
+        else {"profile": selected, "custom_lock": origin == "custom"}
+    )
+    if _read(profile) != expected_profile:
+        raise EnvironmentError("Installed profile does not match the requested lock")
     _run(
         [
             directory / "venv/bin/python",
@@ -114,7 +242,7 @@ def _verify(directory, lock, root):
             root / "tools/model_env_worker.py",
             "verify",
             directory,
-            lock,
+            saved,
         ],
         root,
     )
@@ -176,43 +304,293 @@ def _installer(root):
     )
 
 
-def _private_directory(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _check_directory(path)
-
-
-def _check_directory(path):
+def _safe(path, *, file=False, builtin=False):
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise EnvironmentError("Unsafe environment cache/parent")
+    owners = {os.getuid(), 0} if builtin else {os.getuid()}
+    valid = stat.S_ISREG(info.st_mode) if file else stat.S_ISDIR(info.st_mode)
+    if not valid or info.st_uid not in owners or info.st_mode & 0o022:
+        raise EnvironmentError("Environment cache or path is unsafe")
+
+
+def _parents(path, *, create=False, builtin=False):
+    for parent in reversed((path, *path.parents)):
+        if create and not parent.exists():
+            parent.mkdir(mode=0o700, exist_ok=True)
+        info = parent.lstat()
+        # Shared sticky roots (e.g. /tmp) are safe above a private user directory.
+        if stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and info.st_uid == 0:
+            continue
+        _safe(parent, builtin=True)
+    _safe(path, builtin=builtin)
+
+
+def _missing():
+    raise EnvironmentError(
+        "Model environment missing. Repeat the requested command with --setup-env",
+        code="environment_missing",
+        can_setup=True,
+        action="Repeat the requested command with --setup-env",
+    )
+
+
+def _cache(setup):
+    base = _absolute(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    path = base / f"guardrail-tuner-{os.getuid()}" / "environments"
+    if not setup and not os.path.lexists(path):
+        _missing()
+    _parents(path, create=setup)
+    _safe(path.parent)
+    return path
+
+
+@contextmanager
+def _mutex(path, *, create):
+    import fcntl
+
+    if not create and not os.path.lexists(path):
+        yield
+        return
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    fd = os.open(path, os.O_NOFOLLOW | os.O_NONBLOCK | flags, 0o600)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o022
+        ):
+            raise EnvironmentError("Unsafe environment setup lock")
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                stage("environment_wait")
+                time.sleep(_interval())
+                check_stall()
+        if not os.path.samestat(info, path.lstat()):
+            raise EnvironmentError("Environment setup lock changed")
+        stage("environment_check")
+        yield
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _runtime_key(parent):
+    return _digest(
+        [
+            str(parent),
+            sys.version,
+            sysconfig.get_config_var("SOABI"),
+            platform.system(),
+            platform.machine(),
+            platform.libc_ver(),
+            str(Path(sys.executable).resolve()),
+        ]
+    )
+
+
+def _delta_lock(spec, base, root, setup):
+    api = module("env_lock")
+    cache = _cache(setup)
+    base_sha = _sha(base)
+    key = _digest([base_sha, spec, api.TARGET])
+    destination = cache / ("request-" + key)
+
+    def validate(folder):
+        lock, binding = folder / "lock.json", folder / "binding.json"
+        _safe(folder)
+        _safe(lock, file=True)
+        _safe(binding, file=True)
+        if _read(binding) != {"request": key, "sha256": _sha(lock)}:
+            raise EnvironmentError("Cached dependency lock differs from the saved request")
+        data = api.validate_lock(_read(lock))
+        if data["profile"] != spec["profile"] or data.get("base_lock_sha256") != base_sha:
+            raise EnvironmentError("Resolved lock does not match the base profile")
+        if data.get("run") != api.DELTA_RUN or data.get("delta") != spec["packages"]:
+            raise EnvironmentError("Resolved lock does not match the requested packages")
+
+    with _mutex(cache / f".request-{key}.lock", create=setup):
+        if os.path.lexists(destination):
+            validate(destination)
+        else:
+            if not setup:
+                _missing()
+            python = _installer(root)
+            stage("environment_resolve")
+            with tempfile.TemporaryDirectory(dir=cache) as scratch:
+                request = Path(scratch) / "request.json"
+                request.write_text(json.dumps(spec))
+                output = Path(scratch) / "output"
+                _run(
+                    [
+                        python,
+                        "-I",
+                        root / "tools/model_env_worker.py",
+                        "resolve",
+                        output,
+                        request,
+                    ],
+                    root,
+                )
+                # Publish only the validated lock and binding, never pip logs or reports.
+                ready = Path(scratch) / "ready"
+                ready.mkdir(mode=0o700)
+                source = output / "lock.json"
+                _safe(source, file=True)
+                source.rename(ready / "lock.json")
+                binding = {"request": key, "sha256": _sha(ready / "lock.json")}
+                (ready / "binding.json").write_text(json.dumps(binding))
+                (ready / "binding.json").chmod(0o600)
+                validate(ready)
+                ready.rename(destination)
+            notice(
+                "Created environment lock: "
+                + json.dumps(str(destination / "lock.json"))
+                + " SHA256 "
+                + binding["sha256"]
+            )
+    return destination / "lock.json"
+
+
+def _changes(base, lock):
+    def inventory(path):
+        return {p["name"]: p["version"] for p in _read(path)["packages"]}
+
+    before, after = inventory(base), inventory(lock)
+    changes = [
+        f"{name}: {before.get(name, 'absent')} -> {after.get(name, 'removed')}"
+        for name in sorted(before.keys() | after.keys())
+        if before.get(name) != after.get(name)
+    ]
+    notice("Environment changes: " + (", ".join(changes) or "none"))
+
+
+_TARGET = "-linux-x86_64-cp313"
+_CACHED = re.compile(r"([a-f0-9]{64})(?:-([a-f0-9]{64}))?" + _TARGET)
+
+
+def _ensure(directory, lock, checksum, selected, origin, root, *, setup, builtin, legacy, base):
+    if not setup and not os.path.lexists(directory.parent):
+        _missing()
+    _parents(directory.parent, create=setup, builtin=builtin)
+    mutex = directory.parent / ("." + directory.name + ".lock")
+    # A baked image is immutable and may run as a different user than the builder.
+    with nullcontext() if builtin and not setup else _mutex(mutex, create=setup):
+        marker = directory / "setup/ready.json"
+        identity = {"path": str(directory), "sha256": checksum}
+        if os.path.lexists(directory):
+            _safe(directory, builtin=builtin)
+            _safe(directory / "setup", builtin=builtin)
+            if not legacy or os.path.lexists(marker):
+                if not marker.exists():
+                    raise EnvironmentError("Environment setup is incomplete; use a fresh path")
+                _safe(marker, file=True, builtin=builtin)
+                if _read(marker) != identity:
+                    raise EnvironmentError("Environment path or lock differs; use a fresh path")
+            _verify(
+                directory,
+                checksum,
+                root,
+                selected,
+                origin,
+                builtin=builtin,
+                legacy=legacy and not os.path.lexists(marker),
+            )
+            return
+        if not setup:
+            _missing()
+        python = _installer(root)
+        if origin == "custom" and base:
+            _changes(base, lock)
+        else:
+            notice(f"Installing {selected} from lock SHA256 {checksum}")
+        stage("environment_install")
+        # Reserve the final path before launching the installer. A failed mkdir
+        # means another owner won the race and must never trigger cleanup.
+        directory.mkdir(mode=0o700)
+        owner = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        reserved = os.fstat(owner)
+        try:
+            # Never move a venv: its entry points and activation scripts embed this path.
+            _run(
+                [
+                    python,
+                    "-I",
+                    root / "tools/model_env_worker.py",
+                    "install",
+                    directory,
+                    lock,
+                    selected,
+                    checksum,
+                    origin,
+                    "--managed",
+                    str(reserved.st_dev),
+                    str(reserved.st_ino),
+                ],
+                root,
+            )
+            if not os.path.samestat(reserved, directory.lstat()):
+                raise EnvironmentError("Reserved environment path changed")
+            if _sha(lock) != checksum:
+                raise EnvironmentError("Environment lock changed during setup")
+            _verify(directory, checksum, root, selected, origin)
+            if builtin:
+                directory.chmod(0o755)
+            pending = marker.with_suffix(".tmp")
+            with pending.open("x") as stream:
+                os.fchmod(stream.fileno(), 0o644 if builtin else 0o600)
+                json.dump(identity, stream)
+            pending.replace(marker)
+        except BaseException:
+            try:
+                if os.path.samestat(reserved, directory.lstat()) and not os.path.lexists(marker):
+                    shutil.rmtree(directory, ignore_errors=True)
+            except OSError:
+                pass  # Never hide the install error if the destination disappeared.
+            raise
+        finally:
+            os.close(owner)
 
 
 def _resolve_environment(config: dict, *, setup: bool = False) -> dict:
-    """Return the same config shape, binding managed environments to their lock.
-
-    Explicit existing paths without a lock retain the legacy execution contract
-    (including custom CPU fixtures). Only packaged preset placeholders are moved
-    to the cache. An explicit environment_lock is always checked, never repaired.
-    """
     result = deepcopy(config)
+    stage("environment_check")
+    module("v4_config").normalize_environment(result)
     root = _root()
-    original = result["environment"]
+    value = result["environment"]
     declared = result.get("environment_lock")
-    directory = _absolute(original)
-    cached = bool(re.fullmatch(r"[a-f0-9]{64}-linux-x86_64-cp313", directory.name))
-    profile = (
-        _trusted_profile(result, root) if original in _PROFILES or declared or cached else None
-    )
-    if cached and not profile and not declared:
-        raise EnvironmentError("Cached environment has no matching trusted profile")
-    managed = original in _PROFILES and profile is not None
-    if cached and profile and not declared:
-        _, name = profile
-        expected = _sha(root / "env" / (name + ".lock.json")) + "-linux-x86_64-cp313"
-        if directory.name != expected:
-            raise EnvironmentError("Cached environment identity differs from the trusted lock")
-        managed = True
-    if not declared and not managed:
+    data = _read_verified(declared) if "environment_lock" in result else {}
+    portable = isinstance(value, dict)
+    directory = None if portable else _absolute(value)
+    cached = _CACHED.fullmatch(directory.name) if directory else None
+    image = os.environ.get("GT_BUILTIN_ENV")
+    image_path = Path(image) if image else None
+    from_image = bool(image_path and directory == image_path)
+    if portable:
+        selected = value["profile"]
+    elif from_image:
+        selected = "team-rtx"
+    elif cached and declared:
+        selected = data["profile"]
+        if cached[2] and selected == "custom":
+            raise EnvironmentError("A custom lock requires an explicit environment path")
+    elif cached or value in _PROFILES:
+        trusted = _trusted_profile(result, root)
+        if cached and not trusted:
+            raise EnvironmentError("Cached environment has no matching trusted profile")
+        if trusted and not cached and trusted != _PROFILES[value]:
+            raise EnvironmentError("Environment path does not match the trusted preset")
+        selected = trusted[0] if trusted else None
+    else:
+        selected = None
+
+    managed = selected is not None
+    if not managed and not declared:
+        assert directory is not None
         if not (directory / "venv/bin/python").is_file():
             raise EnvironmentError(
                 "Explicit environment missing; provide a compatible environment "
@@ -223,100 +601,91 @@ def _resolve_environment(config: dict, *, setup: bool = False) -> dict:
         result["environment"] = str(directory)
         return result
 
+    api = module("env_lock")
+    # Trust the lock without turning an explicit destination into a managed path.
+    if not managed and declared and data.get("format_version") == 1:
+        trusted = _trusted_profile(result, root)
+        if not trusted:
+            raise EnvironmentError("Legacy lock differs from the trusted preset")
+        selected = trusted[0]
+    base = (
+        root / "env" / (api.PROFILES[selected] + ".lock.json") if selected in api.PROFILES else None
+    )
     origin = "bundled"
+    delta = portable and value.get("packages")
     if declared:
         lock = _absolute(declared["path"])
-        if not lock.is_file() or _sha(lock) != declared["sha256"]:
-            raise EnvironmentError("environment_lock SHA256 mismatch or file missing")
-        lock_data = _read(lock)
-        if lock_data.get("format_version") == 1 and profile:
-            selected, name = profile
-            if _sha(root / "env" / (name + ".lock.json")) != declared["sha256"]:
+        checksum = declared["sha256"]
+        if not base or _sha(base) != checksum:
+            if data.get("format_version") != 2:
                 raise EnvironmentError("Legacy lock differs from the trusted preset")
-        else:
-            if lock_data.get("format_version") != 2:
-                raise EnvironmentError("Custom setup requires an audited resolved v2 lock")
-            from .resources import module
-
-            module("env_lock").validate_lock(lock_data)
-            selected = lock_data["profile"]
+            api.validate_lock(data)
+            if selected and selected != data["profile"]:
+                raise EnvironmentError("Environment lock does not match selected profile")
+            selected = data["profile"]
             origin = "custom"
+    elif delta:
+        lock = _delta_lock(value, base, root, setup)
+        checksum = _sha(lock)
+        origin = "custom"
     else:
-        assert profile is not None  # Non-managed paths returned above.
-        selected, name = profile
-        lock = root / "env" / (name + ".lock.json")
-        lock_data = _read(lock)
-    checksum = _sha(lock)
-    if managed and not cached:
-        cache = _absolute(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-        directory = cache / "guardrail-tuner/environments" / (checksum + "-linux-x86_64-cp313")
-    if directory.exists() or directory.is_symlink():
-        if managed:
-            for parent in (
-                directory.parent,
-                directory.parent.parent,
-                directory.parent.parent.parent,
-            ):
-                _check_directory(parent)
-        _verify(directory, lock, root)
-    elif not setup:
-        raise EnvironmentError(
-            "Model environment missing. Repeat the requested command with --setup-env",
-            code="environment_missing",
-            can_setup=True,
-            action="Repeat the requested command with --setup-env",
-        )
-    else:
-        python = _installer(root)
-        if managed and not cached:
-            _private_directory(cache)
-            _private_directory(cache / "guardrail-tuner")
-        _private_directory(directory.parent)
-        import fcntl
+        lock = base
+        checksum = _sha(lock)
 
-        mutex = directory.parent / ("." + directory.name + ".lock")
-        fd = os.open(mutex, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "a") as stream:
-            info = os.fstat(stream.fileno())
-            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
-                raise EnvironmentError("Unsafe environment setup lock")
-            fcntl.flock(stream, fcntl.LOCK_EX)
-            if directory.exists() or directory.is_symlink():
-                _verify(directory, lock, root)
-            else:
-                with tempfile.TemporaryDirectory(prefix=".setup-", dir=directory.parent) as temp:
-                    staging = Path(temp) / "environment"
-                    _run(
-                        [
-                            python,
-                            "-I",
-                            root / "tools/model_env_worker.py",
-                            "install",
-                            staging,
-                            lock,
-                            selected,
-                            checksum,
-                            origin,
-                        ],
-                        root,
-                        timeout=3900,
-                    )
-                    if _sha(lock) != checksum:
-                        raise EnvironmentError("Environment lock changed during setup")
-                    _verify(staging, lock, root)
-                    staging.rename(directory)
-        _verify(directory, lock, root)
+    builtin = False
+    legacy = bool(cached and not cached[2]) or not managed
+    if cached and cached[1] != checksum:
+        raise EnvironmentError("Cached environment identity differs from the trusted lock")
+    if managed and selected == "team-rtx" and origin == "bundled" and image_path:
+        if not image_path.is_absolute():
+            raise EnvironmentError("GT_BUILTIN_ENV must be an absolute path")
+        directory, builtin, setup, legacy = image_path, True, False, False
+    elif (
+        managed
+        and not cached
+        and setup
+        and selected == "team-rtx"
+        and origin == "bundled"
+        and (build := os.environ.get("GT_BUILD_ENV"))
+    ):
+        if not Path(build).is_absolute():
+            raise EnvironmentError("GT_BUILD_ENV must be an absolute path")
+        directory, builtin = Path(build), True
+    elif managed:
+        if not cached or cached[2]:
+            parent = _cache(setup)
+            directory = parent / (checksum + "-" + _runtime_key(parent) + _TARGET)
+
+    assert directory is not None
+    _ensure(
+        directory,
+        lock,
+        checksum,
+        selected,
+        origin,
+        root,
+        setup=setup,
+        builtin=builtin,
+        legacy=legacy,
+        base=base,
+    )
     result["environment"] = str(directory)
-    if managed:
-        saved_profile = _read(directory / "setup/profile.json")
-        if saved_profile != {"profile": selected, "custom_lock": origin == "custom"}:
-            raise EnvironmentError("Installed profile does not match the requested lock")
-    if declared:
+    if portable or declared:
         result["environment_lock"] = {
             "path": str(directory / "setup/lock.json"),
             "sha256": checksum,
         }
     return result
+
+
+def _read_verified(declared):
+    path = _absolute(declared["path"])
+    if path.is_symlink() or not path.is_file():
+        raise EnvironmentError("environment_lock SHA256 mismatch or file missing")
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != declared["sha256"]:
+        raise EnvironmentError("environment_lock SHA256 mismatch or file missing")
+    return json.loads(payload)
 
 
 def resolve_environment(config: dict, *, setup: bool = False) -> dict:
@@ -328,7 +697,7 @@ def resolve_environment(config: dict, *, setup: bool = False) -> dict:
     """
     try:
         return _resolve_environment(config, setup=setup)
-    except EnvironmentError:
+    except (EnvironmentError, TimeoutError):
         raise
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         raise EnvironmentError("Environment resources are unavailable or incompatible") from None

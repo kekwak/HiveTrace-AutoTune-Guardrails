@@ -1,0 +1,63 @@
+name: Container
+
+"on":
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.9.10"
+          enable-cache: false
+      - name: Verify revision, build wheel and image, smoke offline
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: bash docker/build.sh
+
+  release:
+    if: github.event_name == 'release' && github.event.action == 'published'
+    runs-on: ubuntu-24.04
+    environment: ghcr-release
+    concurrency:
+      group: ghcr-release-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.9.10"
+          enable-cache: false
+      - name: Verify release, build and smoke the exact image
+        id: smoke
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: bash docker/build.sh
+      - name: Check approval, publish the tested version and verify its digest
+        env:
+          CHECKED_IMAGE_ID: ${{ steps.smoke.outputs.image_id }}
+          GHCR_PACKAGE: ${{ vars.GHCR_PACKAGE }}
+          GHCR_STATE: ${{ vars.GHCR_STATE }}
+          GHCR_APPROVAL: ${{ vars.GHCR_APPROVAL }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I docker/release.py --publish

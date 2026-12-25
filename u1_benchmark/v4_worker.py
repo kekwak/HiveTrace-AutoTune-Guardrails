@@ -139,7 +139,9 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
         sampler.window("warmup")
     with cell_operation(result, "warmup"):
         for i in range(20):
-            responses(guard.call(adapter.request_batch, groups[i % len(groups)]), len(groups[i % len(groups)]))
+            group = groups[i % len(groups)]
+            responses(guard.call(adapter.request_batch, group), len(group))
+            cli_events.stage("warmup", completed=i + 1)
         torch.cuda.synchronize()
     result["warmup_seconds"] = time.monotonic() - start
     result["compile_before"] = adapter.compile_count
@@ -167,6 +169,7 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
         if result["compile_after"] != result["compile_before"]:
             raise ValueError("New compilation inside latency series")
         checkpoint()
+        cli_events.stage("latency", completed=len(result["rows"]))
 
 
 def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None, sampler=None, torch=None):
@@ -215,13 +218,15 @@ def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None,
             torch.cuda.reset_peak_memory_stats(0)
             sampler.inference()
         cli_events.stage("quality")
-        for batch, group in zip(plan["batches"], groups, strict=True):
+        batches = zip(plan["batches"], groups, strict=True)
+        for completed, (batch, group) in enumerate(batches, start=1):
             active = batch["ids"]
             values = responses(guard.call(adapter.verify_batch, group, [plan["indices"][i] for i in active]), len(group))
             for key, value in zip(active, values, strict=True):
                 predictions[key] = {"id": key, "status": "passed", "score": value}
             active = []
             save()
+            cli_events.stage("quality", completed=completed)
     except BaseException as error:
         for key in active:
             predictions[key] = {"id": key, "status": error_status(error), "error_type": type(error).__name__}

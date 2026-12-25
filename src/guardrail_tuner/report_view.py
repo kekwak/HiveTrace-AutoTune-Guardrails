@@ -61,7 +61,8 @@ def plan_view(document: dict[str, Any], output: str | None) -> dict[str, Any]:
         "applicability": deepcopy(proposal.get("applicability", {})),
         "warnings": deepcopy(proposal.get("warnings", [])),
         "requirements": deepcopy(proposal.get("requires", [])),
-        "measurement": pick(
+        "speed_data_declared": bool(config.get("data")),
+        "measurement" if config.get("data") else "inference_scope": pick(
             config, "mode comparison buckets batch_sizes_by_bucket pilot seed timeout_seconds"
         ),
         "plan_file": output,
@@ -73,7 +74,7 @@ def plan_view(document: dict[str, Any], output: str | None) -> dict[str, Any]:
         "notes": [
             "External ONNX: comparison only. Weight provenance is not verified."
             if graph
-            else "No applicable optimization rules; speed evaluation measures baseline only."
+            else "No applicable optimization rules; only baseline is available."
             if document.get("status") == "no_applicable_rules"
             else (
                 "Rules wrap the baseline execution; applicability and speedup are not yet verified."

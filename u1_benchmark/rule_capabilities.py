@@ -47,6 +47,19 @@ SOURCE = {
 }
 
 
+GRAPH_LENGTH_BOUNDARY = {"halo": 2048, "hive": 2048}
+
+
+def inference_buckets(spec):
+    """Single-input rule scope; no examples or measured workload are implied."""
+    limit = spec["preparation"]["limit"]
+    adapter = spec["adapter"]
+    boundary = GRAPH_LENGTH_BOUNDARY.get(adapter) if isinstance(adapter, str) else None
+    if boundary and limit > boundary:
+        return {"B1": {"min": 1, "max": boundary}, "B2": {"min": boundary + 1, "max": limit}}
+    return {"B1": {"min": 1, "max": limit}}
+
+
 def scope(adapter, rules, batch_size, length):
     """Shared request-level applicability; no input contents or GPU heuristics."""
     skipped = {}
@@ -62,9 +75,9 @@ def scope(adapter, rules, batch_size, length):
             and rule not in ("c7", "u5")
         ):
             skipped[rule] = "Decoder tensor/generation rule supports batch_size=1 only"
-        if rule == "u1" and adapter == "hive" and length > 2048:
+        if rule == "u1" and adapter == "hive" and length > GRAPH_LENGTH_BOUNDARY[adapter]:
             skipped[rule] = "Hive CUDA graph scope ends at 2048 input tokens"
-        if rule == "u1" and adapter == "halo" and length > 2048 and "c7" not in rules:
+        if rule == "u1" and adapter == "halo" and length > GRAPH_LENGTH_BOUNDARY[adapter] and "c7" not in rules:
             skipped[rule] = "Long Halo CUDA graphs require a proven C7 path"
     return [r for r in rules if r not in skipped], skipped
 

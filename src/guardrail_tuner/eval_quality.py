@@ -5,6 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from . import progress
 from .model_env import resolve_environment
 from .quality import Prediction, QualityInput, QualityRow, _write_json, evaluate_quality
 from .resources import UsageError
@@ -66,6 +67,8 @@ def quality_plan(
     environment = resolve_environment(config, setup=setup)
     for side in configs:
         side["environment"] = environment["environment"]
+        if "environment_lock" in environment:
+            side["environment_lock"] = deepcopy(environment["environment_lock"])
     return configs[0], configs[1]
 
 
@@ -81,7 +84,13 @@ def _quality_imports() -> tuple[Any, Any]:
 def load_rows(adapter: str) -> tuple[list[QualityRow], dict[str, Any]]:
     hf_hub_download, read_table = _quality_imports()
 
-    path = hf_hub_download(SOURCE, "data/tails.parquet", repo_type="dataset", revision=REVISION)
+    path = progress.hub_download(
+        hf_hub_download,
+        SOURCE,
+        "data/tails.parquet",
+        repo_type="dataset",
+        revision=REVISION,
+    )
     dataset = read_table(
         path, columns=["id", "text", "label", "role", "technique", "lang", "benchmark"]
     ).to_pylist()
@@ -110,7 +119,7 @@ def load_rows(adapter: str) -> tuple[list[QualityRow], dict[str, Any]]:
     }
 
 
-def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack) -> Any:
+def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack, *, offset: int) -> Any:
     lifetime = cleanup.enter_context(ExitStack())
     runtime: Any = None
     remaining = count
@@ -130,6 +139,7 @@ def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack) -> A
                 Prediction(item.id, status, verdict, truncated=answer.get("truncated"))
             )
         remaining -= len(batch)
+        progress.stage("quality", offset + count - remaining)
         if remaining == 0:
             lifetime.close()
         return predictions
@@ -139,15 +149,20 @@ def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack) -> A
 
 def run_quality(configs: tuple[dict[str, Any], dict[str, Any]], output_dir: Path) -> dict[str, Any]:
     try:
-        rows, metadata = load_rows(configs[0]["variant"]["adapter"])
+        progress.stage("data")
+        with progress.interruptible():
+            rows, metadata = load_rows(configs[0]["variant"]["adapter"])
         metadata["variant_sha256"] = {
             side: module("core").digest(config["variant"])
             for side, config in zip(("baseline", "candidate"), configs, strict=True)
         }
-        with ExitStack() as cleanup:
+        progress.stage("quality")
+        progress.quiet_requests()
+        with ExitStack() as cleanup, progress.interruptible():
             return evaluate_quality(
                 rows,
-                *(predict_variant(config, len(rows), cleanup) for config in configs),
+                predict_variant(configs[0], len(rows), cleanup, offset=0),
+                predict_variant(configs[1], len(rows), cleanup, offset=len(rows)),
                 batch_size=1,
                 output_dir=output_dir,
                 dataset_metadata=metadata,
@@ -156,6 +171,6 @@ def run_quality(configs: tuple[dict[str, Any], dict[str, Any]], output_dir: Path
         if not output_dir.exists():
             output_dir.mkdir(parents=True)
             _write_json(output_dir / "status.json", {"status": "incomplete"})
-        if isinstance(exc, KeyboardInterrupt):
+        if isinstance(exc, (KeyboardInterrupt, progress.StallTimeout)):
             raise
         raise RuntimeError("Quality evaluation failed") from exc

@@ -31,6 +31,19 @@ PHASES = {
     "complete",
     "unknown",
 }
+# Local CLI phases are valid in stall reports, not in the worker event stream.
+STALL_PHASES = PHASES | {
+    "environment_wait",
+    "environment_check",
+    "environment_resolve",
+    "environment_download",
+    "environment_install",
+    "data",
+    "download",
+    "worker_start",
+    "request",
+    "evaluation",
+}
 ACTIONS = {
     "onnx_invalid": "Check the ONNX graph, external data and hashes; rebuild with gt plan --onnx.",
     "invalid_configuration": "Verify the configuration and input contract.",
@@ -40,6 +53,7 @@ ACTIONS = {
     "unsupported_backend": "Check the backend and pinned dependencies; no fallback was used.",
     "out_of_memory": "Workload exceeds available memory; review the batch configuration.",
     "timeout": "Inspect the partial results and the configured time limit.",
+    "stall_timeout": "Check the last stage and --stall-timeout.",
     "interrupted": "The run was interrupted; inspect its partial results before restarting.",
     "worker_response": "The worker did not return a valid response; inspect the diagnostic file.",
     "worker_exit": "Worker exited before completion; inspect diagnostics and partial results.",
@@ -55,6 +69,7 @@ TYPE_CODES = {
     "UnsupportedBackend": "unsupported_backend",
     "NotImplementedError": "unsupported_backend",
     "TimeoutError": "timeout",
+    "StallTimeout": "stall_timeout",
     "TimeoutExpired": "timeout",
     "KeyboardInterrupt": "interrupted",
     "JSONDecodeError": "invalid_configuration",
@@ -98,13 +113,23 @@ def sanitize(record):
         return {"kind": kind, "code": "observation_unavailable"}
     if kind not in ("stage", "error"):
         return None
+    stall = kind == "error" and record.get("code") == "stall_timeout"
+    phases = STALL_PHASES if stall else PHASES
     result = {
         "kind": kind,
         "phase": record.get("phase")
-        if isinstance(record.get("phase"), str) and record["phase"] in PHASES
+        if isinstance(record.get("phase"), str) and record["phase"] in phases
         else "unknown",
     }
+    if stall:
+        for field in ("elapsed_seconds", "stall_timeout_seconds"):
+            value = record.get(field)
+            if type(value) in (int, float) and 0 <= value < float("inf"):
+                result[field] = value
     if kind == "stage":
+        completed = record.get("completed")
+        if type(completed) is int and 0 < completed < 2**63:
+            result["completed"] = completed
         operation = record.get("operation")
         elapsed = record.get("elapsed_seconds")
         if type(operation) is int and 0 < operation < 2**63:
@@ -252,7 +277,17 @@ def failure(error, *, phase=None, stderr=False):
     return record
 
 
-def persist(record):
+def _warn(message, on_warning):
+    try:
+        if on_warning is None:
+            print(message, file=sys.stderr)
+        else:
+            on_warning(message)
+    except (OSError, ValueError):
+        pass
+
+
+def persist(record, on_warning=None):
     """Failure to save diagnostics must not replace the original failure."""
     try:
         base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
@@ -266,18 +301,23 @@ def persist(record):
             stream.write("\n")
         return str(path)
     except (OSError, ValueError):
-        print(
+        _warn(
             "guardrail-tuner: diagnostic file unavailable; original error retained.",
-            file=sys.stderr,
+            on_warning,
         )
         return None
 
 
 class Observation:
-    """One parent observer, polling at most once per second; no model calls."""
+    """Observe only the current evaluation's private event file, outside model calls."""
 
-    def __init__(self, *, quiet=False):
+    def __init__(self, *, quiet=False, on_stage=None, on_warning=None, stall_timeout=None):
         self.quiet = quiet
+        self.on_stage = on_stage
+        self.on_warning = on_warning
+        self.poll_seconds = 0.1 if on_stage else 1.0
+        if on_stage and stall_timeout is not None:
+            self.poll_seconds = min(self.poll_seconds, max(0.001, stall_timeout / 4))
         self.errors = []
         self.warning = False
         self.offset = 0
@@ -289,14 +329,11 @@ class Observation:
     def warn(self):
         if not self.warning:
             self.warning = True
-            try:
-                print(
-                    "guardrail-tuner: progress/diagnostic observation unavailable; "
-                    "measurement continues.",
-                    file=sys.stderr,
-                )
-            except OSError:
-                pass
+            _warn(
+                "guardrail-tuner: progress/diagnostic observation unavailable; "
+                "measurement continues.",
+                self.on_warning,
+            )
 
     def receive(self, value):
         record = sanitize(value)
@@ -307,8 +344,13 @@ class Observation:
                 self.errors.append(record)
         elif record["kind"] == "warning":
             self.warn()
-        elif not self.quiet and record != self.last:
+        elif record != self.last:
             self.last = record
+            if self.on_stage:
+                self.on_stage(record)
+                return
+            if self.quiet or "completed" in record:
+                return
             details = " ".join(
                 f"{k}={record[k]}"
                 for k in ("variant", "bucket", "batch_size", "series", "block", "side")
@@ -352,7 +394,7 @@ class Observation:
             self.warn()
 
     def watch(self):
-        while not self.stop.wait(1):
+        while not self.stop.wait(self.poll_seconds):
             self.drain()
 
     def __enter__(self):
@@ -363,8 +405,9 @@ class Observation:
             self.path = Path(self.temp.name) / "events.jsonl"
             self.path.touch(mode=0o600)
             os.environ[EVENT_FILE] = str(self.path)
-            os.environ["U1_CLI_PROGRESS"] = "0" if self.quiet else "1"
-            if not self.quiet:
+            enabled = not self.quiet or self.on_stage is not None
+            os.environ["U1_CLI_PROGRESS"] = "1" if enabled else "0"
+            if enabled:
                 self.thread = threading.Thread(target=self.watch, daemon=True)
                 self.thread.start()
         except OSError:
@@ -388,4 +431,7 @@ class Observation:
                 self.warn()
 
     def diagnostics(self):
-        return [{**record, "diagnostic_path": persist(record)} for record in self.errors]
+        return [
+            {**record, "diagnostic_path": persist(record, self.on_warning)}
+            for record in self.errors
+        ]

@@ -11,6 +11,8 @@ import time
 from collections.abc import Callable
 from typing import IO, Any
 
+from . import progress
+
 
 def drain_diagnostics(stream: IO[str], sink: Callable[[dict[str, Any]], None]) -> None:
     """Drain arbitrary stderr with bounded buffers; forward only protocol records."""
@@ -38,6 +40,15 @@ class WorkerDeadlineExceeded(TimeoutError):
     """Serve must report the timeout before waiting for the child to exit."""
 
 
+def check_worker_stall(deadline: float) -> None:
+    """Keep the earlier limit authoritative even if both expired while descheduled."""
+    try:
+        progress.check_stall()
+    except progress.StallTimeout as error:
+        if time.monotonic() - (error.elapsed - error.limit) < deadline:
+            raise
+
+
 class OperationDiagnostics:
     """One operation's confirmed stages; never retain request data or event history."""
 
@@ -57,8 +68,9 @@ class OperationDiagnostics:
         )
     )
 
-    def __init__(self, operation: int = 0) -> None:
+    def __init__(self, operation: int = 0, *, track_worker: bool = False) -> None:
         self._lock = threading.Lock()
+        self._track_worker = track_worker
         self.begin(operation)
 
     def begin(self, operation: int) -> None:
@@ -67,7 +79,16 @@ class OperationDiagnostics:
             self.started = self.observed = time.monotonic()
             self.phase = "unknown"
             self.offset = 0.0
+            self._last_event = -1.0
+            self._completed = -1
+            self._active = True
             self.durations: dict[str, float] = {}
+
+    def finish(self) -> None:
+        # stdout and stderr are drained independently. Keep the snapshot, but
+        # never let a late event reactivate an idle server or the next operation.
+        with self._lock:
+            self._active = False
 
     def _stage(self, phase: str, elapsed: float) -> None:
         if self.phase != "unknown":
@@ -91,6 +112,7 @@ class OperationDiagnostics:
             or type(operation) is not int
             or not isinstance(phase, str)
             or phase not in self.PHASES
+            or phase in ("http_read", "queue", "worker", "unknown")
             or not isinstance(value, (int, float))
             or isinstance(value, bool)
         ):
@@ -101,9 +123,23 @@ class OperationDiagnostics:
             return
         if not math.isfinite(elapsed) or elapsed < 0:
             return
+        count = record.get("completed")
+        if count is not None and (type(count) is not int or count < 0):
+            return
         with self._lock:
-            if operation == self.operation and elapsed >= self.offset:
-                self._stage(phase, elapsed)
+            if not self._active or operation != self.operation or elapsed <= self._last_event:
+                return
+            self._last_event = elapsed
+            if self.phase == "complete" or (
+                phase == self.phase and (count is None or count <= self._completed)
+            ):
+                return
+            if self._track_worker and progress.remaining_stall() == 0:
+                return
+            self._completed = count if count is not None else -1
+            self._stage(phase, elapsed)
+            if self._track_worker:
+                progress.stage(phase, count)
 
     def snapshot(self, operation: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -140,7 +176,8 @@ class PersistentJSONLRunner:
         self.diagnostic_operations = diagnostic_operations
         self.on_exit = on_exit
         self.operation = 0
-        self.diagnostics = OperationDiagnostics()
+        self.diagnostics = OperationDiagnostics(track_worker=diagnostic_operations)
+        self.diagnostics.finish()
         self.stderr_thread: threading.Thread | None = None
         self.requests: queue.Queue[str | None] = queue.Queue(maxsize=1)
         self.responses: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
@@ -222,19 +259,41 @@ class PersistentJSONLRunner:
         if self.process.poll() is not None:
             self._diagnostic("worker_exit")
             raise ValueError(f"Runner exited with status {self.process.returncode}")
+        deadline = self.deadline if self.deadline is not None else time.monotonic() + self.timeout
         try:
+            check_worker_stall(deadline)
+            if self.deadline is None and row.get("operation") == "predict":
+                progress.stage("request")
             self.operation += 1
             self.diagnostics.begin(self.operation)
             if self.diagnostic_operations:
                 row = {**row, "diagnostic_operation": self.operation}
             request = json.dumps(row, allow_nan=False) + "\n"
-            remaining = self.timeout
-            if self.deadline is not None:
-                remaining = self.deadline - time.monotonic()
-                if remaining <= 0:
-                    raise WorkerDeadlineExceeded
+            check_worker_stall(deadline)
+            if time.monotonic() >= deadline:
+                raise queue.Empty
             self.requests.put_nowait(request)
-            status, line = self.responses.get(timeout=min(remaining, threading.TIMEOUT_MAX))
+            while True:
+                check_worker_stall(deadline)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise queue.Empty
+                stall = progress.remaining_stall()
+                if stall is not None:
+                    remaining = min(remaining, stall)
+                try:
+                    status, line = self.responses.get(timeout=min(remaining, threading.TIMEOUT_MAX))
+                except queue.Empty:
+                    # The stderr thread may have confirmed progress during this wait.
+                    continue
+                check_worker_stall(deadline)
+                if time.monotonic() >= deadline:
+                    raise queue.Empty
+                break
+        except progress.StallTimeout:
+            if self.deadline is None:
+                self.close()
+            raise
         except queue.Full as exc:
             raise ValueError("Runner already has a pending request") from exc
         except queue.Empty as exc:
@@ -243,6 +302,8 @@ class PersistentJSONLRunner:
             self._diagnostic("timeout")
             self.close()
             raise ValueError("Runner failed: TimeoutExpired") from exc
+        finally:
+            self.diagnostics.finish()
         if status != "ok":
             self._diagnostic("worker_response")
             raise ValueError(str(line))

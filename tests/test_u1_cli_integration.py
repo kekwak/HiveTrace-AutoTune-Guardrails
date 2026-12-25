@@ -826,7 +826,7 @@ def test_interrupted_eval_keeps_original_baseline_plan(tmp_path, monkeypatch, ca
         raise cli_events.NativeFailure(cli_events.error_record(code=code, phase="candidate"))
 
     monkeypatch.setattr(u1_bridge, "evaluate", interrupt)
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     argv = ["gt", "eval", "--config", str(path), "--output", str(output)]
     monkeypatch.setattr("sys.argv", argv + (["--baseline-ref", str(ref)] if reuse else []))
     with pytest.raises(SystemExit) as failure:
@@ -912,7 +912,7 @@ def test_interrupted_eval_ignores_existing_output(tmp_path, monkeypatch, capsys)
     output = tmp_path / "old"
     write(output / "candidate/status.json", {"reference_compatibility": {"status": "compatible"}})
     write(output / "status.json", {"baseline_reused": True, "stages": []})
-    monkeypatch.setattr(cli_events, "persist", lambda _: None)
+    monkeypatch.setattr(cli_events, "persist", lambda *_: None)
     monkeypatch.setattr(u1_bridge, "evaluate", Mock(side_effect=KeyboardInterrupt()))
     monkeypatch.setattr(
         "sys.argv",
