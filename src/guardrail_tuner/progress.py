@@ -10,9 +10,12 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
+_DISPLAY_INTERVAL = 30
 
 _LABELS = {
     "startup": "Checking configuration",
@@ -70,6 +73,7 @@ class _Progress:
         self.requests = False
         self.lock = threading.RLock()
         self.start = self.last = time.monotonic()
+        self.last_display = self.start
         self.phase = ""
         self.event: dict[str, Any] | None = None
         self.count = -1
@@ -120,7 +124,13 @@ class _Progress:
                 self.emit(f"{prefix}{self.phase}: no new progress for {age}s", warning)
 
     def observe(
-        self, phase: str, count: int | None, label: str, event: dict[str, Any] | None = None
+        self,
+        phase: str,
+        count: int | None,
+        label: str,
+        event: dict[str, Any] | None = None,
+        *,
+        reconstructed: int = 0,
     ) -> None:
         with self.lock:
             now = time.monotonic()
@@ -138,6 +148,23 @@ class _Progress:
             self.reminder = 30
             if label and changed and not self.requests:
                 self.emit(label)
+                self.last_display = now
+            elif count and now - self.last_display >= _DISPLAY_INTERVAL:
+                # Periodic output follows real work, never the other way round.
+                if self.requests and phase != "quality":
+                    return
+                if phase in ("download", "environment_download"):
+                    detail = f"{count - reconstructed:,} bytes received"
+                    if reconstructed:
+                        detail += f", {reconstructed:,} bytes reconstructed"
+                elif event is not None:
+                    detail = f"{count} batches completed"
+                elif phase == "quality":
+                    detail = f"{count} predictions completed"
+                else:
+                    detail = f"{count} completed"
+                self.emit(f"{label}: {detail}")
+                self.last_display = now
 
 
 @contextmanager
@@ -180,24 +207,67 @@ def evaluation_event(record: dict[str, Any]) -> None:
         current.observe(label, record.get("completed"), "guardrail-tuner: " + label, record)
 
 
-def hub_options(download: Any) -> dict[str, Any]:
-    """Hub 0.x does not always expose a byte callback. Never log a remote name."""
+def hub_download(download: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Count transferred bytes without emitting Hub descriptions or private filenames."""
     current = _active
-    if current is None or "tqdm_class" not in inspect.signature(download).parameters:
-        return {}
+    if current is None:
+        return download(*args, **kwargs)
+    from huggingface_hub import file_download
     from huggingface_hub.utils.tqdm import tqdm
+
+    stage("download")
+    active = True
+    transferred = reconstructed = 0
 
     class Counter(tqdm):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
+            # Recent Xet versions emit separate transfer and reconstruction bars.
+            self.reconstruction = kwargs.get("name") == "huggingface_hub.xet_get"
             super().__init__(*args, **{**kwargs, "disable": True})
 
         def update(self, n: int = 1) -> None:
-            if n > 0 and current is not None and current is _active:
-                with current.lock:
-                    if current.phase == "download":
-                        current.observe("download", current.count + n, "")
+            nonlocal transferred, reconstructed
+            if n < 1 or current is None or current is not _active:
+                return
+            with current.lock:
+                if not active or current.phase != "download":
+                    return
+                if self.reconstruction:
+                    reconstructed += int(n)
+                else:
+                    transferred += int(n)
+                current.observe(
+                    "download",
+                    transferred + reconstructed,
+                    _LABELS["download"],
+                    reconstructed=reconstructed,
+                )
 
-    return {"tqdm_class": Counter}
+    # Hub 0.36 uses this factory for both HTTP and Xet. Keep other threads'
+    # progress contexts intact and restore the factory even on cancellation.
+    factory: Any = getattr(file_download, "_get_progress_bar_context", None)
+    owner = threading.get_ident()
+
+    def context(*a: Any, **kw: Any) -> Any:
+        if threading.get_ident() == owner and kw.get("_tqdm_bar") is None:
+            return Counter()
+        return factory(*a, **kw)
+
+    try:
+        if "tqdm_class" in inspect.signature(download).parameters:
+            kwargs["tqdm_class"] = Counter
+        elif callable(factory):
+            file_download._get_progress_bar_context = context
+        else:
+            current.emit("Hub byte progress unavailable; stall limit applies per file.", True)
+        result = download(*args, **kwargs)
+    finally:
+        with current.lock:
+            active = False
+        if getattr(file_download, "_get_progress_bar_context", None) is context:
+            file_download._get_progress_bar_context = factory
+    stage("data")
+    return result
 
 
 def notice(message: str) -> None:

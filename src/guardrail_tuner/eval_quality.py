@@ -84,15 +84,13 @@ def _quality_imports() -> tuple[Any, Any]:
 def load_rows(adapter: str) -> tuple[list[QualityRow], dict[str, Any]]:
     hf_hub_download, read_table = _quality_imports()
 
-    progress.stage("download")
-    path = hf_hub_download(
+    path = progress.hub_download(
+        hf_hub_download,
         SOURCE,
         "data/tails.parquet",
         repo_type="dataset",
         revision=REVISION,
-        **progress.hub_options(hf_hub_download),
     )
-    progress.stage("data")
     dataset = read_table(
         path, columns=["id", "text", "label", "role", "technique", "lang", "benchmark"]
     ).to_pylist()
@@ -121,7 +119,7 @@ def load_rows(adapter: str) -> tuple[list[QualityRow], dict[str, Any]]:
     }
 
 
-def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack) -> Any:
+def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack, *, offset: int) -> Any:
     lifetime = cleanup.enter_context(ExitStack())
     runtime: Any = None
     remaining = count
@@ -141,7 +139,7 @@ def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack) -> A
                 Prediction(item.id, status, verdict, truncated=answer.get("truncated"))
             )
         remaining -= len(batch)
-        progress.stage("quality", count - remaining)
+        progress.stage("quality", offset + count - remaining)
         if remaining == 0:
             lifetime.close()
         return predictions
@@ -163,7 +161,8 @@ def run_quality(configs: tuple[dict[str, Any], dict[str, Any]], output_dir: Path
         with ExitStack() as cleanup, progress.interruptible():
             return evaluate_quality(
                 rows,
-                *(predict_variant(config, len(rows), cleanup) for config in configs),
+                predict_variant(configs[0], len(rows), cleanup, offset=0),
+                predict_variant(configs[1], len(rows), cleanup, offset=len(rows)),
                 batch_size=1,
                 output_dir=output_dir,
                 dataset_metadata=metadata,

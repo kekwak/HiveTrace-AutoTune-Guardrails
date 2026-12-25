@@ -385,21 +385,145 @@ with (
                 child.kill()
 
 
-def test_download_counts_bytes_not_callback_invocations(monkeypatch):
-    def download(tqdm_class):
-        return tqdm_class(disable=True)
-
-    pytest.importorskip("huggingface_hub.utils.tqdm")
+def test_download_counts_only_current_file_positive_bytes(monkeypatch):
     now = [1.0]
     monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    with progress.session(60, True):
-        progress.stage("download")
-        bar = download(**progress.hub_options(download))
-        with bar:
+    bars = []
+
+    def download(tqdm_class):
+        with tqdm_class(disable=True) as bar:
+            if not bars:
+                bars.append(bar)
+                return
+            now[0] += 10
+            bars[0].update(1)
+            assert progress.remaining_stall() == 50
             bar.update(10)
-            first = progress.remaining_stall()
             now[0] += 2
             bar.update(0)
-            assert progress.remaining_stall() < first
+            assert progress.remaining_stall() == 58
+            now[0] += 59
             bar.update(20)
-            assert progress.remaining_stall() == 60
+            progress.check_stall()
+
+    with progress.session(60, True):
+        progress.hub_download(download)
+        with pytest.raises(progress.StallTimeout, match="download"):
+            progress.hub_download(download)
+
+
+def test_xet_progress_distinguishes_network_and_reconstruction(monkeypatch, capsys):
+    now = [0.0]
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def download(tqdm_class):
+        with (
+            tqdm_class(name="huggingface_hub.xet_get.transfer") as network,
+            tqdm_class(name="huggingface_hub.xet_get") as local,
+        ):
+            now[0] += 15
+            network.update(125)
+            now[0] += 15
+            local.update(256)
+            assert progress.remaining_stall() == 20
+
+    with progress.session(20, False):
+        progress.hub_download(download)
+    assert "125 bytes received, 256 bytes reconstructed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_real_hub_download_observes_bytes_and_restores_hook(tmp_path, monkeypatch, capsys, fail):
+    from huggingface_hub import file_download as hub
+
+    now = [1.0]
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    original = hub._get_progress_bar_context
+    sha = "a" * 40
+    metadata = ("https://example.invalid/PRIVATE", "b" * 40, sha, 4, None, None)
+    monkeypatch.setattr(hub, "_get_metadata_or_catch_error", lambda **kw: metadata)
+    monkeypatch.setattr(hub, "hf_raise_for_status", lambda response: None)
+
+    def chunks(**kwargs):
+        for _ in range(4):
+            now[0] += 16
+            progress.check_stall()
+            yield b"x"
+            assert progress.remaining_stall() == 25
+            if fail:
+                raise ValueError("fixture")
+
+    response = SimpleNamespace(
+        status_code=200, headers={"Content-Length": "4"}, iter_bytes=chunks, iter_content=chunks
+    )
+    if hasattr(hub, "http_stream_backoff"):
+        monkeypatch.setattr(hub, "http_stream_backoff", lambda **kw: nullcontext(response))
+    else:
+        monkeypatch.setattr(hub, "_request_wrapper", lambda **kw: response)
+    outcome = pytest.raises(ValueError, match="fixture") if fail else nullcontext()
+    with progress.session(25, False), outcome:
+        path = progress.hub_download(
+            hub.hf_hub_download,
+            "owner/dataset",
+            "PRIVATE.json",
+            repo_type="dataset",
+            token=False,
+            revision=sha,
+            cache_dir=tmp_path,
+        )
+        assert Path(path).read_bytes() == b"xxxx"
+    assert hub._get_progress_bar_context is original
+    streams = capsys.readouterr()
+    assert not streams.out and "PRIVATE" not in streams.err
+    if not fail:
+        assert streams.err.count("bytes received") == 2
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_series_counts_are_rate_limited_and_do_not_extend_stalls(monkeypatch, capsys, quiet):
+    now = [1.0]
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    event = {"phase": "latency", "variant": "candidate", "bucket": "B1", "batch_size": 8}
+    with progress.session(45, quiet):
+        progress.evaluation_event(event)
+        for i in range(1, 13):
+            now[0] += 5
+            progress.evaluation_event(dict(event, completed=i))
+        now[0] += 31
+        progress.evaluation_event(dict(event, completed=12))
+        assert progress.remaining_stall() == 14
+        now[0] += 14
+        with pytest.raises(progress.StallTimeout):
+            progress.check_stall()
+    streams = capsys.readouterr()
+    assert not streams.out
+    if quiet:
+        assert not streams.err
+    else:
+        assert streams.err.count("batches completed") == 2
+        expected = "latency variant=candidate bucket=B1 batch_size=8: 12 batches completed"
+        assert expected in streams.err
+
+
+def test_quality_progress_spans_both_variants(tmp_path, monkeypatch, capsys):
+    from guardrail_tuner.quality import QualityRow
+
+    now = [1.0]
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    rows = [QualityRow("1", "PRIVATE", "safe"), QualityRow("2", "PRIVATE", "unsafe")]
+    monkeypatch.setattr(eval_quality, "load_rows", lambda adapter: (rows, {}))
+
+    def predict(inputs, **kwargs):
+        progress.stage("request")
+        now[0] += 15
+        progress.stage("inference")
+        return [{"label": "OK"}]
+
+    runtime = SimpleNamespace(predict=predict, close=lambda: None)
+    monkeypatch.setattr(eval_quality, "load_native", lambda config: runtime)
+    cfg = {"variant": {"adapter": "koala"}}
+    with progress.session(None, False):
+        eval_quality.run_quality((cfg, cfg), tmp_path / "output")
+    text = capsys.readouterr().err
+    assert "2 predictions completed" in text and "4 predictions completed" in text
+    assert "PRIVATE" not in text and "Processing request" not in text

@@ -145,16 +145,16 @@ def _download(snapshot, offline):
     _read = _module("v4_data")._read
 
     prefix = _name(snapshot["remote_path"])
-    progress.stage("download")
     kwargs = {
         "repo_id": snapshot["repo"],
         "repo_type": "dataset",
         "revision": revision,
         "local_files_only": offline,
         "token": False,
-        **progress.hub_options(hf_hub_download),
     }
-    manifest = Path(hf_hub_download(filename=f"{prefix}/manifest.json", **kwargs))
+    manifest = Path(
+        progress.hub_download(hf_hub_download, filename=f"{prefix}/manifest.json", **kwargs)
+    )
     if sha(manifest) != snapshot["manifest_sha256"]:
         raise StandardDataError("Standard data manifest checksum mismatch")
     files = _read(manifest)["files"]
@@ -194,9 +194,9 @@ def _install(snapshot, configs, *, source=None, offline=False):
 
                 shutil.copyfile(manifest, staging / "manifest.json")
                 for name in files:
-                    progress.stage("download")
-                    origin = hf_hub_download(filename=f"{prefix}/{name}", **kwargs)
-                    progress.stage("data")
+                    origin = progress.hub_download(
+                        hf_hub_download, filename=f"{prefix}/{name}", **kwargs
+                    )
                     destination = staging / name
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(origin, destination)
