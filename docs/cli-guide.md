@@ -9,8 +9,9 @@ CLI поддерживает Python 3.10+. Установленный wheel пр
 `gt` и `guardrail-tuner` с шестью командами: `inspect`, `plan`, `eval`, `report`,
 `run`, `serve`. Клон и Git для исполнения не нужны. Для установки из
 [GitHub Releases](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/releases)
-скачайте wheel и `SHA256SUMS` одной версии. Из каталога загрузки в отдельной
-CLI-среде на Linux:
+скачайте wheel и `SHA256SUMS` одной версии. Ниже пример для опубликованной
+v0.1.0 в отдельной CLI-среде на Linux. Для другой версии подставьте имя
+скачанного файла. [Изменения v0.2.0](releases/v0.2.0.md) требуют новой сборки.
 
 ```bash
 sha256sum -c SHA256SUMS
@@ -20,12 +21,22 @@ gt --help
 
 Базовая поставка включает `huggingface-hub` и `packaging`, но не модельный CUDA-стек.
 Extra `serve` устанавливает FastAPI/Uvicorn, `quality` — PyArrow для Parquet.
+В v0.2.0 добавлен extra `onnx` для проверки переданного графа.
 CLI проверяет зависимости выбранного режима до установки модельной среды
 и замеров. Устанавливайте недостающий extra в среду CLI.
-В checkout для разработки:
+Для проверки v0.2.0 до публикации соберите wheel из корня репозитория
+с этой версией и установите в отдельную активную CLI-среду:
 
 ```bash
-uv sync --locked --extra serve --extra quality
+uv build --wheel
+python -m pip install './dist/guardrail_tuner-0.2.0-py3-none-any.whl[serve,quality,onnx]'
+gt plan --help
+```
+
+Вместо установки wheel для разработки в клоне:
+
+```bash
+uv sync --locked --extra serve --extra quality --extra onnx
 uv run --locked --no-sync gt --help
 ```
 
@@ -101,7 +112,7 @@ stderr; `--quiet` отключает его, но не ошибки. `report` ч
 
 ### Сравнение с готовым ONNX
 
-Используйте сборку с `gt plan --onnx`: опубликованный wheel v0.1.0 этот флаг не содержит.
+Используйте v0.2.0 с `gt plan --onnx`: опубликованный wheel v0.1.0 этот флаг не содержит.
 Установите extra `onnx` в окружении CLI (из клона: `uv sync --locked --extra onnx --extra serve`).
 Он нужен для проверки графа на CPU. Измерение и запуск используют CUDA в отдельном
 модельном окружении. Передавайте только доверенные файлы: проверка схемы не изолирует код.
@@ -167,9 +178,12 @@ gt plan protectai/deberta-v3-base-prompt-injection-v2 --output plan.json
 
 ## Запуск без датасета
 
-Эти возможности относятся к текущим исходникам, не к ранее выпущенному wheel.
-Для одного запроса и API не нужно ждать `eval`. В первом терминале
-[контейнера](container.md) выполните:
+Уже в v0.1.0 по готовому пресету можно было выполнить `plan → run` или
+`plan → serve` без скачивания корпуса и без `eval`. В v0.2.0 для этих
+сценариев в собственном `baseline.json` можно не указывать `data`, `buckets`
+и `batch_sizes_by_bucket`. Для замера скорости корпус по-прежнему нужен.
+
+В первом терминале [контейнера](container.md) выполните:
 
 ```bash
 cd /workspace
