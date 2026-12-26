@@ -9,13 +9,13 @@ CLI поддерживает Python 3.10+. Установленный wheel пр
 `gt` и `guardrail-tuner` с шестью командами: `inspect`, `plan`, `eval`, `report`,
 `run`, `serve`. Клон и Git для исполнения не нужны. Для установки из
 [GitHub Releases](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/releases)
-скачайте wheel и `SHA256SUMS` одной версии. Ниже пример для опубликованной
-v0.1.0 в отдельной CLI-среде на Linux. Для другой версии подставьте имя
-скачанного файла. [Изменения v0.2.0](releases/v0.2.0.md) требуют новой сборки.
+скачайте wheel и `SHA256SUMS` одной версии. Ниже пример для
+[v0.2.1](releases/v0.2.1.md) в отдельной CLI-среде на Linux.
+Для другой версии подставьте имя скачанного файла.
 
 ```bash
 sha256sum -c SHA256SUMS
-python -m pip install './guardrail_tuner-0.1.0-py3-none-any.whl[serve,quality]'
+python -m pip install './guardrail_tuner-0.2.1-py3-none-any.whl[serve,quality,onnx]'
 gt --help
 ```
 
@@ -24,12 +24,11 @@ Extra `serve` устанавливает FastAPI/Uvicorn, `quality` — PyArrow 
 В v0.2.0 добавлен extra `onnx` для проверки переданного графа.
 CLI проверяет зависимости выбранного режима до установки модельной среды
 и замеров. Устанавливайте недостающий extra в среду CLI.
-Для проверки v0.2.0 до публикации соберите wheel из корня репозитория
-с этой версией и установите в отдельную активную CLI-среду:
+Для локальной сборки v0.2.1 из исходников выполните в корне репозитория:
 
 ```bash
 uv build --wheel
-python -m pip install './dist/guardrail_tuner-0.2.0-py3-none-any.whl[serve,quality,onnx]'
+python -m pip install './dist/guardrail_tuner-0.2.1-py3-none-any.whl[serve,quality,onnx]'
 gt plan --help
 ```
 
@@ -112,7 +111,7 @@ stderr; `--quiet` отключает его, но не ошибки. `report` ч
 
 ### Сравнение с готовым ONNX
 
-Используйте v0.2.0 с `gt plan --onnx`: опубликованный wheel v0.1.0 этот флаг не содержит.
+Флаг `gt plan --onnx` доступен начиная с v0.2.0.
 Установите extra `onnx` в окружении CLI (из клона: `uv sync --locked --extra onnx --extra serve`).
 Он нужен для проверки графа на CPU. Измерение и запуск используют CUDA в отдельном
 модельном окружении. Передавайте только доверенные файлы: проверка схемы не изолирует код.
