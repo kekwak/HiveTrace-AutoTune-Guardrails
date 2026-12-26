@@ -15,7 +15,7 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def get(path, *, allow_missing=False):
+def get(path, *, allow_missing=False, operation="package lookup"):
     connection = http.client.HTTPSConnection("api.github.com", timeout=30)
     try:
         connection.request(
@@ -28,14 +28,26 @@ def get(path, *, allow_missing=False):
             },
         )
         response = connection.getresponse()
-        if allow_missing and response.status == 404:
+        missing = allow_missing and response.status == 404
+        if response.status != 200 and not missing:
+            # Never echo error bodies, URLs, or arbitrary header values into Actions logs.
+            request_id = response.getheader("X-GitHub-Request-Id") or ""
+            detail = ""
+            if re.fullmatch(r"[0-9A-Fa-f:]{1,80}", request_id):
+                detail = f" (request ID {request_id})"
+            raise SystemExit(f"GitHub Packages {operation} failed: HTTP {response.status}{detail}")
+        try:
+            data = json.load(response)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise SystemExit(f"Invalid JSON in GitHub Packages {operation}") from None
+        if missing:
+            message = data.get("message") if isinstance(data, dict) else None
             require(
-                json.load(response).get("message") in ("Not Found", "Package not found."),
+                message == "Package not found."
+                or (path.startswith("/orgs/") and message == "Not Found"),
                 "Ambiguous 404",
             )
             return None
-        require(response.status == 200, f"Package query failed: HTTP {response.status}")
-        data = json.load(response)
         require(data is not None, "Empty package response")
         return data
     finally:
@@ -44,8 +56,12 @@ def get(path, *, allow_missing=False):
 
 def pages(path):
     separator = "&" if "?" in path else "?"
+    listing = "version listing" if path.endswith("/versions") else "package listing"
     for page in range(1, 101):
-        rows = get(f"{path}{separator}per_page=100&page={page}")
+        rows = get(
+            f"{path}{separator}per_page=100&page={page}",
+            operation=f"{listing} page {page}",
+        )
         require(isinstance(rows, list), "Invalid package listing")
         yield from rows
         if len(rows) < 100:
@@ -74,13 +90,16 @@ def check(repository, name, tag, state, pushed=None):
         )
     package = get(path, allow_missing=new and not pushed)
     if new and not pushed:
-        # A 404 alone cannot distinguish a hidden package from an unused name.
-        # Require the owner's SHA-specific approval AND a consistent visible listing.
         require(package is None, "Expected an unused package name")
-        listing = base + "?package_type=container"
         if personal:
-            listing += "&visibility=public"
-        for row in pages(listing):
+            # Actions can read the named package but fails to list user containers.
+            # The owner's SHA-specific approval must also cover hidden packages.
+            return
+        for row in pages(base + "?package_type=container"):
+            require(
+                isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"],
+                "Invalid package listing entry",
+            )
             require(row["name"].lower() != name, "Conflict in package listing")
         return
 
