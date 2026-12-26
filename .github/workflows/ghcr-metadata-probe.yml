@@ -14,73 +14,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I - <<'PY'
-          import http.client, json, os, re
-          base = "/users/kekwak/packages"
-          listing = base + "?package_type=container&visibility=public&per_page=100&page=1"
-          versions = ("2022-11-28", "2026-03-10")
-          words = set("""
-              api access account accounts actor admin allowed anonymous app application apps as at
-              auth authenticated authentication authorization authorized available bad bearer bot by
-              can cannot client code conflict container container_registry could credentials currently
-              denied disable disabled docker does endpoint enterprise error exceed exceeds expected
-              failed field fine grained for forbidden format from get github granular has have header
-              id identifier identity installation integration internal invalid is issue key limit list
-              listing logged login missing must name namespace no not npm of on only operation or org
-              organization organizations owner owners package packages package_type page pagination
-              parameter parameters params path payload per per_page permission permissions personal
-              policy private public query read reference registry repo repository repositories request
-              requests required requires resource response rest role scope scopes service subject
-              supported target that the this to token tokens too type types unavailable unauthorized
-              unknown unsupported url use used user username users valid validation value version
-              visibility with without write you your are an a be in and it unable was found
-              graphql invalid_request missing_field unprocessable already_exists custom
-          """.split())
-
-          def terms(value):
-              if not isinstance(value, str):
-                  return "-"
-              parts = re.findall(r"[a-z_]+", value.lower())[:32]
-              return " ".join(t if t in words else "_" for t in parts) or "-"
-
-          for name, path, version in (
-              ("lookup", base + "/container/guardrail-tuner", None),
-              ("original", listing, None),
-              ("v2022", listing, versions[0]),
-              ("v2026", listing, versions[1]),
-              ("npm", listing.replace("package_type=container", "package_type=npm"), None),
-          ):
+          import http.client, json, os
+          base = "/users/kekwak/packages?package_type="
+          suffix = "&visibility=public&per_page=100&page=1"
+          for kind in ("container", "npm"):
               con = http.client.HTTPSConnection("api.github.com", timeout=15)
               try:
-                  headers = {
+                  con.request("GET", base + kind + suffix, headers={
                       "User-Agent": "guardrail-tuner-release",
                       "Authorization": "Bearer " + os.environ["GH_TOKEN"],
                       "Accept": "application/vnd.github+json",
-                  }
-                  if version:
-                      headers["X-GitHub-Api-Version"] = version
-                  con.request("GET", path, headers=headers)
+                  })
                   res = con.getresponse()
-                  rid = res.getheader("X-GitHub-Request-Id") or ""
-                  selected = res.getheader("X-GitHub-Api-Version-Selected")
-                  print("probe", name, res.status, selected if selected in versions else "-",
-                        rid if re.fullmatch("[A-Fa-f0-9:]{1,80}", rid) else "-")
                   data = json.load(res)
-                  if res.status == 200:
-                      print("shape", "list" if isinstance(data, list) else "other")
-                  elif isinstance(data, dict):
-                      print("message", terms(data.get("message")))
-                      errors = data.get("errors")
-                      if isinstance(errors, list):
-                          for item in errors[:3]:
-                              if isinstance(item, dict):
-                                  for field in ("resource", "field", "code", "message"):
-                                      print("nested", field, terms(item.get(field)))
-                              else:
-                                  print("nested text", terms(item))
-                      elif errors is not None:
-                          print("nested other", terms(errors))
+                  outcome = "other"
+                  if res.status == 400 and isinstance(data, dict):
+                      if data.get("message") == "Invalid argument.":
+                          outcome = "exact-invalid-argument"
+                  if res.status == 200 and isinstance(data, list):
+                      outcome = "valid-list"
+                  print("result", kind, res.status, outcome)
               except Exception:
-                  print("probe-error", name)
+                  print("probe-error", kind)
               finally:
                   con.close()
           PY
