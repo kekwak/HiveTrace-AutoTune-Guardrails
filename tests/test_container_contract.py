@@ -38,51 +38,107 @@ def registry(monkeypatch, package=PACKAGE, rows=(VERSION,)):
     monkeypatch.setattr(release, "pages", lambda path: iter(rows))
 
 
-@pytest.mark.parametrize("message", ["Not Found", "Package not found.", "Unexpected response"])
-def test_personal_first_release_needs_public_conflict_checks(monkeypatch, message):
-    owner = dict(REPO["owner"], type="User")
-    repo = dict(REPO, owner=owner)
-    path = "/users/Team/packages"
-    package = path + "/container/tuner"
-    listing = path + "?package_type=container&visibility=public&per_page=100&page=1"
-    responses = {package: (404, {"message": message}), listing: (200, [])}
+PERSONAL = dict(REPO, owner=dict(REPO["owner"], type="User"))
+LOOKUP = "/users/Team/packages/container/tuner"
+
+
+def package_api(monkeypatch, responses, request_id=None):
     calls = []
 
     class Connection:
-        def request(self, method, url, headers):
+        def request(self, method, path, headers):
             assert method == "GET"
-            self.url = url
-            calls.append(url)
+            calls.append(path)
 
         def getresponse(self):
-            status, data = responses[self.url]
-            result = io.BytesIO(json.dumps(data).encode())
+            status, data = responses[len(calls) - 1]
+            result = io.BytesIO(data if isinstance(data, bytes) else json.dumps(data).encode())
             result.status = status
+            result.getheader = lambda key: request_id
             return result
 
         def close(self):
             pass
 
+    monkeypatch.setattr(release.http.client, "HTTPSConnection", lambda *a, **kw: Connection())
+    return calls
+
+
+def test_personal_first_release_checks_only_named_package(monkeypatch):
     monkeypatch.setenv("GH_TOKEN", "test")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
-    monkeypatch.setattr(release.http.client, "HTTPSConnection", lambda *a, **kw: Connection())
-    if message == "Unexpected response":
-        with pytest.raises(SystemExit, match="Ambiguous 404"):
-            release.check(repo, "tuner", TAG, "confirmed-free")
-        return
-    release.check(repo, "tuner", TAG, "confirmed-free")
-    assert calls == [package, listing]
-    responses[listing] = (403, {})
-    with pytest.raises(SystemExit, match="403"):
-        release.check(repo, "tuner", TAG, "confirmed-free")
+    calls = package_api(monkeypatch, [(404, {"message": "Package not found."})])
+    release.check(PERSONAL, "tuner", TAG, "confirmed-free")
     with pytest.raises(SystemExit, match="authenticated registry"):
-        release.check(repo, "tuner", TAG, "confirmed-free", pushed=DIGEST)
-    responses[listing] = (200, [PACKAGE])
-    with pytest.raises(SystemExit, match="Conflict"):
-        release.check(repo, "tuner", TAG, "confirmed-free")
-    responses[package] = (200, dict(PACKAGE, owner=owner, visibility="public"))
-    with pytest.raises(SystemExit, match="unused"):
-        release.check(repo, "tuner", TAG, "confirmed-free")
+        release.check(PERSONAL, "tuner", TAG, "confirmed-free", pushed=DIGEST)
+    assert calls == [LOOKUP]
+
+
+@pytest.mark.parametrize(
+    "status, data, error",
+    [
+        (200, PACKAGE, "unused package name"),
+        (200, None, "Empty package response"),
+        (404, {"message": "Not Found"}, "Ambiguous 404"),
+        (404, {"message": "Unexpected response"}, "Ambiguous 404"),
+        (404, [], "Ambiguous 404"),
+        (404, b"private", "Invalid JSON"),
+        (400, {"message": "private"}, "package lookup failed: HTTP 400"),
+        (403, {}, "package lookup failed: HTTP 403"),
+        (500, {}, "package lookup failed: HTTP 500"),
+    ],
+)
+def test_personal_lookup_failure_stops_before_push(monkeypatch, status, data, error):
+    commands = []
+
+    def docker(cmd, **kwargs):
+        commands.append(cmd[1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "release")
+    monkeypatch.setenv("GITHUB_ACTOR", "test-actor")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("CHECKED_IMAGE_ID", IMAGE_ID)
+    monkeypatch.setenv("GH_TOKEN", "private")
+    monkeypatch.setattr(release.subprocess, "run", docker)
+    request_id = "A0:B1:CD" if status == 400 else "private\n::error::"
+    calls = package_api(monkeypatch, [(status, data)], request_id)
+    with pytest.raises(SystemExit, match=error) as exc:
+        release.publish(PERSONAL, "tuner", TAG, "confirmed-free", TARGET)
+    assert ("A0:B1:CD" in str(exc.value)) == (status == 400)
+    assert "private" not in str(exc.value)
+    assert commands == ["tag", "login"]
+    assert calls == [LOOKUP]
+
+
+@pytest.mark.parametrize(
+    "status, data, error",
+    [
+        (200, [], None),
+        (200, [{"name": "TuNeR"}], "Conflict in package listing"),
+        (200, [{"name": None}], "Invalid package listing entry"),
+        (400, {}, "package listing page 2 failed: HTTP 400"),
+        (200, b"private", "Invalid JSON in GitHub Packages package listing page 2"),
+    ],
+)
+def test_org_first_release_still_checks_all_pages(monkeypatch, status, data, error):
+    monkeypatch.setenv("GH_TOKEN", "test")
+    responses = [
+        (404, {"message": "Not Found"}),
+        (200, [{"name": f"other-{n}"} for n in range(100)]),
+        (status, data),
+    ]
+    calls = package_api(monkeypatch, responses)
+    if error:
+        with pytest.raises(SystemExit, match=error):
+            release.check(REPO, "tuner", TAG, "confirmed-free")
+    else:
+        release.check(REPO, "tuner", TAG, "confirmed-free")
+    assert calls == [
+        "/orgs/Team/packages/container/tuner",
+        "/orgs/Team/packages?package_type=container&per_page=100&page=1",
+        "/orgs/Team/packages?package_type=container&per_page=100&page=2",
+    ]
 
 
 @pytest.mark.parametrize("attempt", [None, "", "0", "2", "01"])
@@ -123,8 +179,13 @@ def test_personal_public_keeps_rest_verification(monkeypatch):
     ],
 )
 def test_personal_remote_digest_and_receipt(monkeypatch, tmp_path, remote):
-    repo = dict(REPO, owner=dict(REPO["owner"], type="User"))
     summary = tmp_path / "summary"
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps({"action": "published", "release": {"tag_name": TAG}, "repository": PERSONAL})
+    )
+    sha = "f" * 40
+    monkeypatch.setattr(release.sys, "argv", ["release.py", "--publish"])
     monkeypatch.setattr(
         release.os,
         "environ",
@@ -134,23 +195,18 @@ def test_personal_remote_digest_and_receipt(monkeypatch, tmp_path, remote):
             "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_ACTOR": "test-actor",
             "GH_TOKEN": "test-stdin-only",
-            "GITHUB_SHA": "f" * 40,
+            "GITHUB_SHA": sha,
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_REF": "refs/tags/" + TAG,
+            "GHCR_PACKAGE": "tuner",
+            "GHCR_STATE": "confirmed-free",
+            "GHCR_APPROVAL": f"{TARGET}@{sha} confirmed-free",
             "GITHUB_STEP_SUMMARY": str(summary),
         },
     )
-    checks = []
+    checks = package_api(monkeypatch, [(404, {"message": "Package not found."})])
     configs = set()
     commands = []
-
-    def get(path, **kw):
-        checks.append(path)
-        assert kw == {"allow_missing": True}
-        return None
-
-    def pages(path):
-        checks.append(path)
-        assert path == "/users/Team/packages?package_type=container&visibility=public"
-        return []
 
     def docker(cmd, *, env, input, **kw):
         assert "GH_TOKEN" not in env and "test-stdin-only" not in str(cmd)
@@ -172,17 +228,15 @@ def test_personal_remote_digest_and_receipt(monkeypatch, tmp_path, remote):
             output = remote
         return subprocess.CompletedProcess(cmd, 0, stdout=output)
 
-    monkeypatch.setattr(release, "get", get)
-    monkeypatch.setattr(release, "pages", pages)
     monkeypatch.setattr(release.subprocess, "run", docker)
     success = remote is not None and remote.startswith(("Name:", f"Digest: {DIGEST}\nManifests:"))
     if success:
-        release.publish(repo, "tuner", TAG, "confirmed-free", TARGET)
+        release.main()
     else:
         with pytest.raises(subprocess.CalledProcessError if remote is None else SystemExit):
-            release.publish(repo, "tuner", TAG, "confirmed-free", TARGET)
+            release.main()
     assert commands == ["tag", "login", "image", "push", "buildx"]
-    assert len(checks) == 2 and len(configs) == 1
+    assert checks == [LOOKUP] and len(configs) == 1
     assert all(not path.exists() for path in configs)
     text = summary.read_text()
     assert all(
@@ -192,10 +246,11 @@ def test_personal_remote_digest_and_receipt(monkeypatch, tmp_path, remote):
     assert ("matches push receipt" in text) == success
 
 
-def test_free_name_needs_specific_approval(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("repo", [REPO, PERSONAL])
+def test_free_name_needs_specific_approval(monkeypatch, tmp_path, capsys, repo):
     event = tmp_path / "event.json"
     event.write_text(
-        json.dumps({"action": "published", "release": {"tag_name": TAG}, "repository": REPO})
+        json.dumps({"action": "published", "release": {"tag_name": TAG}, "repository": repo})
     )
     sha = "f" * 40
     target = "ghcr.io/team/tuner:" + TAG
@@ -205,6 +260,7 @@ def test_free_name_needs_specific_approval(monkeypatch, tmp_path, capsys):
         "environ",
         {
             "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_REF": "refs/tags/" + TAG,
             "GITHUB_SHA": sha,
             "GHCR_PACKAGE": "tuner",
@@ -215,12 +271,12 @@ def test_free_name_needs_specific_approval(monkeypatch, tmp_path, capsys):
     registry(monkeypatch, None, [])
     with pytest.raises(SystemExit, match="approval"):
         release.main()
+    monkeypatch.setenv("GHCR_APPROVAL", f"{target}@{'a' * 40} confirmed-free")
+    with pytest.raises(SystemExit, match="approval"):
+        release.main()
     monkeypatch.setenv("GHCR_APPROVAL", f"{target}@{sha} confirmed-free")
     release.main()
     assert capsys.readouterr().out.strip() == target
-    registry(monkeypatch, None, [PACKAGE])
-    with pytest.raises(SystemExit, match="Conflict"):
-        release.main()
     registry(monkeypatch, dict(PACKAGE, visibility="public"))
     with pytest.raises(SystemExit, match="unused"):
         release.main()
