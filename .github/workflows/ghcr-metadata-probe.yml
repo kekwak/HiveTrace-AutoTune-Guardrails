@@ -16,38 +16,71 @@ jobs:
           python3 -I - <<'PY'
           import http.client, json, os, re
           base = "/users/kekwak/packages"
-          listing = base + "?package_type=container"
-          page = "&per_page=100&page=1"
-          for name, path in (
-              ("lookup", base + "/container/guardrail-tuner"),
-              ("public listing", listing + "&visibility=public" + page),
-              ("default listing", listing + page),
-              ("public listing without pagination", listing + "&visibility=public"),
-              ("default listing without pagination", listing),
-              ("versions", base + "/container/guardrail-tuner/versions?per_page=100&page=1"),
+          listing = base + "?package_type=container&visibility=public&per_page=100&page=1"
+          versions = ("2022-11-28", "2026-03-10")
+          words = set("""
+              api access account accounts actor admin allowed anonymous app application apps as at
+              auth authenticated authentication authorization authorized available bad bearer bot by
+              can cannot client code conflict container container_registry could credentials currently
+              denied disable disabled docker does endpoint enterprise error exceed exceeds expected
+              failed field fine grained for forbidden format from get github granular has have header
+              id identifier identity installation integration internal invalid is issue key limit list
+              listing logged login missing must name namespace no not npm of on only operation or org
+              organization organizations owner owners package packages package_type page pagination
+              parameter parameters params path payload per per_page permission permissions personal
+              policy private public query read reference registry repo repository repositories request
+              requests required requires resource response rest role scope scopes service subject
+              supported target that the this to token tokens too type types unavailable unauthorized
+              unknown unsupported url use used user username users valid validation value version
+              visibility with without write you your are an a be in and it unable was found
+              graphql invalid_request missing_field unprocessable already_exists custom
+          """.split())
+
+          def terms(value):
+              if not isinstance(value, str):
+                  return "-"
+              parts = re.findall(r"[a-z_]+", value.lower())[:32]
+              return " ".join(t if t in words else "_" for t in parts) or "-"
+
+          for name, path, version in (
+              ("lookup", base + "/container/guardrail-tuner", None),
+              ("original", listing, None),
+              ("v2022", listing, versions[0]),
+              ("v2026", listing, versions[1]),
+              ("npm", listing.replace("package_type=container", "package_type=npm"), None),
           ):
               con = http.client.HTTPSConnection("api.github.com", timeout=15)
               try:
-                  con.request("GET", path, headers={
+                  headers = {
                       "User-Agent": "guardrail-tuner-release",
                       "Authorization": "Bearer " + os.environ["GH_TOKEN"],
                       "Accept": "application/vnd.github+json",
-                  })
+                  }
+                  if version:
+                      headers["X-GitHub-Api-Version"] = version
+                  con.request("GET", path, headers=headers)
                   res = con.getresponse()
                   rid = res.getheader("X-GitHub-Request-Id") or ""
-                  print(name, res.status, rid if re.fullmatch("[A-Fa-f0-9:]{1,80}",rid) else "-")
+                  selected = res.getheader("X-GitHub-Api-Version-Selected")
+                  print("probe", name, res.status, selected if selected in versions else "-",
+                        rid if re.fullmatch("[A-Fa-f0-9:]{1,80}", rid) else "-")
                   data = json.load(res)
-                  if isinstance(data, dict) and res.status == 404:
-                      print("recognized 404", data.get("message") in ("Not Found", "Package not found."))
-                  if isinstance(data, list):
-                      print("valid list", all(isinstance(row,dict) and "name" in row for row in data))
-                  elif isinstance(data,dict) and res.status != 200:
-                      message = str(data.get("message","")).lower()
-                      for key in ("integration","github app","installation","user token","user access","visibility","authentication","resource not accessible","permission","page","not found","bad request","scope","package_type","private","unsupported","public","personal access token","organization","repository","user","token","must be","not supported","not allowed","invalid","required","not available","access","container","cannot","exceed","pagination","package name","only"):
-                          if key in message:
-                              print("category:",key)
+                  if res.status == 200:
+                      print("shape", "list" if isinstance(data, list) else "other")
+                  elif isinstance(data, dict):
+                      print("message", terms(data.get("message")))
+                      errors = data.get("errors")
+                      if isinstance(errors, list):
+                          for item in errors[:3]:
+                              if isinstance(item, dict):
+                                  for field in ("resource", "field", "code", "message"):
+                                      print("nested", field, terms(item.get(field)))
+                              else:
+                                  print("nested text", terms(item))
+                      elif errors is not None:
+                          print("nested other", terms(errors))
               except Exception:
-                  print("request or decoding failed")
+                  print("probe-error", name)
               finally:
                   con.close()
           PY
