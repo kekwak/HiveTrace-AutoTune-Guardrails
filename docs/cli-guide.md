@@ -10,12 +10,12 @@ CLI поддерживает Python 3.10+. Установленный wheel пр
 `run`, `serve`. Клон и Git для исполнения не нужны. Для установки из
 [GitHub Releases](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/releases)
 скачайте wheel и `SHA256SUMS` одной версии. Ниже пример для
-[v0.2.1](releases/v0.2.1.md) в отдельной CLI-среде на Linux.
+[v0.2.2](releases/v0.2.2.md) в отдельной CLI-среде на Linux.
 Для другой версии подставьте имя скачанного файла.
 
 ```bash
 sha256sum -c SHA256SUMS
-python -m pip install './guardrail_tuner-0.2.1-py3-none-any.whl[serve,quality,onnx]'
+python -m pip install './guardrail_tuner-0.2.2-py3-none-any.whl[serve,quality,onnx]'
 gt --help
 ```
 
@@ -24,11 +24,11 @@ Extra `serve` устанавливает FastAPI/Uvicorn, `quality` — PyArrow 
 В v0.2.0 добавлен extra `onnx` для проверки переданного графа.
 CLI проверяет зависимости выбранного режима до установки модельной среды
 и замеров. Устанавливайте недостающий extra в среду CLI.
-Для локальной сборки v0.2.1 из исходников выполните в корне репозитория:
+Для локальной сборки v0.2.2 из исходников выполните в корне репозитория:
 
 ```bash
 uv build --wheel
-python -m pip install './dist/guardrail_tuner-0.2.1-py3-none-any.whl[serve,quality,onnx]'
+python -m pip install './dist/guardrail_tuner-0.2.2-py3-none-any.whl[serve,quality,onnx]'
 gt plan --help
 ```
 

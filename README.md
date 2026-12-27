@@ -7,7 +7,7 @@ Guardrail Tuner подбирает оптимизации для guardrail-мо�
 [Протокол измерений](docs/measurement_protocol_v1.md) · [Результаты RTX 5090](results/u1_handoff/2026-12-15-v6/README.md) ·
 [Разработка](CONTRIBUTING.md)
 
-[Что изменилось в v0.2.1](docs/releases/v0.2.1.md) ·
+[Что изменилось в v0.2.2](docs/releases/v0.2.2.md) ·
 [Docker и запуск на Runpod](docs/container.md) ·
 [Опубликованные сборки](https://github.com/kekwak/HiveTrace-AutoTune-Guardrails/releases)
 
