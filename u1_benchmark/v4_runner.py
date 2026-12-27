@@ -12,7 +12,7 @@ from .v4_config import (ACCEPTANCE_VERSION, ONNX_PLACEMENT_FORMAT, PROTOCOL_VERS
 from .v4_data import DataError, load_speed, verified
 from .v4_evidence import check_reference, check_requested_lock, copy_reference, immutable, read_reference, source_inventory, source_path, ReferenceMismatch
 from .v4_planning import cells, execution_plan, group_identity
-from .v4_privacy import public_config, public_monitoring
+from .v4_privacy import TENSOR_ROLE_ENCODING, public_config, public_monitoring
 
 
 def input_indices(data):
@@ -165,6 +165,7 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
                          if relative_sources else {})
         resolved = {"schema_version": 4, "result_version": RESULT_VERSION, "protocol_version": PROTOCOL_VERSION,
                     "acceptance_version": ACCEPTANCE_VERSION, "excluded_cells": excluded,
+                    "tensor_role_encoding": TENSOR_ROLE_ENCODING,
                     "config": public_config(cfg), "config_sha256": digest(cfg),
                     "variant_identities": {k: digest(cfg[k]) for k in ("baseline", "candidate") if k in cfg},
                     "source_inventory": sources, "environment": environment,

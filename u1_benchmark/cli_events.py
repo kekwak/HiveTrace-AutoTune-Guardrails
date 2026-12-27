@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+from .precision import PrecisionError
+
 EVENT_FILE = "U1_CLI_EVENTS_FILE"
 PHASES = {
     "environment",
@@ -48,6 +50,7 @@ ACTIONS = {
     "unsupported_input": "Check the message roles and input token limit for this model.",
     "onnx_invalid": "Check the ONNX graph, external data and hashes; rebuild with gt plan --onnx.",
     "invalid_configuration": "Verify the configuration and input contract.",
+    "invalid_archive": "Check the original archive and restore missing or damaged files.",
     "environment_missing": "Use --setup-env with a supported lock or supply an environment.",
     "reference_incompatible": "Use a complete baseline with matching data and execution settings.",
     "checkpoint_access": "Check Hugging Face authorization and checkpoint access in the worker.",
@@ -88,6 +91,7 @@ TYPES = set(TYPE_CODES) | {
     "FileNotFoundError",
     "PermissionError",
     "RuntimeError",
+    "PrecisionError",
     "ImportError",
     "ModuleNotFoundError",
     "AssertionError",
@@ -164,6 +168,8 @@ def sanitize(record):
             else "UnknownError",
         )
         result["action"] = ACTIONS[result["code"]]
+        if record.get("precision_error_type") == "PrecisionError":
+            result["precision_error_type"] = "PrecisionError"
         if type(record.get("returncode")) is int:
             result["returncode"] = record["returncode"]
         # Frame names and paths are reduced to trusted repository locations.
@@ -190,6 +196,10 @@ def _source_names():
 def error_record(error=None, *, phase=None, code=None, returncode=None):
     if isinstance(error, NativeFailure):
         return error.record
+    # The guard remains fatal, but must not hide the operation that failed.
+    drift = isinstance(error, PrecisionError) and error.operation_error is not None
+    if drift:
+        error = error.operation_error
     kind = type(error).__name__ if error is not None else "UnknownError"
     # Generic ValueError during runtime is not proof of a configuration error.
     inferred = TYPE_CODES.get(kind, "runtime_failure")
@@ -217,6 +227,7 @@ def error_record(error=None, *, phase=None, code=None, returncode=None):
             "phase": phase or _phase,
             "code": code or inferred,
             "error_type": kind,
+            "precision_error_type": "PrecisionError" if drift else None,
             "frames": frames,
             "returncode": returncode,
             **_job,

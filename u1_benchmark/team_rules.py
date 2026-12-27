@@ -2,9 +2,11 @@
 
 import inspect
 import re
-from contextlib import contextmanager, nullcontext
+import warnings
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
+from threading import get_ident
 from types import SimpleNamespace
 
 from .core import digest
@@ -73,6 +75,37 @@ def rules_module():
 
     load_cli()
     return importlib.import_module("guardrail_tuner.rules")
+
+
+@contextmanager
+def _flex_compile_scope():
+    """Keep Transformers' native block mask traceable under fullgraph."""
+    from torch._dynamo import callback_handler, config
+    from torch._dynamo.callback import CallbackTrigger
+
+    # Transformers passes _compile=True to create_block_mask. Torch 2.11
+    # warns inside the trace, but cannot trace warnings.warn or serialize it
+    # in the config recorded *after* tracing. Limit the patch to compilation.
+    owner = get_ident()
+    with ExitStack() as trace, ExitStack() as hooks:
+
+        def start(event):
+            if get_ident() == owner and event.callback_trigger == CallbackTrigger.DYNAMO:
+                trace.enter_context(
+                    config.patch(
+                        ignore_logging_functions=config.ignore_logging_functions | {warnings.warn}
+                    )
+                )
+
+        def end(event):
+            if get_ident() == owner and event.callback_trigger == CallbackTrigger.DYNAMO:
+                trace.close()
+
+        callback_handler.register_start_callback(start)
+        hooks.callback(callback_handler.remove_start_callback, start)
+        callback_handler.register_end_callback(end)
+        hooks.callback(callback_handler.remove_end_callback, end)
+        yield
 
 
 class RuleAdapter:
@@ -696,6 +729,22 @@ class RuleAdapter:
             raise ValueError("Unsupported optimized output contract")
         from .team_tensor import TensorPath
 
+        compile_flex = "c6" in active and "u4" in active
+        if compile_flex:
+            # HF branches on fast_all(mask), which is data-dependent under fullgraph.
+            # Check every request before graph reuse; keep the native causal masks.
+            if values.get("use_cache") is not False or values.get("past_key_values") is not None:
+                raise ValueError("Compiled C6 requires use_cache=False and no past state")
+            mask = values.get("attention_mask")
+            if mask is not None:
+                if (
+                    len(shape) != 2
+                    or shape[0] != 1
+                    or tuple(mask.shape) != shape
+                    or not bool((mask == 1).all())
+                ):
+                    raise ValueError("Compiled C6 requires a single unpadded input")
+                values = {k: v for k, v in values.items() if k != "attention_mask"}
         key = ("u4" in active, "u1" in active)
         if key not in self.paths:
             self.paths[key] = TensorPath(
@@ -706,7 +755,8 @@ class RuleAdapter:
             )
         path = self.paths[key]
         path.preparing = self.preparing
-        output = path(values)
+        with _flex_compile_scope() if compile_flex else nullcontext():
+            output = path(values)
         if boundary is not None:
             evidence = self.metadata["team_rules"]["boundary"]
             observed = {
@@ -764,6 +814,9 @@ class RuleAdapter:
                 except Exception:
                     self.metadata["rule_cleanup_failed"] = True
                 raise
+        # Quality reuses the loaded model across sizes. Keep compiled paths,
+        # but only attest shapes prepared in this group, including its tail.
+        self.observed.clear()
         self.preparing = True
         try:
             self.native.prepare_batch_backend(batches)
@@ -774,6 +827,8 @@ class RuleAdapter:
             # Largest shapes first, so later CUDA graphs fit into blocks of the shared pool.
             for key in sorted(shapes, key=lambda s: s[0] * s[1], reverse=True):
                 self.request_batch(shapes[key])
+                if self.spec["adapter"] == "d3_decision":
+                    self._active(*key)
             if any("u4" in r["applied"] for r in self.observed.values()) and not self.compile_count:
                 raise ValueError("Requested compiled boundary did not execute")
             if any(
@@ -787,6 +842,7 @@ class RuleAdapter:
         self.metadata["prepared_compile_count"] = self.compile_count
         self.metadata["team_rules"].update(
             prepared_shapes=[list(s) for s in shapes],
+            observed_scopes=list(self.observed.values()),
             graph_policy=self.graph_policy,
             capture_count=self.capture_count,
             compiled_targets=sorted(
@@ -854,7 +910,8 @@ class RuleAdapter:
             observed_scopes=list(self.observed.values()),
             graph_policy=self.graph_policy,
         )
-        proof["team_rules"] = evidence
+        # Later forwards (e.g. a singleton quality tail) update the live scope.
+        proof["team_rules"] = deepcopy(evidence)
         self.metadata.update(team_rules=evidence, backend_proof=proof, batch_backend_proof=proof)
         return proof
 

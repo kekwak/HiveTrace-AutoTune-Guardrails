@@ -66,6 +66,8 @@ def hang():
 class Runtime:
     def predict(self, inputs):
         record("predict", inputs=inputs)
+        if inputs == ["fail"]:
+            raise NotImplementedError("private inference detail")
         if inputs == ["hang"] or inputs == [[{"role": "user", "content": "hang"}]]:
             hang()
         if inputs == ["slow"]:
@@ -79,9 +81,13 @@ class Runtime:
 
     def close(self):
         record("close")
+        if os.environ["GT_PROCESS_MODE"] == "child_slow_close":
+            time.sleep(2)
+            record("cleanup_done")
 
 def load(config):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN
+                  if os.environ["GT_PROCESS_MODE"] == "child_ignores_term" else signal.SIG_DFL)
     record("load")
     if os.environ["GT_PROCESS_MODE"] == "load_hang":
         hang()
@@ -203,6 +209,8 @@ class Adapter:
 
     def set_graph_policy(self, policy):
         self.graph_policy = policy
+        if os.environ["GT_PROCESS_MODE"] == "load_slow_close_error":
+            time.sleep(7)
 
     def index(self, value):
         return {"total_tokens": len(value)}
@@ -220,10 +228,10 @@ class Adapter:
 
     def close(self):
         self.runtime.close()
-        if os.environ["GT_PROCESS_MODE"] == "child_close_error":
+        if os.environ["GT_PROCESS_MODE"] in ("child_close_error", "load_slow_close_error"):
             raise RuntimeError("private child cleanup detail")
 
-if os.environ["GT_PROCESS_MODE"] == "child_close_error":
+if os.environ["GT_PROCESS_MODE"] != "child_ignores_term":
     def interrupted(*_):
         raise KeyboardInterrupt
 
@@ -236,6 +244,11 @@ if os.environ["GT_PROCESS_MODE"] == "child_close_error":
 module("v4_adapters").load_adapter = lambda *args: Adapter()
 module("v4_evidence").configure_gpu = lambda *args: None
 module("v4_evidence").check_requested_lock = lambda *args: None
+
+def diagnostic(typ, error, tb):
+    module("cli_events").failure(error, stderr=True)
+
+sys.excepthook = diagnostic
 config = json.loads(Path(sys.argv[sys.argv.index("--config") + 1]).read_text())
 module("cli_integration").infer_session(config, sys.stdin, sys.stdout, root)
 """
@@ -442,6 +455,110 @@ def _serve(
         finally:
             # Workers can create a separate session, so clean their recorded groups too.
             groups = {process.pid} | {event["pgid"] for event in server.events()}
+            for group in groups - {os.getpgrp()}:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "mode,text,timeout,stall_timeout,code,error_type",
+    [
+        ("normal", "first", 10, 10, None, None),
+        ("child_close_error", "first", 10, 10, "runtime_failure", "RuntimeError"),
+        ("child_close_error", "fail", 10, 10, "unsupported_backend", "NotImplementedError"),
+        ("child_close_error", "slow", 1, 10, "timeout", "UnknownError"),
+        ("child_close_error", "slow", 10, 1, "stall_timeout", "StallTimeout"),
+        ("child_slow_close", "first", 10, 10, "runtime_failure", "RuntimeError"),
+        ("child_slow_close", "fail", 10, 10, "unsupported_backend", "NotImplementedError"),
+        ("child_slow_close", "slow", 1, 10, "timeout", "UnknownError"),
+        ("child_ignores_term", "first", 10, 10, "runtime_failure", "RuntimeError"),
+        ("load_slow_close_error", "first", 1, 10, "timeout", "UnknownError"),
+    ],
+)
+def test_run_checks_child_close_and_preserves_primary_failure(
+    tmp_path, mode, text, timeout, stall_timeout, code, error_type
+):
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    execution = _v2_config(fixture, native_session=True)
+    execution["timeout_seconds"] = timeout
+    config = tmp_path / "plan.json"
+    config.write_text(json.dumps({"execution": execution}))
+    env = {
+        **os.environ,
+        "GT_PROCESS_FIXTURE": str(fixture),
+        "GT_PROCESS_MODE": mode,
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+        "CUDA_VISIBLE_DEVICES": "",
+    }
+    env.pop("U1_CLI_EVENTS_FILE", None)
+    command = [
+        sys.executable,
+        "-m",
+        "guardrail_tuner",
+        "run",
+        "--config",
+        str(config),
+        "--text",
+        text,
+        "--stall-timeout",
+        str(stall_timeout),
+        "--quiet",
+    ]
+    with subprocess.Popen(
+        command,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        observer = Server(process, 0, fixture)
+        try:
+            stdout, stderr = process.communicate(timeout=15)
+            assert process.returncode == (1 if code else 0)
+            result = json.loads(stdout)
+            if code:
+                assert result["status"] == "failed"
+                assert result["code"] == code
+                assert result["error_type"] == error_type
+                if code == "timeout":
+                    assert result["phase"] == (
+                        "load" if mode == "load_slow_close_error" else "inference"
+                    )
+                diagnostic = Path(result["diagnostic_path"]).read_text()
+                assert "private child cleanup detail" not in diagnostic
+                assert "private inference detail" not in diagnostic
+                if text == "first" and code == "runtime_failure":
+                    stored = json.loads(diagnostic)
+                    assert result["phase"] == stored["phase"] == "shutdown"
+                    assert type(result["returncode"]) is int
+                    assert result["returncode"] == stored["returncode"]
+                    assert result["returncode"] == (
+                        1 if mode == "child_close_error" else -signal.SIGKILL
+                    )
+            else:
+                assert result["outputs"] == [{"label": "OK"}]
+            assert "private child cleanup detail" not in stdout + stderr
+            assert "private inference detail" not in stdout + stderr
+            events = observer.events()
+            assert [e["inputs"] for e in events if e["kind"] == "predict"] == (
+                [] if mode == "load_slow_close_error" else [[text]]
+            )
+            assert sum(e["kind"] == "load" for e in events) == 1
+            if mode != "child_ignores_term":
+                assert sum(e["kind"] == "close" for e in events) == 1
+            if mode == "child_slow_close":
+                assert not any(e["kind"] == "cleanup_done" for e in events)
+            for event in events:
+                if event["kind"] == "staged":
+                    assert not Path(event["directory"]).exists()
+            observer.assert_children_stopped(time.monotonic() + 3)
+        finally:
+            groups = {process.pid} | {event["pgid"] for event in observer.events()}
             for group in groups - {os.getpgrp()}:
                 try:
                     os.killpg(group, signal.SIGKILL)
@@ -689,16 +806,34 @@ def test_sigint_after_http_success_reports_cleanup_failure(tmp_path, mode, error
         assert "Exception in thread" not in log
 
 
-def test_sigint_detects_failed_adapter_close_in_child_after_http_200(tmp_path):
-    with _serve(tmp_path, mode="child_close_error", native_session=True) as server:
+@pytest.mark.parametrize("mode", ["child_close_error", "child_slow_close", "child_ignores_term"])
+def test_sigint_detects_failed_adapter_close_in_child_after_http_200(tmp_path, mode):
+    with _serve(tmp_path, mode=mode, native_session=True) as server:
         server.wait_for(server.ready)
         assert server.request("/infer", ["first"])[0] == 200
         deadline = time.monotonic() + 10
         server.process.send_signal(signal.SIGINT)
         server.wait_failed_exit(deadline)
+        assert server.process.returncode == 1
         server.assert_children_stopped(deadline)
-        assert any(e["kind"] == "close" for e in server.events())
+        if mode != "child_ignores_term":
+            assert any(e["kind"] == "close" for e in server.events())
         assert "Worker shutdown failed: RuntimeError" in (tmp_path / "serve.log").read_text()
+
+
+def test_second_sigint_during_child_cleanup_explicitly_accepts_sigkill(tmp_path):
+    with _serve(tmp_path, mode="child_slow_close", native_session=True) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["first"])[0] == 200
+        deadline = time.monotonic() + 10
+        server.process.send_signal(signal.SIGINT)
+        server.wait_event("close")
+        assert server.process.poll() is None
+        server.process.send_signal(signal.SIGINT)
+        assert server.process.wait(timeout=deadline - time.monotonic()) == 0
+        server.assert_children_stopped(deadline)
+        assert not any(e["kind"] == "cleanup_done" for e in server.events())
+        assert "Worker shutdown failed" not in (tmp_path / "serve.log").read_text()
 
 
 def test_inference_deadline_survives_simultaneous_cleanup_failures(tmp_path):
@@ -734,7 +869,7 @@ def test_second_interrupt_ends_drain_and_reaps_hung_worker(tmp_path):
             deadline = time.monotonic() + 10
             server.process.send_signal(signal.SIGINT)
             assert active.result(timeout=3)[0] == 503
-        server.process.wait(timeout=deadline - time.monotonic())
+        assert server.process.wait(timeout=deadline - time.monotonic()) == 0
         server.assert_children_stopped(deadline)
 
 
@@ -903,7 +1038,9 @@ def test_worker_stop_returns_first_error_and_always_closes_runtime(runner_error,
             with pytest.raises(type(error)) as caught:
                 await completion
             assert caught.value is error
-        runner.close.assert_called_once_with(deadline=deadline)
+        runner.close.assert_called_once_with(
+            deadline=deadline, force_requested=control.force_requested.is_set
+        )
         runtime.close.assert_called_once_with()
         await asyncio.sleep(0)
         repeated = control.stop(runtime, deadline=deadline + 10)
@@ -976,7 +1113,9 @@ def test_worker_stop_rejects_completion_after_shared_deadline(monkeypatch):
         try:
             with pytest.raises(serve_process.WorkerDeadlineExceeded):
                 await control.stop(runtime, deadline=3.0)
-            runner.close.assert_called_once_with(deadline=3.0)
+            runner.close.assert_called_once_with(
+                deadline=3.0, force_requested=control.force_requested.is_set
+            )
             runtime.close.assert_called_once_with()
         finally:
             control._thread.join(timeout=1)

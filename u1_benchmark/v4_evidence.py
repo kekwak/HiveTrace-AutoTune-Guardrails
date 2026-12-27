@@ -184,6 +184,9 @@ def reference_folder(path):
                 target = (root / entry.filename).resolve()
                 if not target.is_relative_to(root) or (entry.external_attr >> 16) & 0o170000 == 0o120000:
                     raise ConfigurationError("Unsafe archive member")
+                if target.name == "archive_status.json" and (
+                        entry.is_dir() or (entry.external_attr >> 16) & 0o170000 not in (0, 0o100000)):
+                    raise ConfigurationError("Invalid archive receipt")
                 # Only profile evidence is needed alongside JSON. Keep gzip
                 # bytes opaque; never expand trace payloads during replay.
                 profile = (target.name in PROFILE_TRACES and target.parent.name.isdecimal()
@@ -227,28 +230,43 @@ def _read_reference(path):
                     or rel.startswith("jobs/") and p.name in {"job.json", "result.json"}):
                 evidence[rel] = p.read_text()
         identity = sha(path) if Path(path).is_file() else digest(evidence)
-        _project_reference(evidence, resolved)
+        _project_reference(evidence, resolved, verified.get("precision"))
         return {"resolved": resolved, "files": evidence, "excluded_cells": verified.get("excluded_cells", []),
                 "resume": verified.get("resume"),
                 "sha256": identity}
 
 
-def _project_reference(files, resolved):
+def _project_reference(files, resolved, verified_precision):
     """Sanitize the verified legacy copy only. Keep the original reference identity."""
-    from .v4_privacy import clean_evidence, private_values, public_external, public_monitoring
+    from .v4_privacy import (TENSOR_ROLE_ENCODING, clean_backend_proof, clean_evidence, clean_metadata, private_values,
+                             public_external, public_monitoring, public_precision)
     from .v4_resume import PARENT_FILES
 
     private = private_values([], resolved["config"]["baseline"])
 
-    def project(snapshot):
+    def project(snapshot, job_names):
         cfg = snapshot["config"]
         baseline = public_external(cfg["baseline"], archived=True)
         check = snapshot.get("monitoring_validation")
         monitoring = public_monitoring(check, environment_identity(snapshot["environment"]))
-        if baseline == cfg["baseline"] and monitoring == check:
+        # Never infer the encoding from a role's spelling: legacy adapters
+        # could use literal names that look like the new aliases.
+        changed_roles = False
+        if "tensor_role_encoding" not in snapshot:
+            for name in job_names:
+                result_name = name.removesuffix("job.json") + "result.json"
+                if result_name not in files:  # Optional legacy memory evidence.
+                    continue
+                result = json.loads(files[result_name])
+                passport = result.get("metadata", {}).get("precision")
+                if passport and public_precision(passport) != passport:
+                    changed_roles = True
+                    break
+        if baseline == cfg["baseline"] and monitoring == check and not changed_roles:
             return False
         cfg["baseline"] = baseline
         snapshot["monitoring_validation"] = monitoring
+        snapshot["tensor_role_encoding"] = TENSOR_ROLE_ENCODING
         return True
 
     # Changing a snapshot changes the hashes in its jobs and preflight proofs.
@@ -257,17 +275,24 @@ def _project_reference(files, resolved):
         files[name] = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
         return hashlib.sha256(files[name].encode()).hexdigest()
 
-    def rebind(snapshot, ledger, job_names):
+    def rebind(snapshot, ledger, job_names, encoded):
         state = json.loads(files[ledger])
         state["resolved_sha256"] = snapshot
         proofs = {}
         for name in sorted(job_names):
             job = json.loads(files[name])
             result_name = name.removesuffix("job.json") + "result.json"
+            if result_name not in files and job["stage"] == "memory" and resolved["result_version"] == 4:
+                job["resolved_sha256"] = snapshot
+                save(name, job)
+                continue
             result = json.loads(files[result_name])
-            for field in ("metadata", "backend_proof", "size"):
+            if "metadata" in result:
+                result["metadata"] = clean_metadata(result["metadata"], private, encoded=encoded)
+            for field in ("backend_proof", "size"):
                 if field in result and private:
-                    result[field] = clean_evidence(result[field], private)
+                    clean = clean_backend_proof if field == "backend_proof" else clean_evidence
+                    result[field] = clean(result[field], private)
             old_hash = hashlib.sha256(files[result_name].encode()).hexdigest()
             job["resolved_sha256"] = result["resolved_sha256"] = snapshot
             for record in (job, result):
@@ -283,27 +308,39 @@ def _project_reference(files, resolved):
                 stage["result_sha256"] = new_hash
         return save(ledger, state)
 
-    changed = project(resolved)
+    encoded = "tensor_role_encoding" in resolved
+    summary = json.loads(files["summary.json"])
+    if not isinstance(summary, dict):
+        raise ValueError("Invalid reference summary")
+    # The saved summary may predate role encoding, or have been rebuilt since.
+    # Reuse the projection from verified workers instead of hashing aliases twice.
+    refresh_precision = "precision" in summary and summary["precision"] != verified_precision
     jobs = {name for name in files if name.endswith("/job.json")}
+    changed = False
     if "resume" in resolved:
         resume = resolved["resume"]
         jobs.difference_update(resume["files"])
         parent = json.loads(files[PARENT_FILES[0]])
         private.extend(private_values([], parent["config"]["baseline"]))
-        if project(parent):
+        inherited = [name for name in resume["files"] if name.endswith("/job.json")]
+        parent_encoded = "tensor_role_encoding" in parent
+        if project(parent, inherited):
             changed = True
             resume["parent_sha256"] = save(PARENT_FILES[0], parent)
-            inherited = [name for name in resume["files"] if name.endswith("/job.json")]
-            resume["state_sha256"] = rebind(resume["parent_sha256"], PARENT_FILES[1], inherited)
+            resume["state_sha256"] = rebind(resume["parent_sha256"], PARENT_FILES[1], inherited,
+                                            parent_encoded)
             resume["files"] = {k: hashlib.sha256(files[k].encode()).hexdigest() for k in resume["files"]}
-    if changed:
+    if project(resolved, jobs) or changed:
         snapshot = save("resolved_run.json", resolved)
-        rebind(snapshot, "status.json", jobs)
-        summary = json.loads(files["summary.json"])
+        rebind(snapshot, "status.json", jobs, encoded)
         for worker in summary.get("worker_evidence", []):
             if "size" in worker and private:
                 worker["size"] = clean_evidence(worker["size"], private)
         summary["resolved_sha256"] = snapshot
+        changed = True
+    if refresh_precision:
+        summary["precision"] = verified_precision
+    if changed or refresh_precision:
         save("summary.json", summary)
 
 

@@ -2,9 +2,11 @@
 import math
 import random
 from collections import defaultdict
+from fractions import Fraction
 from functools import lru_cache
 
 from .core import score_check
+from .v4_config import supported_acceptance
 
 
 def quantile(values, q):
@@ -78,7 +80,27 @@ def unpaired(baseline, candidate, q=.95):
             "ratio_interval_95": [quantile(draws, .025), quantile(draws, .975)]}
 
 
-def assess_reference(baseline, candidate, aa, threshold=.20):
+def _above_target(p95, threshold, acceptance_version, baseline, candidate):
+    if acceptance_version == 1:
+        # Historical reports compared the binary floating-point reduction.
+        return 1 - p95["ratio"] > threshold
+
+    def exact_p95(blocks):
+        values = sorted(v for block in blocks for v in block)
+        lower, remainder = divmod((len(values) - 1) * 95, 100)
+        a = Fraction(str(values[lower]))
+        if not remainder:
+            return a
+        b = Fraction(str(values[lower + 1]))
+        return a + (b - a) * Fraction(remainder, 100)
+
+    # Interpolate raw decimals at the exact rank, not the reported float p95s.
+    return exact_p95(candidate) < exact_p95(baseline) * (1 - Fraction(str(threshold)))
+
+
+def assess_reference(baseline, candidate, aa, threshold=.20, *, acceptance_version=1):
+    if not supported_acceptance(acceptance_version):
+        raise ValueError("Unsupported acceptance policy")
     p95, p50 = unpaired(baseline, candidate), unpaired(baseline, candidate, .5)
     a = [quantile(block, .95) for block in baseline]
     b = [quantile(block, .95) for block in candidate]
@@ -94,7 +116,10 @@ def assess_reference(baseline, candidate, aa, threshold=.20):
         reasons.append("inconsistent_direction_against_reference")
     if p95["ratio_interval_95"][1] >= 1:
         reasons.append("interval_includes_no_improvement")
-    status = "inconclusive" if reasons else "pass" if gain > threshold else "below_target"
+    status = "inconclusive"
+    if not reasons:
+        passed = _above_target(p95, threshold, acceptance_version, baseline, candidate)
+        status = "pass" if passed else "below_target"
     if (-gain > max(envelope, drift_a, drift_b)
             and all(value > p95["baseline_ms"] for value in b)
             and p95["ratio_interval_95"][0] > 1):
@@ -131,7 +156,9 @@ def compare_scores(baseline, candidate):
             "p99_abs_delta_p": quantile(deltas, .99), "max_abs_delta_logit_margin": max(margins)}
 
 
-def assess(ab, aa, threshold=.20):
+def assess(ab, aa, threshold=.20, *, acceptance_version=1):
+    if not supported_acceptance(acceptance_version):
+        raise ValueError("Unsupported acceptance policy")
     p95, p50 = paired(ab), paired(ab, .5)
     control = [quantile(a, .95) for a, _ in ab]
     drift = max(control) / min(control) - 1
@@ -147,7 +174,11 @@ def assess(ab, aa, threshold=.20):
         reasons.append("inconsistent_direction")
     if p95["ratio_interval_95"][1] >= 1:
         reasons.append("interval_includes_no_improvement")
-    status = "inconclusive" if reasons else ("pass" if gain > threshold else "below_target")
+    status = "inconclusive"
+    if not reasons:
+        baseline, candidate = zip(*ab, strict=True)
+        passed = _above_target(p95, threshold, acceptance_version, baseline, candidate)
+        status = "pass" if passed else "below_target"
     # A consistently slower candidate is a negative result, not uncertain speedup.
     if (-gain > max(envelope, drift)
             and all(r > 1 for r in p95["block_ratios"])

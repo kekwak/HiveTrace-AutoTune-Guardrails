@@ -5,9 +5,11 @@ import json
 import re
 import shlex
 import sys
+import zlib
 from importlib import import_module
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 
 from . import progress
 from .model_env import EnvironmentError as ModelEnvironmentError
@@ -168,6 +170,7 @@ def _plan(args: argparse.Namespace) -> int:
         make_onnx_plan,
         make_plan,
         read_document,
+        require_full_run,
         resolve_preset,
         sdk_metadata,
         write_document,
@@ -198,6 +201,7 @@ def _plan(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
+    require_full_run(raw)
     spec = raw["baseline"]
     if not isinstance(spec, dict):
         raise ValueError("Expected a baseline object")
@@ -481,14 +485,15 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         if args.command == "report":
             from .u1_bridge import display_report, offline_report
 
-            result = offline_report(args.input)
-            print(
-                json.dumps(
-                    result if args.debug else display_report(result, args.input),
-                    indent=2,
-                    ensure_ascii=False,
-                )
-            )
+            try:
+                result = offline_report(args.input)
+                shown = result if args.debug else display_report(result, args.input)
+            except (ValueError, KeyError, TypeError, BadZipFile, zlib.error, EOFError) as error:
+                events = module("cli_events")
+                raise events.NativeFailure(
+                    events.error_record(error, phase="report", code="invalid_archive")
+                ) from error
+            print(json.dumps(shown, indent=2, ensure_ascii=False))
             return 0
         if args.command in ("run", "serve"):
             from .u1_bridge import (
@@ -582,6 +587,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     observation.errors[0]
                     if observation
                     and observation.errors
+                    and diagnostic_phase != "quality"
                     and not isinstance(exc, progress.StallTimeout)
                     else events.error_record(exc, phase=diagnostic_phase)
                 )
@@ -664,6 +670,16 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     {
                         "status": "failed",
                         **{k: diagnostic[k] for k in ("error_type", "code", "phase")},
+                        **(
+                            {"precision_error_type": "PrecisionError"}
+                            if diagnostic.get("precision_error_type") == "PrecisionError"
+                            else {}
+                        ),
+                        **(
+                            {"returncode": diagnostic["returncode"]}
+                            if type(diagnostic.get("returncode")) is int
+                            else {}
+                        ),
                         "command": args.command,
                         "action": action,
                         "diagnostic_path": path,

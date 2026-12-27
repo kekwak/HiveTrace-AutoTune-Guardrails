@@ -106,6 +106,23 @@ class ReferenceCompatibilityTests(unittest.TestCase):
                                   for p in baseline.root.rglob("*") if p.is_file()})
         self.assertIn("lifecycle", (candidate.root / "summary.md").read_text())
 
+    def test_original_boundary_decision_and_strict_replay_do_not_mix(self):
+        archive = historical.Archive(self.root, mode="confirm", monitoring=False)
+        reuse_format(archive)
+        for path in archive.workers:
+            job = read(path / "job.json")
+            if job["stage"] == "latency":
+                latency = .7 if job["variant"] == "candidate" else .875
+                archive.mutate(path, lambda v: [r.update(latency_ms=latency) for r in v["rows"]])
+        for version, expected in ((1, "pass"), (2, "below_target")):
+            archive.resolved["acceptance_version"] = version
+            archive.refreeze()
+            report = build(self.root, save=False)
+            self.assertEqual(report["acceptance_version"], version)
+            cell = report["cells"]["custom/4"]
+            self.assertEqual(cell["speed_status"], expected)
+            self.assertEqual(cell["verdicts"]["acceptance_version"], version)
+
     def test_new_confirm_monitoring_is_informational_and_design_is_paired(self):
         archive = historical.Archive(self.root, mode="confirm", monitoring=False)
         reuse_format(archive)

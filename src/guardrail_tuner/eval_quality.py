@@ -125,11 +125,19 @@ def predict_variant(config: dict[str, Any], count: int, cleanup: ExitStack, *, o
     remaining = count
     mapping = VERDICTS[config["variant"]["adapter"]]
 
+    def close_runtime(_type: Any, error: BaseException | None, _traceback: Any) -> None:
+        try:
+            runtime.close()
+        except Exception:
+            # Cleanup must not replace an interrupted or failed prediction.
+            if error is None:
+                raise
+
     def predict(batch: list[QualityInput]) -> list[Prediction]:
         nonlocal runtime, remaining
         if runtime is None:
             runtime = load_native(config)
-            lifetime.callback(runtime.close)
+            lifetime.push(close_runtime)
         answers = runtime.predict([item.text for item in batch], quality=True)
         predictions = []
         for item, answer in zip(batch, answers, strict=True):
@@ -171,6 +179,8 @@ def run_quality(configs: tuple[dict[str, Any], dict[str, Any]], output_dir: Path
         if not output_dir.exists():
             output_dir.mkdir(parents=True)
             _write_json(output_dir / "status.json", {"status": "incomplete"})
-        if isinstance(exc, (KeyboardInterrupt, progress.StallTimeout)):
+        if isinstance(
+            exc, (KeyboardInterrupt, progress.StallTimeout, module("cli_events").NativeFailure)
+        ):
             raise
         raise RuntimeError("Quality evaluation failed") from exc

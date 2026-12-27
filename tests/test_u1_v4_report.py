@@ -7,14 +7,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from u1_benchmark.core import digest, read, sha, write
 from u1_benchmark.v4_config import LEGACY_PROTOCOL_VERSION as PROTOCOL_VERSION, validate_config
-from u1_benchmark.v4_evidence import environment_identity
+from u1_benchmark.v4_evidence import environment_identity, read_reference
 from u1_benchmark.v4_planning import schedule, smoke_plans
-from u1_benchmark.v4_report import _quantization, agreement, build, frozen_config, metrics, table
+from u1_benchmark.v4_report import _quantization, _record_rule_proofs, agreement, build, frozen_config, metrics, table
 
 
 def answer(label="class_a"):
@@ -221,6 +222,43 @@ class V4ReportTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", str(tool), *map(str, arguments)], capture_output=True, text=True)
         self.assertNotIn("Traceback", result.stderr)
         return result.returncode, json.loads(result.stdout)
+
+    def test_legacy_double_scrubbed_latency_copy_replays_and_remains_reusable(self):
+        archive = Archive(self.root)
+        for directory in archive.workers:
+            stage = read(directory / "job.json")["stage"]
+            marker = "[redacted-input]" if stage == "preflight" else "[redacted-[redacted-input]]"
+            proof = {"kernels": ["native", "name=" + marker]}
+            archive.mutate(directory, lambda value: value.update(backend_proof=proof))
+        archive.refreeze()
+        archive.state["status"] = "baseline_complete"
+        write(self.root / "status.json", archive.state)
+        report = build(self.root)
+        self.assertEqual(report["status"], "baseline_complete")
+        self.assertEqual(read_reference(self.root)["excluded_cells"], [])
+        archive.mutate(archive.worker(), lambda v: v["backend_proof"]["kernels"].pop(0))
+        self.assertIn("latency_backend_proof_mismatch", build(self.root, save=False)["errors"])
+
+    def test_legacy_copy_exception_is_one_way_and_never_relaxes_rule_checks(self):
+        source = {"implementation": "[redacted-input]", "team_rules": {"applied": ["u4"]}}
+        copy = {**source, "implementation": "[redacted-[redacted-input]]"}
+        job = {"variant": "candidate"}
+        for policy, hashed, proof, copied in (
+            (2, False, source, copy),
+            (1, True, source, copy),
+            (1, False, copy, source),
+            (1, False, source, {**copy, "team_rules": {"applied": ["u1"]}}),
+            (1, False, source, {**copy, "implementation": "other"}),
+        ):
+            with self.subTest(policy=policy, hashed=hashed, copied=copied):
+                evidence = SimpleNamespace(resolved={"acceptance_version": policy}, rule_records=[])
+                preflight = {"backend_proof": proof}
+                if hashed:
+                    preflight["fixed_metadata_sha256"] = digest("metadata")
+                with self.assertRaisesRegex(ValueError, "latency_backend_proof_mismatch"):
+                    _record_rule_proofs(evidence, {"candidate": (job, preflight)},
+                                        [(job, {"backend_proof": copied})])
+                self.assertEqual(evidence.rule_records, [])
 
     def test_baseline_complete_without_profiles_or_memory(self):
         archive = Archive(self.root)
@@ -738,6 +776,71 @@ class V4ReportTests(unittest.TestCase):
         Archive(self.root, count=399)
         self.assertIn("full_speed_requires_400_unique_ids", build(self.root, save=False)["errors"])
 
+    def test_preflight_digests_are_optional_only_for_a_whole_legacy_variant(self):
+        archive = Archive(self.root, sizes=(2, 4))
+        self.assertTrue(build(self.root, save=False)["complete"])
+        first, second = [path for path in archive.workers
+                         if read(path / "job.json")["stage"] == "preflight"]
+        archive.mutate(first, lambda v: v.update(fixed_metadata_sha256=digest("same")))
+        archive.refreeze()
+        self.assertIn("worker_fixed_metadata_mismatch", build(self.root, save=False)["errors"])
+        archive.mutate(second, lambda v: v.update(fixed_metadata_sha256=None))
+        archive.refreeze()
+        self.assertIn("invalid_fixed_metadata_sha256", build(self.root, save=False)["errors"])
+        archive.mutate(second, lambda v: v.update(fixed_metadata_sha256=digest("same")))
+        archive.refreeze()
+        self.assertTrue(build(self.root, save=False)["complete"])
+
+    def test_legacy_role_names_are_projected_once_in_reference_and_summary(self):
+        from u1_benchmark.v4_evidence import copy_reference, read_reference
+        from u1_benchmark.v4_privacy import TENSOR_ROLE_ENCODING
+
+        base = Archive(self.root / "base")
+        secret = "/local/legacy/weights"
+        alias = "role-sha256:" + digest(secret)
+        role = {"dtypes": ["float32"], "device_type": "cpu"}
+        for path in base.workers:
+            base.mutate(path, lambda v: v["metadata"]["precision"].update(
+                version=2, tensor_roles={secret: role, alias: role, "readout": role}))
+        base.refreeze()
+        memory = base.add({"stage": "memory", "variant": "baseline"}, {})
+        (memory / "result.json").unlink()
+        write(base.root / "status.json", base.state)
+        original_report = build(base.root)
+        self.assertNotIn(secret, json.dumps(original_report))
+        self.assertEqual(original_report["memory_status"], "unavailable")
+        base.state["status"] = original_report["status"]
+        write(base.root / "status.json", base.state)
+        # Recreate the original legacy summary, before public role projection.
+        original_report["precision"]["precision"]["baseline"]["tensor_roles"] = {
+            secret: role, alias: role, "readout": role}
+        write(base.root / "summary.json", original_report)
+        source = Path(shutil.make_archive(str(base.root), "zip", base.root))
+        before = sha(source)
+        reference = read_reference(source)
+        self.assertEqual(sha(source), before)
+        self.assertNotIn(secret, json.dumps(reference["files"]))
+        copy_reference(reference, self.root / "copy")
+        embedded = self.root / "copy/reference"
+        replay = build(embedded, save=False)
+        self.assertEqual(replay["status"], "baseline_complete", replay["errors"])
+        self.assertEqual(replay["precision"], read(embedded / "summary.json")["precision"])
+        roles = replay["precision"]["precision"]["baseline"]["tensor_roles"]
+        self.assertEqual(set(roles), {"readout", alias, "role-sha256:" + digest(alias)})
+        self.assertEqual(read_reference(embedded)["files"], reference["files"])
+        search = Archive(self.root / "search", "search")
+        search.resolved["tensor_role_encoding"] = TENSOR_ROLE_ENCODING
+        for path in search.workers:
+            search.mutate(path, lambda v: v["metadata"]["precision"].update(version=2, tensor_roles=roles))
+        search.refreeze()
+        copy_reference(reference, search.root)
+        result = build(search.root, save=False)
+        self.assertTrue(result["complete"], result["errors"])
+        self.assertEqual(result["precision"]["precision"]["baseline"]["tensor_roles"], roles)
+        latency = base.worker("latency").relative_to(base.root)
+        (search.root / "reference" / latency / "result.json").unlink()
+        self.assertFalse(build(search.root, save=False)["complete"])
+
     def test_search_reuses_embedded_reference_without_paired_interval(self):
         baseline = Archive(self.root / "base")
         search = Archive(self.root / "search", "search")
@@ -888,13 +991,17 @@ class V4ReportTests(unittest.TestCase):
     def test_quality_precision_failure_invalidates_partial_predictions(self):
         archive = Archive(self.root, "quality")
         path = archive.worker("quality")
-        archive.mutate(path, lambda v: v.update(status="failed", error_type="PrecisionError"))
-        archive.state["stages"][archive.workers.index(path)]["status"] = "failed"
-        write(self.root / "status.json", archive.state)
-        result = build(self.root, save=False)
-        self.assertEqual(result["status"], "incomplete")
-        self.assertIn("quality_precision_failure", result["quality"]["errors"])
-        self.assertFalse(result["quality"]["quality_by_batch_size"]["1"]["variants"]["baseline"]["quality_evaluated"])
+        for failure in ({"status": "failed", "error_type": "PrecisionError"},
+                        {"status": "timeout", "error_type": "TimeoutError", "precision_error_type": "PrecisionError"}):
+            with self.subTest(failure=failure):
+                archive.mutate(path, lambda v: v.update(failure))
+                archive.state["stages"][archive.workers.index(path)]["status"] = failure["status"]
+                write(self.root / "status.json", archive.state)
+                result = build(self.root, save=False)
+                self.assertEqual(result["status"], "incomplete")
+                self.assertIn("quality_precision_failure", result["quality"]["errors"])
+                item = result["quality"]["quality_by_batch_size"]["1"]["variants"]["baseline"]
+                self.assertFalse(item["quality_evaluated"])
 
     def test_table_keeps_distinct_environments_and_corpora(self):
         roots = [self.root / str(i) for i in range(3)]

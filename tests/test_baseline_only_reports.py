@@ -448,11 +448,16 @@ def test_separate_cli_quality_does_not_change_speed_replay(tmp_path):
     baseline = Archive(tmp_path / "base")
 
     def runner(cfg, directory):
-        Archive(directory, "search").reference(baseline)
-        return {"status": build(directory, save=False)["status"]}
+        candidate = Archive(directory, "search")
+        candidate.reference(baseline)
+        return {
+            **build(directory, save=False),
+            "reference_compatibility": {"status": "compatible"},
+        }
 
     live = cli_integration.evaluate(archive_plan(tmp_path), root, str(baseline.root), runner=runner)
     assert live["complete"]
+    assert live["baseline_reused"]
     write(root / "quality/status.json", {"status": "incomplete"})
     assert u1_bridge.offline_report(root) == live
     (root / "quality/status.json").unlink()

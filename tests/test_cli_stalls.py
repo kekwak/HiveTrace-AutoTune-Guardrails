@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -18,6 +19,120 @@ from test_u1_cli_integration import plan
 from guardrail_tuner import cli, eval_quality, model_env, progress, standard_data
 from guardrail_tuner import u1_bridge as bridge
 from u1_benchmark import cli_events
+from u1_benchmark.precision import PrecisionError
+
+
+@pytest.mark.parametrize("primary", [None, ValueError("primary inference failure")])
+def test_runner_context_preserves_primary_failure(primary):
+    from guardrail_tuner.jsonl_process import PersistentJSONLRunner
+
+    cleanup = RuntimeError("private child cleanup detail")
+    runner = PersistentJSONLRunner.__new__(PersistentJSONLRunner)
+    runner.close = Mock(side_effect=cleanup)
+    expected = primary if primary is not None else cleanup
+    with pytest.raises(type(expected)) as caught:
+        with runner:
+            if primary is not None:
+                raise primary
+    assert caught.value is expected
+    runner.close.assert_called_once_with()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal status")
+def test_post_kill_interrupt_cannot_hide_failed_close():
+    from guardrail_tuner.jsonl_process import PersistentJSONLRunner
+
+    runner = PersistentJSONLRunner.__new__(PersistentJSONLRunner)
+    runner.closed = False
+    runner.process = Mock(stdin=None, stdout=None, stderr=None)
+    runner.process.poll.side_effect = [None, -signal.SIGKILL, -signal.SIGKILL]
+    runner.process.wait.side_effect = [subprocess.TimeoutExpired("worker", 1), -signal.SIGKILL]
+    runner._stop = Mock()
+    runner.requests = Mock()
+    runner.thread = Mock(ident=None)
+    interrupt = threading.Event()
+    runner.on_exit = interrupt.set
+    with pytest.raises(RuntimeError, match="during shutdown"):
+        runner.close(force_requested=interrupt.is_set)
+    assert interrupt.is_set()
+
+
+def test_runner_start_failure_survives_cleanup_failure(monkeypatch):
+    from guardrail_tuner import jsonl_process
+
+    primary = RuntimeError("thread quota exhausted")
+    thread = Mock(start=Mock(side_effect=primary))
+    monkeypatch.setattr(jsonl_process.subprocess, "Popen", Mock())
+    monkeypatch.setattr(jsonl_process.threading, "Thread", Mock(return_value=thread))
+    close = Mock(side_effect=RuntimeError("private child cleanup detail"))
+    monkeypatch.setattr(jsonl_process.PersistentJSONLRunner, "close", close)
+    with pytest.raises(RuntimeError) as caught:
+        jsonl_process.PersistentJSONLRunner(["unused"], 10)
+    assert caught.value is primary
+    close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("returncode", [1, -signal.SIGKILL, None, True, "private return code"])
+def test_native_run_close_failure_has_safe_shutdown_status(
+    monkeypatch, tmp_path, capsys, returncode
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(bridge, "read_document", lambda _: {"execution": {"version": 2}})
+    monkeypatch.setattr(bridge, "execution", lambda *args: {})
+    monkeypatch.setattr(cli, "resolve_environment", lambda cfg, **kw: cfg)
+    runtime = SimpleNamespace(
+        predict=Mock(return_value=[{"label": "OK"}]),
+        metadata={},
+        runner=SimpleNamespace(process=SimpleNamespace(poll=lambda: returncode)),
+        close=Mock(side_effect=RuntimeError("private child cleanup detail")),
+    )
+    monkeypatch.setattr(bridge, "load_native", lambda _: runtime)
+    monkeypatch.setattr(sys, "argv", ["gt", "run", "--config", "plan.json", "--text", "first"])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    assert caught.value.code == 1
+    streams = capsys.readouterr()
+    failure = json.loads(streams.out)
+    diagnostic = Path(failure["diagnostic_path"]).read_text()
+    stored = json.loads(diagnostic)
+    assert failure["phase"] == stored["phase"] == "shutdown"
+    assert failure["error_type"] == stored["error_type"] == "RuntimeError"
+    for record in (failure, stored):
+        if type(returncode) is int:
+            assert record["returncode"] == returncode
+        else:
+            assert "returncode" not in record
+    assert "private child cleanup detail" not in streams.out + streams.err + diagnostic
+    assert "private return code" not in streams.out + streams.err + diagnostic
+    runtime.predict.assert_called_once_with(["first"])
+    runtime.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_native_timeout_snapshot_does_not_change_other_worker_error_precedence(timed_out):
+    from guardrail_tuner.jsonl_process import WorkerRequestTimeout
+
+    runtime = bridge.NativeInference.__new__(bridge.NativeInference)
+    runtime.diagnostics = []
+    timeout = {"kind": "error", "code": "timeout", "phase": "inference"}
+    error = WorkerRequestTimeout(timeout) if timed_out else ValueError("transport EOF")
+    if timed_out:
+        runtime.receive_diagnostic(timeout)
+    runtime.receive_diagnostic(
+        {
+            "kind": "error",
+            "code": "runtime_failure",
+            "phase": "complete",
+            "error_type": "RuntimeError",
+        }
+    )
+    runtime.receive_diagnostic({"kind": "error", "code": "worker_response", "phase": "unknown"})
+    with progress.session(10, True):
+        progress.stage("worker_start")
+        failure = runtime.worker_failure(error).record
+    assert failure["code"] == ("timeout" if timed_out else "runtime_failure")
+    assert failure["phase"] == ("inference" if timed_out else "complete")
+    assert failure["error_type"] == ("UnknownError" if timed_out else "RuntimeError")
 
 
 @pytest.mark.parametrize("bad", ["-1", "0", "NaN", "inf", "-inf"])
@@ -282,6 +397,33 @@ def test_empty_messages_exits_with_stdin_still_open(tmp_path):
         finally:
             if child.poll() is None:
                 child.kill()
+
+
+def test_run_keeps_native_timeout_and_secondary_precision_failure(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "plan.json"
+    bridge.write_document(path, plan())
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    args = ["gt", "run", "--config", str(path), "--variant", "baseline", "--text", "PRIVATE"]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(cli, "resolve_environment", lambda c, **kw: c)
+    drift = PrecisionError("PRIVATE")
+    assert cli_events.error_record(drift)["error_type"] == "PrecisionError"
+    drift.operation_error = TimeoutError("PRIVATE")
+    error = cli_events.NativeFailure(cli_events.error_record(drift, phase="inference"))
+    monkeypatch.setattr(bridge, "run_native", Mock(side_effect=error))
+    with pytest.raises(SystemExit) as err:
+        cli.main()
+    assert err.value.code == 1
+    streams = capsys.readouterr()
+    failure = json.loads(streams.out)
+    stored = Path(failure["diagnostic_path"]).read_text()
+    for record in (failure, json.loads(stored)):
+        assert (record["phase"], record["code"]) == ("inference", "timeout")
+        assert record["error_type"] == "TimeoutError"
+        assert record["precision_error_type"] == "PrecisionError"
+    assert "PRIVATE" not in streams.out + streams.err + stored
+    unsafe = {**error.record, "precision_error_type": "PRIVATE"}
+    assert "precision_error_type" not in cli_events.sanitize(unsafe)
 
 
 def test_rejected_input_is_not_startup_failure(monkeypatch, tmp_path, capsys):

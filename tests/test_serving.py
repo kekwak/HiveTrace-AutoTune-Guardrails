@@ -1,5 +1,8 @@
 import asyncio
+import json
 import logging
+import os
+import signal
 import sys
 import threading
 import time
@@ -167,6 +170,47 @@ def test_stalled_diagnostic_does_not_block_deadlines_or_cleanup(monkeypatch, sco
         release.set()
 
 
+@pytest.mark.parametrize("warmup", [True, False])
+def test_native_diagnostic_is_operator_only(warmup):
+    from httpx import ASGITransport, AsyncClient
+
+    from u1_benchmark import cli_events
+
+    runtime = Mock()
+    runtime.rule_report.return_value = None
+    diagnostic = cli_events.error_record(TimeoutError("PRIVATE"), phase="inference")
+    error = cli_events.NativeFailure({**diagnostic, "precision_error_type": "PrecisionError"})
+    error.record["message"] = "PRIVATE"
+    runtime.predict.side_effect = error
+    app = create_app(lambda control: runtime, warmup_text="warmup" if warmup else None)
+    writer = app.state.server_writer = Mock()
+
+    async def exercise():
+        if warmup:
+            with pytest.raises(RuntimeError, match="Inference runtime failed to initialize"):
+                async with app.router.lifespan_context(app):
+                    pytest.fail("Failed warm-up must not expose a ready server")
+            return
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            response = await client.post("/infer", json={"inputs": ["PRIVATE"]})
+            assert response.status_code == 500
+            assert response.json() == {"error": "Inference failed"}
+            assert (await client.get("/readyz")).status_code == 503
+
+    asyncio.run(exercise())
+    runtime.close.assert_called_once()
+    writer.write.assert_called_once()
+    line = writer.write.call_args.args[0]
+    assert "PRIVATE" not in line
+    assert json.loads(line.removeprefix("U1_DIAGNOSTIC ")) == {
+        **diagnostic,
+        "precision_error_type": "PrecisionError",
+    }
+
+
 def test_readiness_warmup_and_failure():
     from httpx import ASGITransport, AsyncClient
 
@@ -304,6 +348,116 @@ def test_http_budget_includes_body_and_queue_but_does_not_shorten_model_budget()
             assert runtime.predict.call_count == 3
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_model_completion_survives_expired_http_future(raises):
+    from httpx import ASGITransport, AsyncClient
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def predict(inputs):
+        entered.set()
+        assert release.wait(5)
+        if raises:
+            raise RuntimeError("private model failure")
+        return inputs
+
+    runtime = Mock(spec=["predict", "close"], predict=Mock(side_effect=predict))
+    app = create_app(lambda control: runtime, timeout=0.1, inference_timeout=2)
+
+    async def exercise():
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            assert (await client.post("/infer", json={"inputs": ["first"]})).status_code == 504
+            assert entered.is_set()
+            response, completion = app.state.active
+            assert response.cancelled()
+            assert not completion.done()
+            app.state.drain()
+            assert not completion.done()
+            release.set()
+            await asyncio.wait_for(asyncio.shield(completion), 1)
+            assert app.state.active is None
+            assert app.state.failure == ("Inference worker failed" if raises else None)
+            runtime.predict.assert_called_once_with(["first"])
+        runtime.close.assert_called_once()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+@pytest.mark.parametrize("native_session", [False, True])
+def test_sigint_after_http_expiry_preserves_model_deadline(tmp_path, native_session):
+    from test_serve_process import _serve
+
+    with _serve(
+        tmp_path, http_timeout=1.5, inference_timeout=5, native_session=native_session
+    ) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["hang"])[0] == 504
+        server.wait_event("descendant")
+        dispatched = next(e["at"] for e in server.events() if e["kind"] == "predict")
+        server.process.send_signal(signal.SIGINT)
+        deadline = dispatched + 5 + 10
+        server.wait_failed_exit(deadline)
+        assert time.monotonic() >= dispatched + 4.5
+        server.assert_children_stopped(deadline)
+        report = next(r for r in server.diagnostics() if r.get("scope") == "worker")
+        assert report["limit_seconds"] == 5
+        log = (tmp_path / "serve.log").read_text()
+        assert "guardrail-tuner: Inference deadline exceeded" in log
+        assert "Future exception was never retrieved" not in log
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+@pytest.mark.parametrize("native_session", [False, True])
+def test_sigint_after_http_expiry_waits_for_valid_model_result(tmp_path, native_session):
+    from test_serve_process import _serve
+
+    with _serve(
+        tmp_path, http_timeout=1.5, inference_timeout=15, native_session=native_session
+    ) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["slow"])[0] == 504
+        dispatched = next(e["at"] for e in server.events() if e["kind"] == "predict")
+        server.process.send_signal(signal.SIGINT)
+        deadline = dispatched + 15
+        code = server.process.wait(timeout=max(0, deadline - time.monotonic()))
+        log = (tmp_path / "serve.log").read_text()
+        assert code == 0, log
+        assert time.monotonic() >= dispatched + 7
+        assert not any(r.get("scope") == "worker" for r in server.diagnostics())
+        server.assert_children_stopped(deadline)
+        assert "Traceback" not in log
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+@pytest.mark.parametrize("native_session", [False, True])
+def test_second_sigint_after_http_expiry_breaks_model_wait(tmp_path, native_session):
+    from test_serve_process import _serve
+
+    with _serve(
+        tmp_path, http_timeout=1.5, inference_timeout=60, native_session=native_session
+    ) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["hang"])[0] == 504
+        server.wait_event("descendant")
+        server.process.send_signal(signal.SIGINT)
+        # Uvicorn starts shutdown on its next 100 ms main-loop tick.
+        time.sleep(0.3)
+        assert server.process.poll() is None
+        deadline = time.monotonic() + 10
+        server.process.send_signal(signal.SIGINT)
+        assert server.process.wait(timeout=10) == 0
+        server.assert_children_stopped(deadline)
+        assert not any(r.get("scope") == "worker" for r in server.diagnostics())
 
 
 def test_send_has_one_budget_and_does_not_retry(monkeypatch):

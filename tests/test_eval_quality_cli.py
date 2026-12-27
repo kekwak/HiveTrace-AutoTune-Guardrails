@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -97,6 +98,34 @@ def test_pair_runs_one_runtime_at_a_time(tmp_path, monkeypatch, fail):
     )
 
 
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_quality_cleanup_preserves_primary_error(tmp_path, monkeypatch, interrupted):
+    closed = []
+
+    def predict(inputs, *, quality):
+        if interrupted:
+            raise KeyboardInterrupt
+        return [{"label": "OK"} for _ in inputs]
+
+    def close():
+        closed.append(True)
+        raise RuntimeError("forced termination")
+
+    rows = [QualityRow("1", "hello", "safe"), QualityRow("2", "fixture", "unsafe")]
+    monkeypatch.setattr(eval_quality, "load_rows", lambda adapter: (rows, {}))
+    monkeypatch.setattr(
+        eval_quality, "load_native", lambda config: SimpleNamespace(predict=predict, close=close)
+    )
+    config = {"variant": {"adapter": "koala"}}
+    output = tmp_path / "quality"
+    with pytest.raises(KeyboardInterrupt if interrupted else RuntimeError) as failure:
+        eval_quality.run_quality((config, config), output)
+    if not interrupted:
+        assert str(failure.value.__cause__) == "forced termination"
+    assert closed == [True]
+    assert json.loads((output / "status.json").read_text())["status"] == "incomplete"
+
+
 def test_worker_reports_over_limit_without_forward(tmp_path, monkeypatch):
     from io import StringIO
 
@@ -131,6 +160,56 @@ def test_worker_reports_over_limit_without_forward(tmp_path, monkeypatch):
         "status": "passed",
         "outputs": [{"status": "over_limit"}],
     }
+
+
+@pytest.mark.parametrize("flag", ["--quality-only", "--quality"])
+def test_native_quality_timeout_survives_cleanup_and_speed_events(
+    tmp_path, monkeypatch, capsys, flag
+):
+    from test_u1_cli_integration import plan
+
+    from u1_benchmark import cli_events
+
+    destination = tmp_path / "run"
+    pair = ({"variant": {"adapter": "koala"}},) * 2
+    rows = [QualityRow("1", "PRIVATE", "safe")]
+    runtime = Mock()
+    diagnostic = cli_events.error_record(TimeoutError("PRIVATE"), phase="inference")
+    runtime.predict.side_effect = cli_events.NativeFailure(
+        {**diagnostic, "precision_error_type": "PrecisionError"}
+    )
+    runtime.close.side_effect = RuntimeError("PRIVATE cleanup")
+
+    def speed(*args):
+        destination.mkdir()
+        cli_events.failure(RuntimeError("PRIVATE earlier event"), phase="preflight")
+        return {"status": "partial_oom", "complete": False}
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(u1_bridge, "read_document", lambda _: plan())
+    monkeypatch.setattr(u1_bridge, "evaluate", speed)
+    monkeypatch.setattr(u1_bridge, "display_report", lambda *args: {})
+    monkeypatch.setattr(eval_quality, "quality_plan", lambda _: pair)
+    monkeypatch.setattr(eval_quality, "load_rows", lambda _: (rows, {}))
+    monkeypatch.setattr(eval_quality, "load_native", lambda _: runtime)
+    args = ["gt", "eval", "--config", "plan.json", "--output", str(destination), flag]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as failure:
+        cli.main()
+    assert failure.value.code == 1
+    runtime.close.assert_called_once()
+    captured = capsys.readouterr()
+    shown = json.loads(captured.out)
+    stored = Path(shown["diagnostic_path"]).read_text()
+    for record in (shown, json.loads(stored)):
+        assert (record["phase"], record["code"]) == ("inference", "timeout")
+        assert record["error_type"] == "TimeoutError"
+        assert record["precision_error_type"] == "PrecisionError"
+    assert "PRIVATE" not in captured.out + captured.err + stored
+    assert json.loads((destination / "quality/status.json").read_text())["status"] == "incomplete"
+    if flag == "--quality":
+        assert shown["speed"]["status"] == "partial_oom"
+        assert shown["quality"]["code"] == "timeout"
 
 
 @pytest.mark.parametrize("error", [RuntimeError("PRIVATE failure"), KeyboardInterrupt()])

@@ -10,10 +10,43 @@ import pytest
 from guardrail_tuner.rules import compare_outputs
 from guardrail_tuner.u1_bridge import execution, make_plan, validate_plan
 from u1_benchmark import cli_integration
-from u1_benchmark.core import read, write
+from u1_benchmark.core import digest, read, write
 from u1_benchmark.v4_config import preparation_identity, validate_config
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("name", ["protectai", "nandi"])
+def test_pilot_is_never_promoted_to_full_eval(tmp_path, name):
+    from guardrail_tuner.u1_bridge import evaluate
+
+    raw = preset(name)
+    with pytest.raises(ValueError, match="--pilot"):
+        make_plan(dict(raw, pilot=True), {})
+    doc = plan(name)
+    doc["config"]["pilot"] = True
+    output = tmp_path / "eval"
+    with patch("guardrail_tuner.model_env.resolve_environment", side_effect=AssertionError):
+        with pytest.raises(ValueError, match="--pilot"):
+            evaluate(doc, str(output), None, setup=True)
+    with pytest.raises(ValueError, match="--pilot"):
+        cli_integration.evaluate(doc, output, runner=Mock(side_effect=AssertionError))
+    assert not output.exists()
+
+
+def test_pilot_declined_before_hub_access(monkeypatch, tmp_path, capsys):
+    import sys
+
+    from guardrail_tuner import cli
+
+    path = tmp_path / "baseline.json"
+    write(path, dict(preset(), pilot=True))
+    monkeypatch.setattr(sys, "argv", ["gt", "plan", "--config", str(path)])
+    monkeypatch.setattr(cli, "inspect_model", Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit) as err:
+        cli.main()
+    assert err.value.code == 1
+    assert "tools/benchmark.py run --pilot" in json.loads(capsys.readouterr().out)["action"]
 
 
 def test_runner_cleanup_preserves_original_error_on_broken_pipe():
@@ -204,6 +237,7 @@ def test_partial_oom_baseline_is_reused_and_v6_acceptance_is_saved(tmp_path):
         "status": "partial_oom",
         "complete": False,
         "result_version": 6,
+        "acceptance_version": 2,
         "verdict_status": "within_tolerance",
     }
     with patch.object(cli_integration, "report", return_value=result):
@@ -218,7 +252,7 @@ def test_partial_oom_baseline_is_reused_and_v6_acceptance_is_saved(tmp_path):
         "status": "partial_oom",
         "verdict_status": "within_tolerance",
         "result_version": 6,
-        "acceptance_version": 1,
+        "acceptance_version": 2,
     }
 
 
@@ -608,7 +642,8 @@ def test_team_quality_uses_saved_predictions_only(tmp_path):
     assert cli_integration.team_quality(quality.root, summary)["status"] == "not_applicable"
 
 
-def test_explicit_binary_quality_aggregation_and_mismatched_inputs(tmp_path):
+@pytest.mark.parametrize("identity", [{"id": "q1"}, {"id_sha256": digest("q1")}])
+def test_explicit_binary_quality_aggregation_and_mismatched_inputs(tmp_path, identity):
     root = tmp_path / "quality"
     write(
         root / "resolved_run.json",
@@ -620,7 +655,7 @@ def test_explicit_binary_quality_aggregation_and_mismatched_inputs(tmp_path):
                     "verdicts": {"ALLOW": "safe", "BLOCK": "unsafe"},
                 }
             },
-            "quality_rows": [{"id": "q1", "target": "bad", "slices": {"language": "ru"}}],
+            "quality_rows": [{**identity, "target": "bad", "slices": {"language": "ru"}}],
         },
     )
     for variant, label in [("baseline", "BLOCK"), ("candidate", "ALLOW")]:

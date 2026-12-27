@@ -357,6 +357,67 @@ def test_historical_or_missing_candidate_evidence_does_not_change_report_semanti
     assert rule_effect_status(records) is None
 
 
+@pytest.mark.parametrize("invalid", [{}, {"applied": "c12"}, {"applied": ["u1"]},
+                                     {"applied": [], "observed_scopes": [{}]}])
+def test_requested_rules_require_valid_modern_evidence(invalid):
+    job, value = record()
+    value["backend_proof"]["team_rules"] = (
+        dict(invalid, evidence_version=2, requested=["c12"]) if invalid else {}
+    )
+    with pytest.raises(ValueError, match="candidate_rule_proof"):
+        rule_effect_status([(job, value)], required_rules=["c12"])
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("conflict", [
+    {"applied": ["c12"], "already_active": ["c12"]},
+    {"applied": ["c12"], "skipped": {"c12": "not applied"}},
+    {"applied": [], "already_active": ["c12"], "skipped": {"c12": "not applied"}},
+    {"applied": ["c12", "c12"]},
+])
+def test_rule_decisions_are_exclusive_within_each_scope(nested, conflict):
+    job, value = record()
+    proof = value["backend_proof"]["team_rules"]
+    if nested:
+        proof["observed_scopes"] = [conflict]
+    else:
+        proof.update(conflict)
+    with pytest.raises(ValueError, match="invalid_candidate_rule_proof"):
+        rule_effect_status([(job, value)])
+
+
+@pytest.mark.parametrize("status", ["running", "failed", "timeout", "interrupted"])
+def test_unfinished_run_with_all_timings_cannot_approve_cells(tmp_path, status):
+    from test_u1_v4_report import Archive
+
+    archive = Archive(tmp_path / "result", "confirm")
+    archive.state["status"] = status
+    archive.refreeze()
+    report = build(archive.root, save=False)
+    assert report["speed_status"] == "incomplete"
+    assert "run_not_completed" in report["errors"]
+    cell = report["cells"]["custom/4"]
+    assert cell["status"] == cell["speed_status"] == "incomplete"
+    assert not cell["faster"] and cell["p95"]["candidate_ms"] > 0
+
+
+def test_invalid_rule_proof_cannot_retain_aggregate_speed_pass(tmp_path):
+    from test_u1_v4_report import Archive
+
+    archive = Archive(tmp_path / "result", "confirm")
+    assert build(archive.root, save=False)["speed_status"] == "pass"
+    invalid = record(applied=["u4"])[1]["backend_proof"]
+    for path in archive.workers:
+        if json.loads((path / "job.json").read_text())["variant"] == "candidate":
+            archive.mutate(path, lambda value: value.update(backend_proof=invalid))
+    archive.refreeze()
+    result = build(archive.root, save=False)
+    assert "invalid_candidate_rule_proof" in result["errors"]
+    assert not result["complete"] and not result["all_cells_faster"]
+    assert result["speed_status"] == "incomplete"
+    assert result["cells"]["custom/4"]["status"] == "incomplete"
+
+
 def test_baseline_rule_proof_cannot_turn_noop_candidate_into_applied():
     assert rule_effect_status([record(version=1, variant="baseline", applied=["c12"]),
                                record()]) == "no_changes"
@@ -378,8 +439,8 @@ def test_complete_noop_report_is_successful_but_never_speed_approval(
         job = json.loads((path / "job.json").read_text())
         if job["variant"] == "candidate":
             proof = record(already_active=["c12"])[1]["backend_proof"]["team_rules"]
-            archive.mutate(path, lambda value: value.setdefault("backend_proof", {}).update(
-                team_rules=copy.deepcopy(proof)))
+            archive.mutate(path, lambda value: value.update(
+                backend_proof={"kernels": ["native"], "team_rules": copy.deepcopy(proof)}))
     archive.refreeze()
     report = build(archive.root)
     assert report["complete"] is True
@@ -410,8 +471,8 @@ def test_noop_does_not_hide_verdict_rejection_or_incomplete_run(tmp_path, failur
         if job["variant"] != "candidate":
             continue
         proof = record(already_active=["c12"])[1]["backend_proof"]["team_rules"]
-        archive.mutate(path, lambda value: value.setdefault("backend_proof", {}).update(
-            team_rules=copy.deepcopy(proof)))
+        archive.mutate(path, lambda value: value.update(
+            backend_proof={"kernels": ["native"], "team_rules": copy.deepcopy(proof)}))
         if failure == "changed" and job["stage"] == "latency":
             def change_all(value):
                 for row in value["rows"]:

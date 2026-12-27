@@ -20,6 +20,7 @@ from typing import Any, TextIO
 from . import progress
 from .chat_api import MAX_INPUTS, APIError, ChatAPI, InputRejected, invalid_request
 from .jsonl_process import OperationDiagnostics, WorkerDeadlineExceeded, check_worker_stall
+from .resources import module
 from .serve_process import WorkerControl
 
 MAX_BODY_BYTES = 1_000_000
@@ -346,6 +347,13 @@ def create_app(
     queue_seconds = inference_seconds = 0.0
     operation = 0
     diagnostic_writer: _DiagnosticWriter | None = None
+    events = module("cli_events")
+
+    def report_native_failure(error: Exception) -> None:
+        if diagnostic_writer is not None and isinstance(error, events.NativeFailure):
+            record = events.sanitize(error.record)
+            if record and record["kind"] == "error":
+                diagnostic_writer.write("U1_DIAGNOSTIC " + json.dumps(record, allow_nan=False))
 
     def report_timeout(
         scope: str, diagnostic: _ServeOperation, stall: progress.StallTimeout | None = None
@@ -380,15 +388,19 @@ def create_app(
     def drain(force: bool = False) -> None:
         """Reject undispatched work; only a forced exit interrupts the active request."""
         nonlocal ready, stopping
+        if force and app.state.control is not None:
+            app.state.control.force_requested.set()
         ready = False
         stopping = True
         wake_worker.set()
         for reader in readers:
             reader.cancel()
         if force and app.state.active is not None:
-            active, _ = app.state.active
+            active, completion = app.state.active
             if not active.done():
                 active.set_result((503, {"error": "Inference unavailable"}))
+            if not completion.done():
+                completion.set_result(None)
         while pending:
             waiting, _ = pending.popitem(last=False)
             if not waiting.done():
@@ -479,7 +491,8 @@ def create_app(
                     continue
                 queue_seconds += start - enqueued
                 model_deadline = start + inference_timeout
-                app.state.active = (future, min(deadline, model_deadline))
+                completion = asyncio.get_running_loop().create_future()
+                app.state.active = (future, completion)
                 diagnostic.dispatch(control, "worker")
                 progress.stage("request")
                 try:
@@ -515,12 +528,15 @@ def create_app(
                     finally:
                         app.state.request_exit()
                     return
-                except Exception:
+                except Exception as error:
+                    report_native_failure(error)
                     failed = True
                     stop()
                     result = (500, {"error": "Inference failed"})
                 finally:
                     progress.idle()
+                    if not completion.done():
+                        completion.set_result(None)
                     app.state.active = None
                     inference_seconds += time.monotonic() - start
                     timed_count += 1
@@ -552,7 +568,8 @@ def create_app(
                     else "Model startup deadline exceeded"
                 )
                 raise RuntimeError(app.state.failure) from None
-            except Exception:
+            except Exception as error:
+                report_native_failure(error)
                 app.state.failure = "Inference runtime failed to initialize"
                 raise RuntimeError(app.state.failure) from None
             finally:
@@ -830,10 +847,11 @@ def serve_http(
         async def shutdown(self, sockets: Any = None) -> None:
             app.state.drain()
             # Uvicorn's send grace starts only after the active request settles.
-            # A fatal timeout resolves its future immediately, even during SIGTERM.
+            # Supervision owns the model deadline, independently of HTTP expiry.
+            # Only a second Ctrl+C may release this wait before supervision settles.
             if app.state.active is not None:
-                future, deadline = app.state.active
-                await asyncio.wait([future], timeout=max(0, deadline - time.monotonic()))
+                _, completion = app.state.active
+                await asyncio.wait([completion])
             await super().shutdown(sockets=sockets)
 
     with _server_logging() as writer:

@@ -146,7 +146,8 @@ def archive(directory, *, target=None):
                         or len(rel.parts) == 1
                         # A CLI archive nests stage snapshots and the search reference.
                         or (p.parent.name in ("baseline", "candidate", "quality", "reference")
-                            and p.name in ("status.json", "resolved_run.json", "reference.json", "summary.json"))
+                            and p.name in ("status.json", "archive_status.json", "resolved_run.json",
+                                           "reference.json", "summary.json"))
                         or p.name in ("result.json", "runtime.json", "job.json", "scores.jsonl",
                                       "latencies.jsonl", "memory.json", "metadata_dataflow.json",
                                       "onnx_graph.json", "telemetry_before.json", "telemetry_after.json",

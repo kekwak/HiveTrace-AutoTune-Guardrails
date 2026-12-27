@@ -19,6 +19,7 @@ class WorkerControl:
         self.deadline = 0.0
         self._closed = False
         self._stop_by: float | None = None
+        self.force_requested = threading.Event()
         self._jobs: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
         # ThreadPoolExecutor joins even abandoned calls at interpreter shutdown.
         self._thread = threading.Thread(target=self._work, daemon=True)
@@ -40,7 +41,7 @@ class WorkerControl:
     def attach(self, runner: PersistentJSONLRunner) -> None:
         self.runner = runner
         if self._closed:  # The deadline may have elapsed during process creation.
-            runner.close(deadline=self._stop_by)
+            runner.close(deadline=self._stop_by, force_requested=self.force_requested.is_set)
             raise WorkerDeadlineExceeded
         runner.deadline = self.deadline
 
@@ -85,7 +86,9 @@ class WorkerControl:
         failure: BaseException | None = None
         try:
             if self.runner is not None:
-                self.runner.close(deadline=self._stop_by)
+                self.runner.close(
+                    deadline=self._stop_by, force_requested=self.force_requested.is_set
+                )
         except BaseException as error:
             failure = error
         try:

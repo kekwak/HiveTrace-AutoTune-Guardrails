@@ -1,6 +1,8 @@
 """Request-scoped rule contracts; CPU doubles are not GPU kernel evidence."""
 
 import sys
+import warnings
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -151,6 +153,91 @@ def test_c6_exception_restores_attention_and_allows_recovery(cpu_boundaries, dur
     assert model.config._attn_implementation == "eager"
 
 
+def test_quality_singleton_tail_preserves_proven_batch_scope(cpu_boundaries, tmp_path):
+    from u1_benchmark.v4_worker import quality, safe_metadata
+
+    native = native_adapter(AttentionModel(), config("shield")["baseline"])
+    native.limit = 512
+    wrapped = RuleAdapter(native, deepcopy(native.spec), ["c6"])
+
+    def prove(batch):
+        wrapped.request_batch(batch)
+        return {"attention": native.metadata["team_rules"]["attention"]}
+
+    def verify(batch, indices):
+        wrapped.request_batch(batch)
+        return [{"label": "No"} for _ in batch]
+
+    native.prove_batch_backend = prove
+    native.verify_batch = verify
+    rows = [{"id": str(i), "text": "abc", "target": "safe"} for i in range(3)]
+    job = {
+        "quality_batch_size": 2,
+        "seed": 42,
+        "label_mapping": {
+            "labels": ["safe", "unsafe"],
+            "targets": {"safe": "safe"},
+            "verdicts": {"No": "safe"},
+        },
+    }
+    guard = SimpleNamespace(call=lambda fn, *args: fn(*args))
+    result, checkpoints = {}, []
+
+    def checkpoint():
+        checkpoints.append((deepcopy(result["backend_proof"]), safe_metadata(wrapped)))
+
+    try:
+        quality(wrapped, rows, job, guard, result, tmp_path, checkpoint)
+        assert result["quality"]["overall"]["evaluated"] == 3
+        first = checkpoints[0][0]
+        assert first["attention"] == first["team_rules"]["attention"] == "eager"
+        assert first["team_rules"]["applied"] == []
+        assert first["team_rules"]["shape"] == [2, 3]
+        for proof, metadata in checkpoints:
+            assert proof == metadata["backend_proof"] == metadata["batch_backend_proof"] == first
+        live = checkpoints[-1][1]["team_rules"]
+        assert live["shape"] == [1, 3]
+        assert live["attention"] == "flex_attention"
+        assert live["applied"] == ["c6"]
+    finally:
+        wrapped.close()
+
+
+def test_quality_rule_proofs_only_include_current_size_and_tail(cpu_boundaries):
+    from u1_benchmark.v4_report import _rule_evidence
+
+    native = native_adapter(AttentionModel(), config("shield")["baseline"])
+    wrapped = RuleAdapter(native, deepcopy(native.spec), ["c6"])
+
+    def prove(batch):
+        wrapped.request_batch(batch)
+        return {"attention": native.metadata["team_rules"]["attention"]}
+
+    native.prove_batch_backend = prove
+    records = []
+    try:
+        for size in (1, 2, 3):
+            rows = ["abc"] * 4
+            groups = [rows[i : i + size] for i in range(0, len(rows), size)]
+            wrapped.prepare_batch_backend(groups)
+            job = {"stage": "quality", "variant": "candidate", "quality_batch_size": size}
+            records.append((job, {"backend_proof": wrapped.prove_batch_backend(groups[0])}))
+        # Inference skips the proof step when this shape was already proven.
+        wrapped.prepare_batch_backend([["abc", "abc"]])
+        live = wrapped.metadata["team_rules"]["observed_scopes"]
+        assert [scope["shape"] for scope in live] == [[2, 3]]
+        assert live[0]["applied"] == []
+    finally:
+        wrapped.close()
+
+    proofs = list(_rule_evidence(records))
+    assert [proof["quality_batch_size"] for proof in proofs] == [1, 2, 3]
+    assert [
+        {scope["shape"][0]: scope["applied"] for scope in proof["observed_scopes"]}
+        for proof in proofs
+    ] == [{1: ["c6"]}, {2: []}, {3: [], 1: ["c6"]}]
+
+
 def test_c6_structural_skip_leaves_native_attention(cpu_boundaries):
     model = AttentionModel()
     model.config.attn_logit_softcapping = None
@@ -182,6 +269,7 @@ def test_c6_reuses_tensor_path_only_for_eligible_shapes(cpu_boundaries, monkeypa
             return self.forward(values)
 
     monkeypatch.setattr(team_tensor, "TensorPath", CPUPath)
+    monkeypatch.setattr(team_rules, "_flex_compile_scope", nullcontext)
     model = AttentionModel()
     native = native_adapter(model, config("shield")["baseline"])
     wrapped = RuleAdapter(native, deepcopy(native.spec), ["c6", "u4"])
@@ -288,6 +376,42 @@ def test_d3_c7_still_reports_already_active(cpu_boundaries, backend):
         wrapped.close()
 
 
+@pytest.mark.parametrize("backend", ["native", "fla"])
+def test_d3_quality_proof_includes_all_prepared_scopes(cpu_boundaries, backend):
+    spec = config("accuknox")["baseline"]
+    spec["execution"].update(linear_attention=backend, rules=["c7"])
+    native_spec, rules = split_rules(spec)
+    model = AttentionModel()
+    native = native_adapter(model, native_spec)
+    native.index = Mock(wraps=native.index)
+    native.prove_batch_backend = lambda batch: {"dispatch": {"backend": backend}}
+    wrapped = RuleAdapter(native, spec, rules)
+    batches = [["abc"] * 3, ["words"] * 3, ["tail"]]
+    expected = {(3, 3), (3, 5), (1, 4)}
+    try:
+        prepared = wrapped.prepare_batch_backend(batches)
+        assert len(model.calls) == len(batches) + len(expected)
+        assert native.index.call_count == sum(map(len, batches))
+        scopes = prepared["team_rules"]["observed_scopes"]
+        assert {tuple(scope["shape"]) for scope in scopes} == expected
+        proof = wrapped.prove_batch_backend(batches[0])
+        evidence = deepcopy(proof["team_rules"])
+        assert evidence["shape"] == [3, 3]
+        assert evidence["already_active"] == ["c7"]
+        assert {tuple(scope["shape"]) for scope in evidence["observed_scopes"]} == expected
+        assert all(scope["already_active"] == ["c7"] for scope in scopes)
+        assert all(scope["applied"] == [] for scope in scopes)
+        indexed = native.index.call_count
+        wrapped.request_batch(batches[-1])
+        assert native.index.call_count == indexed
+        wrapped.prepare_batch_backend([["next"] * 2])
+        current = wrapped.metadata["team_rules"]["observed_scopes"]
+        assert [scope["shape"] for scope in current] == [[2, 4]]
+        assert proof["team_rules"] == evidence
+    finally:
+        wrapped.close()
+
+
 @pytest.mark.parametrize("backend", ["native", "reference", "fla"])
 def test_halo_c7_keeps_its_existing_backend_switch(backend):
     cfg = config("halo")
@@ -366,13 +490,32 @@ def test_profile_does_not_reuse_stale_scoped_attention(tmp_path):
         profile_backend(native, ["abc"])
 
 
-@pytest.mark.parametrize("rules", [["c6"], ["c3", "c6"], ["c6", "u4"], ["c3", "c6", "u4"]])
-@pytest.mark.parametrize("order", [(1, 3, 1), (3, 1, 3)])
-def test_tiny_gemma_dispatch_and_prepared_shape_reuse(monkeypatch, rules, order):
+def test_flex_compile_scope_restores_callbacks_and_options_on_failure():
+    pytest.importorskip("torch")
+    from torch._dynamo import callback_handler, config
+    from torch._dynamo.callback import CallbackTrigger
+
+    starts = list(callback_handler.start_callbacks)
+    ends = list(callback_handler.end_callbacks)
+    with config.patch(ignore_logging_functions={print}):
+        with pytest.raises(RuntimeError, match="trace failed"), team_rules._flex_compile_scope():
+            assert config.ignore_logging_functions == {print}
+            with callback_handler.install_callbacks(CallbackTrigger.CUDAGRAPH_RECORDING, "test"):
+                assert config.ignore_logging_functions == {print}
+            with callback_handler.install_callbacks(CallbackTrigger.DYNAMO, "test"):
+                assert config.ignore_logging_functions == {print, warnings.warn}
+                raise RuntimeError("trace failed")
+        assert config.ignore_logging_functions == {print}
+    assert callback_handler.start_callbacks == starts
+    assert callback_handler.end_callbacks == ends
+
+
+@pytest.fixture
+def tiny_gemma(monkeypatch):
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from torch._dynamo.backends import registry
-    from transformers import AttentionInterface, Gemma2Config, Gemma2ForCausalLM, masking_utils
+    from transformers import Gemma2Config, Gemma2ForCausalLM
     from transformers.integrations import flex_attention as flex_integration
 
     lookup = registry.lookup_backend
@@ -382,14 +525,7 @@ def test_tiny_gemma_dispatch_and_prepared_shape_reuse(monkeypatch, rules, order)
     # macOS has no CPU Inductor flex lowering; execute the real flex HOP via Dynamo instead.
     cpu_flex = torch.compile(flex_integration.flex_attention, backend="eager", fullgraph=True)
     monkeypatch.setattr(flex_integration, "WrappedFlexAttention", lambda training: lambda: cpu_flex)
-    create_block_mask = masking_utils.create_block_mask
-
-    def cpu_block_mask(*args, _compile=False, **kwargs):
-        return create_block_mask(*args, **kwargs)
-
-    # Only the fixture drops the deprecated compile flag; native mask rules are unchanged.
-    monkeypatch.setattr(masking_utils, "create_block_mask", cpu_block_mask)
-    model = Gemma2ForCausalLM(
+    return Gemma2ForCausalLM(
         Gemma2Config(
             vocab_size=16,
             hidden_size=16,
@@ -405,6 +541,65 @@ def test_tiny_gemma_dispatch_and_prepared_shape_reuse(monkeypatch, rules, order)
             attn_implementation="eager",
         )
     ).eval()
+
+
+@pytest.mark.parametrize("rules", [["c6", "u4"], ["c3", "c6", "u4"]])
+def test_compiled_flex_native_masks_and_replay(tiny_gemma, rules):
+    import torch
+    from test_u1_v4_adapters import NativeCPU
+
+    fixture = NativeCPU()
+    fixture.setUp()
+    try:
+        native = fixture.adapter("shield")
+        native.model = native.target = tiny_gemma
+        single = ["The public library opens every morning ."]
+        multi = [*single, "library"]
+        expected = [native.request_batch(group) for group in (single, multi)]
+        variant = deepcopy(native.spec)
+        variant["execution"]["rules"] = rules
+        wrapped = RuleAdapter(native, variant, rules)
+        fixture.addCleanup(wrapped.close)
+        wrapped.prepare_batch_backend([single, multi])
+        count = wrapped.compile_count
+        assert count > 0
+        for group, reference in (
+            (single, expected[0]),
+            (multi, expected[1]),
+            (single, expected[0]),
+        ):
+            actual = wrapped.verify_batch(group, [native.index(row) for row in group])
+            for result, original in zip(actual, reference, strict=True):
+                assert result["label"] == original["label"]
+                assert result["scores"] == pytest.approx(original["scores"], abs=1e-4)
+        inputs = native._hf_inputs(single)
+        mask = inputs["attention_mask"]
+        assert torch.all(mask == 1)
+        padded = mask.clone()
+        padded[0, 0] = 0
+        calls = wrapped.paths[(True, False)].calls
+        for invalid in (
+            {"attention_mask": padded},
+            {"attention_mask": mask[:, :-1]},
+            {"use_cache": True},
+            {"past_key_values": object()},
+        ):
+            with pytest.raises(ValueError, match="Compiled C6 requires"):
+                tiny_gemma(**{**inputs, "use_cache": False, **invalid})
+        assert wrapped.paths[(True, False)].calls == calls
+        assert wrapped.compile_count == count
+        assert tiny_gemma.config._attn_implementation == "eager"
+    finally:
+        fixture.doCleanups()
+
+
+@pytest.mark.parametrize("rules", [["c6"], ["c3", "c6"], ["c6", "u4"], ["c3", "c6", "u4"]])
+@pytest.mark.parametrize("order", [(1, 3, 1), (3, 1, 3)])
+def test_tiny_gemma_dispatch_and_prepared_shape_reuse(monkeypatch, tiny_gemma, rules, order):
+    import torch
+    from transformers import AttentionInterface
+
+    model = tiny_gemma
     dispatch = []
     track_dispatch = "u4" not in rules
     real_flex = AttentionInterface._global_mapping["flex_attention"]
