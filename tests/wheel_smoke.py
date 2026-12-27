@@ -404,8 +404,12 @@ def main():
         record = json.loads(damaged.read_text())
         record["status"] = "failed"
         write(damaged, record)
-        rejected = json.loads(run([gt, "report", output, "--debug"], cwd, env))
-        require(not rejected["complete"], "Corrupted evidence was accepted")
+        rejected = json.loads(run([gt, "report", output, "--debug"], cwd, env, code=1))
+        require(
+            (rejected["status"], rejected["phase"], rejected["code"])
+            == ("failed", "report", "invalid_archive"),
+            "Corrupted evidence did not produce an invalid_archive error",
+        )
         events = [json.loads(line) for line in (site / "events.jsonl").read_text().splitlines()]
         require(
             sum(e["event"] == "load" for e in events) == 2, "Expected one load per run/serve worker"

@@ -111,6 +111,7 @@ class QualityAdapter:
 
     def prove_batch_backend(self, inputs):
         self.record("prove_batch_backend", inputs)
+        return {"status": "passed", "implementation": self.metadata["backend"]}
 
     def score(self, value, size):
         unsafe = self.rows[digest(value)]["target"] == "harmful"
