@@ -10,11 +10,13 @@ import time
 from .core import digest, read, sha, write
 from .contracts import validate_response
 from .messages import payload
-from .precision import PrecisionGuard
+from .precision import PrecisionError, PrecisionGuard
 from .v4_evidence import assert_environment, check_sources, configure_gpu
+from .v4_lifecycle import FIXED_METADATA
 from .v4_planning import materialize, smoke_plans
-from .v4_config import PROFILE_TRACES, supported_result, verify_local_sources
-from .v4_privacy import clean_evidence, contains_private, private_values, public_config, restore_ort_identity
+from .v4_config import PROFILE_TRACES, resolve_local_spec, supported_result, verify_local_sources
+from .v4_privacy import (clean_backend_proof, clean_evidence, clean_metadata, private_values,
+                         public_config, restore_ort_identity)
 
 
 def responses(values, expected):
@@ -58,6 +60,11 @@ def public_labels(adapter, spec):
     return tuple(v for v in labels if isinstance(v, str)) if isinstance(labels, (list, tuple)) else ()
 
 
+def fixed_metadata_sha256(metadata):
+    # A change of local artifact must remain visible even if both paths redact identically.
+    return digest({key: metadata.get(key) for key in FIXED_METADATA})
+
+
 def torch_peaks(torch):
     return {"allocated_bytes": torch.cuda.max_memory_allocated(0),
             "reserved_bytes": torch.cuda.max_memory_reserved(0)}
@@ -81,6 +88,13 @@ def cell_operation(result, operation):
         raise
 
 
+def validate_backend_proof(proof):
+    if not isinstance(proof, dict) or not proof:
+        raise ValueError("Actual backend proof missing")
+    if "status" in proof and proof["status"] != "passed":
+        raise ValueError("Actual backend proof did not pass")
+
+
 def preflight(adapter, rows, job, guard, result):
     check_indices(adapter, rows, guard)
     plans = smoke_plans(rows, job["batch_size"], job["seed"])
@@ -95,8 +109,7 @@ def preflight(adapter, rows, job, guard, result):
         observed.append(values)
     proof = guard.call(adapter.prove_batch_backend, groups[1])
     result["backend_proof"] = proof if isinstance(proof, dict) else adapter.metadata.get("backend_proof")
-    if not result["backend_proof"]:
-        raise ValueError("Actual backend proof missing")
+    validate_backend_proof(result["backend_proof"])
     with cell_operation(result, "repeat"):
         guard.call(adapter.request_batch, groups[0])
         repeated = responses(guard.call(adapter.request_batch, groups[2]), len(groups[2]))
@@ -172,7 +185,8 @@ def latency(adapter, rows, job, guard, result, torch, sampler, checkpoint, lifec
         cli_events.stage("latency", completed=len(result["rows"]))
 
 
-def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None, sampler=None, torch=None):
+def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None, sampler=None, torch=None,
+            *, texts=None):
     from . import cli_events
     cli_events.stage("preparation")
     from .quality import metrics
@@ -186,9 +200,10 @@ def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None,
     predictions = {key: {"id": key, "status": plan["excluded"].get(key, "not_run")}
                    for key in plan["ordered_ids"]}
     groups = [[payload(by_id[key]) for key in batch["ids"]] for batch in plan["batches"]]
+    if texts is None:
+        texts = private_values(rows, spec)
 
     def save():
-        texts = private_values(rows, spec)
         allowed = public_labels(adapter, spec)
         values = []
         for prediction in predictions.values():
@@ -212,6 +227,7 @@ def quality(adapter, rows, job, guard, result, directory, checkpoint, spec=None,
         if groups:
             guard.call(adapter.prepare_batch_backend, groups)
             result["backend_proof"] = guard.call(adapter.prove_batch_backend, groups[0])
+            validate_backend_proof(result["backend_proof"])
         if sampler is not None:
             torch.cuda.synchronize()
             result["backend_preparation_seconds"] = time.monotonic() - preparation_start
@@ -273,21 +289,48 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
               "resolved_sha256": job["resolved_sha256"]}
     adapter, sampler, rows = None, None, []
     config = {}
+    runtime_spec = {}
+    texts = ()
     start = time.monotonic()
+
+    def public_metadata(metadata, allowed):
+        cleaned = clean_metadata(metadata, texts, allowed)
+        execution = config[job["variant"]]["execution"]
+        if "onnx_artifact" in execution:
+            restore_ort_identity(cleaned, metadata, execution["onnx_artifact"])
+        return cleaned
 
     def checkpoint():
         if adapter is not None:
             result["metadata"] = safe_metadata(adapter)
-            result['precision_policy_version'] = adapter.metadata.get('precision', {}).get('version', 1)
+            if (runtime_spec != config[job["variant"]]
+                    and result["metadata"].get("variant_sha256") == digest(runtime_spec)):
+                # Report the declared identity, not a hash of worker-local absolute paths.
+                result["metadata"]["variant_sha256"] = resolved["variant_identities"][job["variant"]]
         snapshot = deepcopy(result)
-        texts = private_values(rows, config)
         spec = config.get(job["variant"], {})
         allowed = public_labels(adapter, spec) if adapter is not None else ()
-        for field in ("metadata", "backend_proof", "size", "responses"):
+        if "metadata" in snapshot:
+            if job["stage"] == "preflight":
+                snapshot["fixed_metadata_sha256"] = fixed_metadata_sha256(snapshot["metadata"])
+            try:
+                snapshot["metadata"] = public_metadata(snapshot["metadata"], allowed)
+            except PrecisionError:
+                # A checkpoint may run while quality() is unwinding. Never
+                # publish an invalid passport or supersede the request error.
+                snapshot["metadata"].pop("precision", None)
+                snapshot["metadata"] = public_metadata(snapshot["metadata"], allowed)
+                snapshot["precision_error_type"] = "PrecisionError"
+                if snapshot["status"] == "passed":
+                    snapshot.update(status="failed", error_type="PrecisionError")
+            snapshot["precision_policy_version"] = snapshot["metadata"].get("precision", {}).get("version", 1)
+        for field in ("backend_proof", "size", "responses"):
+            if field == "backend_proof" and job["stage"] == "latency":
+                # This is the verified public preflight copy, not a fresh adapter value.
+                continue
             if field in snapshot:
-                cleaned = clean_evidence(snapshot[field], texts, allowed)
-                if field == "metadata" and "onnx_artifact" in spec.get("execution", {}):
-                    restore_ort_identity(cleaned, snapshot[field], spec["execution"]["onnx_artifact"])
+                clean = clean_backend_proof if field == "backend_proof" else clean_evidence
+                cleaned = clean(snapshot[field], texts, allowed)
                 if field == "responses" and cleaned != snapshot[field]:
                     snapshot.update(status="failed", error_type="PrivateOutputError")
                 snapshot[field] = cleaned
@@ -335,10 +378,24 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         rows = read(job["input_path"])
         from .v4_evidence import check_requested_lock
         check_requested_lock(config)
+        source_root = Path.cwd()
+        if "local_sources_sha256" in job:
+            source_path = resolved_path.parent / ".private/local_sources.json"
+            if sha(source_path) != job["local_sources_sha256"]:
+                raise ValueError("Private local source directory changed")
+            locations = read(source_path)
+            if (not isinstance(locations, dict) or set(locations) != {"root"}
+                    or not isinstance(locations["root"], str) or not Path(locations["root"]).is_absolute()):
+                raise ValueError("Invalid private local source directory")
+            source_root = Path(locations["root"])
+        private = set(private_values(rows, config))
+        runtime_spec = resolve_local_spec(config[job["variant"]], source_root, private_paths=private)
+        # Replace absolute paths before any relative suffix can obscure a match.
+        texts = sorted(private, key=len, reverse=True)
+        verify_local_sources(runtime_spec)
         actual = (runtime_factory or configure_gpu)(config["environment"])
         assert_environment(actual, resolved["environment"])
         result["runtime"] = actual
-        verify_local_sources(config[job["variant"]])
         if torch_module is None:
             import torch as torch_module
         if adapter_factory is None:
@@ -356,7 +413,7 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         if lifecycle is None or lifecycle.adapter is None:
             cli_events.stage("load")
         load_start = time.monotonic()
-        adapter = adapter_factory(config[job["variant"]], directory / ".private")
+        adapter = adapter_factory(runtime_spec, directory / ".private")
         if "onnx_artifact" in config[job["variant"]]["execution"]:
             adapter._ort_evidence_root = resolved_path.parent
         owns_load = lifecycle is None or job["stage_order"] == 0
@@ -378,11 +435,14 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
                 raise ValueError("Preflight evidence unavailable or changed")
             if any(proof.get("job", {}).get(k) != job[k] for k in ("variant", "bucket", "batch_size")):
                 raise ValueError("Preflight proof belongs to a different variant/cell")
-            if proof["metadata"]["precision"] != adapter.metadata["precision"]:
+            metadata = safe_metadata(adapter)
+            observed = public_metadata(metadata, public_labels(adapter, config[job["variant"]]))
+            if proof["metadata"]["precision"] != observed["precision"]:
                 raise ValueError("Precision changed after preflight")
-            for field in ("artifacts", "preparation", "batch_policy", "attention", "linear_attention"):
-                if proof["metadata"].get(field) != safe_metadata(adapter).get(field):
-                    raise ValueError("Execution, artifact or preparation changed after preflight")
+            expected = proof.get("fixed_metadata_sha256", fixed_metadata_sha256(proof["metadata"]))
+            if (fixed_metadata_sha256(metadata) != expected
+                    or any(proof["metadata"].get(k) != observed.get(k) for k in FIXED_METADATA)):
+                raise ValueError("Execution, artifact or preparation changed after preflight")
             result["backend_proof"] = proof["backend_proof"]
             latency(adapter, rows, job, guard, result, torch_module, sampler, checkpoint, lifecycle)
         elif job["stage"] == "quality":
@@ -394,7 +454,7 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
             else:
                 sampler.inference()
             quality(adapter, rows, job, guard, result, directory, checkpoint, config[job["variant"]],
-                    sampler=sampler if lifecycle is not None else None, torch=torch_module)
+                    sampler=sampler if lifecycle is not None else None, torch=torch_module, texts=texts)
             result["torch_inference"] = torch_peaks(torch_module)
         elif job["stage"] == "profile":
             profile(adapter, rows, job, guard, result, directory, torch_module)
@@ -412,10 +472,14 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         result["status"] = "passed"
     except BaseException as error:
         cli_events.failure(error)
+        if isinstance(error, PrecisionError) and error.operation_error is not None:
+            result["precision_error_type"] = type(error).__name__
+            error = error.operation_error
         result.update(status=error_status(error), error_type=type(error).__name__)
         cuda_oom = getattr(getattr(torch_module, "cuda", None), "OutOfMemoryError", None)
         # torch.OutOfMemoryError can also be raised by a non-CUDA allocator.
-        if (lifecycle is not None and result.get("failed_operation") and cuda_oom is not None
+        if (lifecycle is not None and "precision_error_type" not in result
+                and result.get("failed_operation") and cuda_oom is not None
                 and isinstance(error, cuda_oom) and "cuda" in str(error).lower()
                 and not (result["failed_operation"] == "prepare"
                          and config[job["variant"]]["execution"].get("runtime") == "ort")):
@@ -436,13 +500,21 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
                 result["size"] = adapter.size()
             except Exception as error:
                 result["size_error_type"] = type(error).__name__
+            if result["status"] == "passed":
+                try:
+                    guard.check()
+                except PrecisionError as error:
+                    cli_events.failure(error)
+                    result.update(status="failed", error_type="PrecisionError")
+        try:
             checkpoint()
-            if lifecycle is None:
+        finally:
+            if adapter is not None and lifecycle is None:
                 try:
                     adapter.close()
                 except Exception as error:
                     result["close_error_type"] = type(error).__name__
                     if result["status"] == "passed":
                         result["status"] = "failed"
-        checkpoint()
+                    checkpoint()
     return read(directory / "result.json")

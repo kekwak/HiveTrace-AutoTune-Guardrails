@@ -6,9 +6,9 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import cli_events
-from .core import digest, read, sha, write
+from .core import digest, sha, write
 from .process import check_archive_target, finish_archive
-from .v4_privacy import public_config
+from .v4_privacy import clean_metadata, public_config
 
 
 def _graph_identity(graph):
@@ -17,14 +17,111 @@ def _graph_identity(graph):
     return graph["inventory_sha256"], graph["target"]
 
 
+def _read_object(path):
+    from .v4_report import read
+
+    value = read(path)
+    if not isinstance(value, dict):
+        raise ValueError("Expected an evaluation JSON object")
+    return value
+
+
+def read_snapshot(path):
+    document = _read_object(path)
+    # Legacy plans can omit these fields, but present values must be objects.
+    config = document.get("config", {})
+    if not isinstance(config, dict):
+        raise ValueError("Invalid evaluation config")
+    if not isinstance(document.get("variant_identities", {}), dict):
+        raise ValueError("Requested variant identities must be an object")
+    for key in ("data", "quality_data", "baseline", "candidate"):
+        if not isinstance(config.get(key, {}), dict):
+            raise ValueError(f"Invalid evaluation config: {key}")
+    for side in ("baseline", "candidate"):
+        if not isinstance(config.get(side, {}).get("execution", {}), dict):
+            raise ValueError(f"Invalid execution config: {side}")
+    return document
+
+
+def check_replayed_status(report, name):
+    if "terminal_status_mismatch" in report.get("errors", ()):
+        raise ValueError(f"Stage status differs from verified result for {name}")
+
+
+def _linked_plan(requested, state):
+    return (
+        "stage_linkage_version" in requested
+        or (requested.get("plan_version") == 2 and "variant_identities" in requested)
+        or "external_baseline_ref" in state
+        or any("resolved_sha256" in record for record in state.get("stages", []))
+    )
+
+
 def _validate_stage_linkage(root, state, requested, reports):
     """Join frozen launch identities, not merely individually valid reports."""
-    from .v4_report import safe
+    from .v4_report import archive_failed, safe
 
     stages = {}
     records = {item["name"]: item for item in state["stages"]}
+    if len(records) != len(state["stages"]) or records.keys() - {
+        "baseline",
+        "candidate",
+        "quality",
+    }:
+        raise ValueError("Duplicate or unknown evaluation stage")
+    linked_run = _linked_plan(requested, state)
     expected_ids = requested.get("variant_identities", {})
     config = requested.get("config", {})
+    baseline_only = bool(state.get("baseline_only"))
+    if state["status"] == "completed":
+        if linked_run and not isinstance(requested.get("config"), dict):
+            raise ValueError("Missing frozen evaluation config")
+        if "config" in requested:
+            baseline_only = "candidate" not in config
+            if bool(state.get("baseline_only")) != baseline_only:
+                raise ValueError("Requested baseline-only flag differs from evaluation")
+            variants = {side for side in ("baseline", "candidate") if side in config}
+            check_ids = "variant_identities" in requested or (
+                linked_run and requested.get("plan_version") == 2
+            )
+            if "baseline" not in variants or (
+                check_ids and (not isinstance(expected_ids, dict) or set(expected_ids) != variants)
+            ):
+                raise ValueError("Requested variant identities differ from config")
+        external = state.get("external_baseline_ref") is True
+        if baseline_only and external:
+            raise ValueError("Baseline-only evaluation cannot use an external baseline reference")
+        if baseline_only and state.get("baseline_reused"):
+            raise ValueError("Baseline-only evaluation cannot reuse a baseline reference")
+        if not baseline_only and reports.get("candidate", {}).get("complete"):
+            # Before stage linkage, the ledger could be absent. A local baseline
+            # must still agree with both the reuse flag and the measurement files.
+            reused = state["baseline_reused"]
+            expected_reuse = external if linked_run else "baseline" not in reports
+            if reused is not expected_reuse or (reused and "baseline" in records):
+                raise ValueError("Baseline reuse differs from evaluation evidence")
+        if archive_failed(state, safe(root, "archive_status.json")):
+            raise ValueError("Failed outer archive in completed evaluation")
+        for name in records.keys() | reports.keys():
+            path = safe(root, f"{name}/status.json")
+            stage_state = _read_object(path) if path.is_file() else {}
+            receipt = safe(root, f"{name}/archive_status.json")
+            if archive_failed(records.get(name, {})) or archive_failed(stage_state, receipt):
+                raise ValueError(f"Failed stage archive in completed evaluation: {name}")
+    if linked_run and state["status"] == "completed":
+        expected = [] if external else ["baseline"]
+        if not baseline_only:
+            expected.append("candidate")
+        if config.get("quality_data") or (
+            "quality" in records and not safe(root, "quality/resolved_run.json").is_file()
+        ):
+            # A lost native snapshot stays incomplete, never a CLI quality add-on.
+            expected.append("quality")
+        for name in expected:
+            if name not in records:
+                raise ValueError(f"Missing resolved stage digest for {name}")
+        if list(records) != expected:
+            raise ValueError("Unexpected evaluation stages or order")
     for name, mode in (("baseline", "baseline"), ("candidate", "search"), ("quality", "quality")):
         if name not in reports:
             continue
@@ -34,18 +131,18 @@ def _validate_stage_linkage(root, state, requested, reports):
             if linked:
                 raise ValueError(f"Missing linked stage identity for {name}")
             continue  # A short-circuited worker has no frozen evidence yet.
-        if "stage_linkage_version" in requested and not linked:
+        if linked_run and not linked:
             raise ValueError(f"Missing resolved stage digest for {name}")
-        resolved = read(path)
+        resolved = read_snapshot(path)
         if "config" not in resolved and not reports[name].get("complete"):
             continue
-        cfg = resolved["config"]
+        cfg = resolved.get("config", {})
         if cfg.get("mode") != mode or cfg.get("pilot") is not False:
             raise ValueError(f"Stage role differs for {name}")
         if linked is not None and sha(path) != linked:
             raise ValueError(f"Resolved stage identity differs for {name}")
         sides = ("baseline",) if name == "baseline" else ("baseline", "candidate")
-        if state.get("baseline_only"):
+        if baseline_only:
             sides = ("baseline",)
         for side in ("baseline", "candidate"):
             if bool(side in cfg) != bool(side in sides):
@@ -59,9 +156,9 @@ def _validate_stage_linkage(root, state, requested, reports):
                 raise ValueError(f"Requested variant identity differs for {name}/{side}")
         if config:
             keys = (
-                ("quality_batch_sizes", "label_mapping", "seed")
+                ("quality_batch_sizes", "label_mapping", "seed", "comparison")
                 if name == "quality"
-                else ("buckets", "batch_sizes_by_bucket", "seed")
+                else ("buckets", "batch_sizes_by_bucket", "seed", "comparison")
             )
             for key in keys:
                 if cfg.get(key) != config.get(key):
@@ -72,6 +169,20 @@ def _validate_stage_linkage(root, state, requested, reports):
             ):
                 raise ValueError(f"Requested manifest differs for {name}")
         stages[name] = resolved
+    # Validate only after stage finalization. A native runner builds its first
+    # summary while its own status still says "completed".
+    if state["status"] == "completed":
+        for name, record in records.items():
+            if name not in stages:
+                # No native snapshot: e.g. separate --quality output cannot stand in
+                # for a lost native quality stage. Keep the incomplete report.
+                continue
+            status = _read_object(safe(root, f"{name}/status.json")).get("status")
+            # Old stage files may keep the transport marker instead of the derived status.
+            if status == "completed":
+                status = reports[name]["status"]
+            if record["status"] not in ("completed", status):
+                raise ValueError(f"Contradictory stage status for {name}")
     identities = {}
     models = {}
     for name, resolved in stages.items():
@@ -92,7 +203,15 @@ def _validate_stage_linkage(root, state, requested, reports):
     if (
         "candidate" in stages
         and "baseline" not in stages
-        and (state.get("external_baseline_ref") is False or "baseline" in reports)
+        and (
+            state.get("external_baseline_ref") is False
+            or (
+                linked_run
+                and state["status"] == "completed"
+                and state.get("external_baseline_ref") is not True
+            )
+            or "baseline" in reports
+        )
     ):
         raise ValueError("Missing measured local baseline")
     if "baseline" in stages and "candidate" in stages:
@@ -101,22 +220,35 @@ def _validate_stage_linkage(root, state, requested, reports):
             if not reports["candidate"].get("complete"):
                 return  # Resolution may fail before the reference is frozen.
             raise ValueError("Missing candidate reference identity")
-        manifest = read(reference_path)
-        for name, expected in manifest["files"].items():
+        files = _read_object(reference_path).get("files")
+        if not isinstance(files, dict):
+            raise ValueError("Invalid candidate reference files")
+        for name, expected in files.items():
             path = safe(root / "baseline", name)
             if not path.is_file() or sha(path) != expected:
                 raise ValueError("Candidate reference differs from local baseline")
-        if manifest["files"].get("resolved_run.json") != sha(
-            safe(root, "baseline/resolved_run.json")
-        ):
+        if files.get("resolved_run.json") != sha(safe(root, "baseline/resolved_run.json")):
             raise ValueError("Candidate reference lacks local baseline identity")
 
 
 def report(directory, *, save=True):
-    from .v4_report import build, onnx_summary
+    from .v4_report import build, onnx_summary, withdraw_speed_approval
 
     root = Path(directory)
-    state = read(root / "status.json")
+    state = _read_object(root / "status.json")
+    if state.get("status") not in ("completed", "running", "failed", "timeout", "interrupted"):
+        raise ValueError("Unknown evaluation status")
+    if not isinstance(state.get("stages", []), list) or any(
+        not isinstance(stage, dict) or not isinstance(stage.get("name"), str)
+        for stage in state.get("stages", [])
+    ):
+        raise ValueError("Invalid evaluation stage ledger")
+    requested = root / "requested_plan.json"
+    requested_document = read_snapshot(requested) if requested.is_file() else {}
+    if "stages" not in state:
+        if _linked_plan(requested_document, state):
+            raise ValueError("Missing evaluation stage ledger")
+        state["stages"] = []
     result = {
         "report_version": 1,
         "status": state["status"],
@@ -129,14 +261,12 @@ def report(directory, *, save=True):
     }
     # CLI --quality is a separate paired report added after the speed ZIP.
     # Older native runs can lack a stage list, so also check the requested inputs.
-    requested = root / "requested_plan.json"
     native_quality = (root / "quality/resolved_run.json").is_file() or any(
         stage["name"] == "quality" for stage in state["stages"]
     )
-    requested_document = read(requested) if requested.is_file() else {}
     stopped = state["status"] in ("running", "failed", "timeout", "interrupted")
     recorded = {stage["name"] for stage in state["stages"]}
-    require_recorded = stopped and "stage_linkage_version" in requested_document
+    require_recorded = stopped and _linked_plan(requested_document, state)
     if requested.is_file():
         config = requested_document.get("config", {})
         native_quality |= bool(config.get("quality_data"))
@@ -153,7 +283,7 @@ def report(directory, *, save=True):
             # The runner has not returned, so no frozen identity was registered.
             # Preserve only the early-failure display, never its job evidence.
             if not (target / "resolved_run.json").exists() and (target / "status.json").is_file():
-                status = read(target / "status.json").get("status")
+                status = _read_object(target / "status.json").get("status")
                 if status in ("failed", "timeout", "interrupted"):
                     result[name] = {
                         "status": status,
@@ -167,6 +297,7 @@ def report(directory, *, save=True):
             continue
         if (target / "status.json").is_file():
             result[name] = build(target, save=False)
+            check_replayed_status(result[name], name)
     candidate = result.get("candidate", {})
     # The stages are independently replayable. Never join two valid reports
     # just because they were placed under the same directory.
@@ -242,40 +373,11 @@ def report(directory, *, save=True):
         for cell in result.get("cells", {}).values():
             for key in ("verdicts", "verdict_status", "faster"):
                 cell.pop(key, None)
-    result["rule_evidence"] = []
-    for path in sorted(root.glob("*/jobs/*/result.json")):
-        if require_recorded and path.relative_to(root).parts[0] not in recorded:
-            continue
-        saved = read(path)
-        backend = saved.get("backend_proof")
-        proof = backend.get("team_rules") if isinstance(backend, dict) else None
-        if not isinstance(proof, dict):
-            continue
-        job = read(path.parent / "job.json")
-        result["rule_evidence"].append(
-            {
-                **{
-                    key: job[key]
-                    for key in ("variant", "bucket", "batch_size", "stage")
-                    if key in job
-                },
-                **{
-                    key: proof[key]
-                    for key in (
-                        "requested",
-                        "applied",
-                        "already_active",
-                        "skipped",
-                        "compile_count",
-                        "capture_count",
-                        "graph_policy",
-                        "observed_scopes",
-                        "target",
-                    )
-                    if key in proof
-                },
-            }
-        )
+    result["rule_evidence"] = [
+        record
+        for name in ("baseline", "candidate", "quality")
+        for record in result.get(name, {}).get("rule_evidence", [])
+    ]
     quality = result.get("quality", {}).get("quality", {})
     if (native_quality or "quality" in result) and not result.get("quality", {}).get("complete"):
         result.update(complete=False)
@@ -284,8 +386,15 @@ def report(directory, *, save=True):
     result["quality_evaluated"] = quality.get("quality_evaluated", False)
     if quality.get("quality_by_batch_size") and not result.get("baseline_only"):
         result["team_quality"] = team_quality(root / "quality", quality)
+    required_speed = "baseline" if state.get("baseline_only") else "candidate"
+    if not stopped and required_speed not in result:
+        result.update(status="incomplete", complete=False)
     if stopped:
         result.update(status=state["status"], complete=False, error_type=state.get("error_type"))
+        if candidate:
+            # Keep the independently verified stage intact in the nested report.
+            result["cells"] = deepcopy(candidate["cells"])
+            withdraw_speed_approval(result)
     if save:
         write(root / "report.json", result)
         lines = [
@@ -321,13 +430,18 @@ def team_quality(directory, summary):
     """Adapt verified public predictions, never reopen the labeled source texts."""
     from guardrail_tuner.quality import Prediction, QualityRow, compare_predictions
 
-    resolved = read(directory / "resolved_run.json")
+    resolved = _read_object(directory / "resolved_run.json")
     mapping = resolved["config"]["label_mapping"]
     if set(mapping["labels"]) != {"safe", "unsafe"}:
         return {"status": "not_applicable", "reason": "explicit_safe_unsafe_mapping_required"}
+    # The native report already checked membership and order against the
+    # frozen plans. Join legacy rows in their public (hashed) ID space.
+    public_rows = resolved["quality_rows"]
+    hashed = all("id_sha256" in row and "id" not in row for row in public_rows)
+    id_key = "id_sha256" if hashed else "id"
     rows = [
-        QualityRow(r["id"], "", mapping["targets"][r["target"]], r.get("slices", {}))
-        for r in resolved["quality_rows"]
+        QualityRow(r[id_key], "", mapping["targets"][r["target"]], r.get("slices", {}))
+        for r in public_rows
     ]
     # A worker may have passed even though offline validation rejected its
     # inputs or placement. Only use pairs accepted by the native report.
@@ -335,7 +449,7 @@ def team_quality(directory, summary):
     results = {size: {"status": "unavailable"} for size in cells}
     pairs = {}
     for path in sorted((directory / "jobs").glob("*/job.json")):
-        job = read(path)
+        job = _read_object(path)
         if job["stage"] != "quality":
             continue
         size = str(job["quality_batch_size"])
@@ -354,7 +468,7 @@ def team_quality(directory, summary):
             passed = item["status"] == "passed"
             converted.append(
                 Prediction(
-                    item["id"],
+                    digest(item["id"]) if hashed else item["id"],
                     "ok"
                     if passed
                     else "over_limit"
@@ -373,12 +487,15 @@ def team_quality(directory, summary):
         variants = cells[size].get("variants", {})
         if any(
             len(paths) != len(variants.get(side, {}).get("repeats", [None]))
-            or any(read(p / "result.json").get("status") != "passed" for p in paths)
+            or any(_read_object(p / "result.json").get("status") != "passed" for p in paths)
             for side, paths in sides.items()
         ):
             continue
         results[size] = compare_predictions(
-            rows, convert(sides["baseline"][-1]), convert(sides["candidate"][-1])
+            rows,
+            convert(sides["baseline"][-1]),
+            convert(sides["candidate"][-1]),
+            legacy_f1=resolved.get("acceptance_version", 1) == 1,
         )
     evaluated = any(item.get("status") != "unavailable" for item in results.values())
     return {
@@ -412,6 +529,8 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     from .v4_evidence import immutable
     from .v4_runner import run
 
+    if document["config"].get("pilot", False) is not False:
+        raise ValueError("gt eval requires a full run; use tools/benchmark.py run --pilot")
     baseline_only = document.get("status") == "no_applicable_rules"
     if document.get("status") == "needs_inference_contract":
         raise ValueError("Evaluation requires an applicable native optimization plan")
@@ -431,7 +550,7 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
     root = Path(output).resolve()
     check_archive_target(root)
     cfg.pop("baseline_ref", None)
-    cfg["pilot"] = False
+    cfg.setdefault("pilot", False)
     public = public_config(cfg)
     root.mkdir(parents=True, exist_ok=False)
     # Retain the exact launch contract even if the outer worker is killed mid-run.
@@ -542,8 +661,8 @@ def evaluate(document, output, baseline_ref=None, *, runner=None):
             "verdict_status": result.get("verdict_status", "incomplete"),
             "status": result["status"],
         }
-        if result.get("result_version") == 6:
-            evaluation.update(result_version=6, acceptance_version=1)
+        if result.get("result_version") == 6 and "acceptance_version" in result:
+            evaluation.update(result_version=6, acceptance_version=result["acceptance_version"])
         write(
             private / "evaluated_plan.json",
             {
@@ -598,13 +717,14 @@ def infer_session(config, stream, output, directory):
 
     from .precision import PrecisionGuard
     from .v4_adapters import load_adapter
+    from .v4_config import resolve_local_spec, verify_local_sources
     from .v4_evidence import check_requested_lock, configure_gpu
     from .v4_worker import responses, safe_metadata
 
     adapter = None
     proven_shapes = set()
 
-    def metadata():
+    def projected_metadata():
         if not bounded_ort:
             return safe_metadata(adapter)
         # Project before copying: proof trees and eval inventories can exceed transport limits.
@@ -642,6 +762,10 @@ def infer_session(config, stream, output, directory):
             }
         return deepcopy(result)
 
+    def metadata():
+        projected = projected_metadata()
+        return clean_metadata(projected, local_paths) if local_paths else projected
+
     try:
         for operation, line in enumerate(stream, 1):
             request = json.loads(line)
@@ -656,13 +780,20 @@ def infer_session(config, stream, output, directory):
                 if adapter is not None:
                     raise ValueError("Runtime already loaded")
                 check_requested_lock(config)
+                private = set()
+                variant = resolve_local_spec(config["variant"], Path.cwd(), private_paths=private)
+                local_paths = sorted(private, key=len, reverse=True)
+                verify_local_sources(variant)
                 configure_gpu(config["environment"])
-                variant = config["variant"]
                 bounded_ort = (
                     variant.get("adapter") in ("gliner", "hf_sequence_classification")
                     and variant.get("execution", {}).get("runtime") == "ort"
                 )
                 adapter = load_adapter(variant, directory)
+                if variant != config["variant"] and adapter.metadata.get(
+                    "variant_sha256"
+                ) == digest(variant):
+                    adapter.metadata["variant_sha256"] = digest(config["variant"])
                 if bounded_ort:
                     adapter._ort_inference = True
                 if callable(getattr(adapter, "set_graph_policy", None)):

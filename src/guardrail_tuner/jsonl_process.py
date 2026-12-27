@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import IO, Any
 
 from . import progress
@@ -38,6 +39,14 @@ def drain_diagnostics(stream: IO[str], sink: Callable[[dict[str, Any]], None]) -
 
 class WorkerDeadlineExceeded(TimeoutError):
     """Serve must report the timeout before waiting for the child to exit."""
+
+
+class WorkerRequestTimeout(ValueError):
+    """An ordinary run expired before any errors produced by its cleanup."""
+
+    def __init__(self, record: dict[str, Any]) -> None:
+        self.record = record
+        super().__init__("Runner failed: TimeoutExpired")
 
 
 def check_worker_stall(deadline: float) -> None:
@@ -203,22 +212,23 @@ class PersistentJSONLRunner:
                 self.stderr_thread.start()
         except RuntimeError:
             # The caller cannot supervise the process until construction returns.
-            self.close()
+            with suppress(Exception):
+                self.close()
             raise
 
-    def _diagnostic(self, code: str) -> None:
+    def _diagnostic(self, code: str, *, phase: str = "unknown") -> dict[str, Any]:
+        record = {
+            "kind": "error",
+            "phase": phase,
+            "code": code,
+            "returncode": self.process.poll(),
+        }
         if self.diagnostic_sink is not None:
             try:
-                self.diagnostic_sink(
-                    {
-                        "kind": "error",
-                        "phase": "unknown",
-                        "code": code,
-                        "returncode": self.process.poll(),
-                    }
-                )
+                self.diagnostic_sink(record)
             except Exception:
                 pass
+        return record
 
     def _drain_stderr(self) -> None:
         assert self.process.stderr is not None
@@ -292,16 +302,20 @@ class PersistentJSONLRunner:
                 break
         except progress.StallTimeout:
             if self.deadline is None:
-                self.close()
+                with suppress(Exception):
+                    self.close()
             raise
         except queue.Full as exc:
             raise ValueError("Runner already has a pending request") from exc
         except queue.Empty as exc:
             if self.deadline is not None:
                 raise WorkerDeadlineExceeded from exc
-            self._diagnostic("timeout")
-            self.close()
-            raise ValueError("Runner failed: TimeoutExpired") from exc
+            error = WorkerRequestTimeout(
+                self._diagnostic("timeout", phase=self.diagnostics.snapshot()["phase"])
+            )
+            with suppress(Exception):
+                self.close()
+            raise error from exc
         finally:
             self.diagnostics.finish()
         if status != "ok":
@@ -317,18 +331,31 @@ class PersistentJSONLRunner:
             raise ValueError("Runner response must be a JSON object")
         return value
 
-    def close(self) -> None:
+    def close(
+        self,
+        *,
+        deadline: float | None = None,
+        force_requested: Callable[[], bool] | None = None,
+    ) -> None:
         if self.closed:
             return
         self.closed = True
-        if self.process.poll() is None:
+
+        def remaining() -> float:
+            return 1 if deadline is None else min(1, max(0, deadline - time.monotonic()))
+
+        terminating = self.process.poll() is None
+        force_authorized = False
+        if terminating:
             self._stop(force=False)
             try:
-                self.process.wait(timeout=1)
+                self.process.wait(timeout=remaining())
             except subprocess.TimeoutExpired:
+                # A second interrupt after the kill cannot authorize it retroactively.
+                force_authorized = force_requested is not None and force_requested()
                 self._stop(force=True)
                 try:
-                    self.process.wait(timeout=1)
+                    self.process.wait(timeout=remaining())
                 except subprocess.TimeoutExpired:
                     self._diagnostic("worker_exit")
         if os.name == "posix":
@@ -341,10 +368,10 @@ class PersistentJSONLRunner:
         except queue.Full:
             pass
         if self.thread.ident is not None:
-            self.thread.join(timeout=1)
+            self.thread.join(timeout=remaining())
         stderr_thread = getattr(self, "stderr_thread", None)
         if stderr_thread is not None and stderr_thread.ident is not None:
-            stderr_thread.join(timeout=1)
+            stderr_thread.join(timeout=remaining())
         if stderr_thread is None or not stderr_thread.is_alive():
             if self.process.stderr is not None:
                 self.process.stderr.close()
@@ -356,6 +383,19 @@ class PersistentJSONLRunner:
                     except OSError:
                         # Closing stdin can flush buffered bytes into an exited child.
                         pass
+        code = self.process.poll()
+        if code is None:
+            raise WorkerDeadlineExceeded("Worker process termination was not confirmed")
+        if code != 0:
+            # A shutdown deadline bounds cleanup; only explicit force intent
+            # permits treating SIGKILL as a successful shutdown.
+            if (
+                terminating
+                and os.name == "posix"
+                and (code == -signal.SIGTERM or (force_authorized and code == -signal.SIGKILL))
+            ):
+                return
+            raise RuntimeError(f"Worker exited with status {code} during shutdown")
 
     def _stop(self, *, force: bool) -> None:
         try:
@@ -371,5 +411,9 @@ class PersistentJSONLRunner:
     def __enter__(self) -> "PersistentJSONLRunner":
         return self
 
-    def __exit__(self, *args: Any) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, *args: Any) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            with suppress(Exception):
+                self.close()

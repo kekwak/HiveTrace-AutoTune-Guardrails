@@ -63,7 +63,15 @@ def sdk_metadata(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def require_full_run(config: dict[str, Any]) -> None:
+    if config.get("pilot", False) is not False:
+        raise UsageError(
+            "gt eval requires pilot=false. For a short check use tools/benchmark.py run --pilot."
+        )
+
+
 def make_plan(raw: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
+    require_full_run(raw)
     if raw.get("candidate") is not None or raw.get("mode", "baseline") != "baseline":
         raise ValueError("plan --config requires a baseline-only U1 configuration")
     config = module("v4_config").validate_config(raw, require_data=False)
@@ -116,6 +124,7 @@ def _onnx_sizes(config: dict[str, Any]) -> list[int]:
 
 def make_onnx_plan(raw: dict[str, Any], path: str) -> dict[str, Any]:
     """The adapter still owns preparation, scoring and the ORT tensor contract."""
+    require_full_run(raw)
     if raw.get("candidate") is not None or raw.get("mode", "baseline") != "baseline":
         raise UsageError("--onnx requires a baseline-only configuration.")
     validate = module("v4_config").validate_config
@@ -162,6 +171,8 @@ def validate_plan(
     if document.get("status") == "needs_inference_contract":
         raise UsageError("Complete the native inference contract before eval")
     config = deepcopy(document["config"])
+    if execution_variant is None:
+        require_full_run(config)
     config.pop("baseline_ref", None)
     config.update(mode="smoke", pilot=False)
     candidate = config.get("candidate")
@@ -354,11 +365,12 @@ def execution(document: dict[str, Any], variant: str, base: Path | None = None) 
             "comparison": config["comparison"],
         }
     evaluation = document.get("evaluation", {})
-    tolerance_unversioned = evaluation.get("verdict_status") == "within_tolerance" and (
-        type(evaluation.get("result_version")) is not int
-        or evaluation["result_version"] != 6
-        or type(evaluation.get("acceptance_version")) is not int
-        or evaluation["acceptance_version"] != 1
+    if "result_version" in evaluation or "acceptance_version" in evaluation:
+        if not module("v4_config").supported_policy(evaluation):
+            raise ValueError("Unsupported output agreement policy in the saved configuration")
+    tolerance_unversioned = (
+        evaluation.get("verdict_status") == "within_tolerance"
+        and "acceptance_version" not in evaluation
     )
     if not selects_baseline and (
         document.get("status") == "parity_failed"
@@ -393,9 +405,32 @@ def _python(environment: str) -> str:
 
 def offline_report(source: str | Path) -> dict[str, Any]:
     with module("v4_evidence").reference_folder(source) as root:
-        if (root / "requested_plan.json").is_file():
-            return module("cli_integration").report(root, save=False)
-        return module("v4_report").build(root, save=False)
+        reports = module("v4_report")
+        status_path = reports.safe(root, "status.json")
+        if not status_path.is_file():
+            raise ValueError("Missing run status")
+        integration = module("cli_integration")
+        if reports.safe(root, "requested_plan.json").is_file():
+            return integration.report(root, save=False)
+        # Only the root ledger is mandatory here. Interrupted child stages can
+        # legitimately be missing and must stay inspectable as partial results.
+        state = reports.read(status_path)
+        status = state.get("status") if isinstance(state, dict) else None
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError("Invalid run status")
+        if status == "completed" and "requested_config_sha256" in state:
+            raise ValueError("Missing evaluation plan")
+        snapshot = reports.safe(root, "resolved_run.json")
+        if snapshot.is_file():
+            if "baseline" not in integration.read_snapshot(snapshot).get("config", {}):
+                raise ValueError("Missing baseline configuration")
+        elif status not in ("running", "failed", "timeout", "interrupted"):
+            raise ValueError("Missing run snapshot")
+        result = reports.build(root, save=False)
+        if {"archive_failed", "invalid_archive_receipt"}.intersection(result.get("errors", ())):
+            raise ValueError("Invalid archive receipt")
+        integration.check_replayed_status(result, "run")
+        return result
 
 
 def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]:
@@ -414,14 +449,14 @@ def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]
                 "interrupted",
                 "timeout",
             )
-            snapshots = (
-                ("requested_plan.json",)
-                if stopped_eval
-                else ("candidate/resolved_run.json", "resolved_run.json", "requested_plan.json")
-            )
+            snapshots: tuple[str, ...] = ("resolved_run.json", "requested_plan.json")
+            if report.get("report_version") == 1:
+                snapshots = ("requested_plan.json",)
+                if not stopped_eval and "candidate" in report:
+                    snapshots = ("candidate/resolved_run.json", *snapshots)
             for name in snapshots:
                 if (root / name).is_file():
-                    saved = read_document(str(root / name)).get("config", {})
+                    saved = module("cli_integration").read_snapshot(root / name).get("config", {})
                     identity = {"status": "recorded", "variants": {}}
                     for side in ("baseline", "candidate"):
                         if side in saved:
@@ -440,20 +475,6 @@ def display_report(report: dict[str, Any], source: str | Path) -> dict[str, Any]
                         "status": "unavailable_in_configuration"
                     }
                     break
-            observations: list[dict[str, Any]] = []
-            jobs = () if stopped_eval else sorted(root.rglob("jobs/*/job.json"))
-            for job_file in jobs:
-                result_file = job_file.with_name("result.json")
-                if not result_file.is_file():
-                    continue
-                job = read_document(str(job_file))
-                metadata = read_document(str(result_file)).get("metadata", {})
-                actual = pick(metadata, "backend_actual attention linear_attention dtype")
-                if actual:
-                    entry = {**pick(job, "variant bucket batch_size"), **actual}
-                    if entry not in observations:
-                        observations.append(entry)
-            identity["observed_execution"] = observations or {"status": "unavailable"}
             members = set()
             if path.is_file():
                 with zipfile.ZipFile(path) as archive:
@@ -687,7 +708,7 @@ class NativeInference:
             if self.diagnostics and not isinstance(
                 error, (module("cli_events").NativeFailure, progress.StallTimeout)
             ):
-                raise self.worker_failure() from error
+                raise self.worker_failure(error) from error
             raise
 
     def receive_diagnostic(self, record: dict[str, Any]) -> None:
@@ -696,8 +717,12 @@ class NativeInference:
             self.diagnostics.append(record)
             del self.diagnostics[:-8]
 
-    def worker_failure(self) -> Any:
+    def worker_failure(self, error: BaseException | None = None) -> Any:
+        from .jsonl_process import WorkerRequestTimeout
+
         events = module("cli_events")
+        if isinstance(error, WorkerRequestTimeout):
+            return events.NativeFailure(error.record)
         records = [events.sanitize(item) for item in self.diagnostics]
         errors = [item for item in records if item and item["kind"] == "error"]
         # A transport EOF must not replace the worker's known original exception.
@@ -719,7 +744,7 @@ class NativeInference:
             except Exception:
                 pass
             if self.diagnostics:
-                raise self.worker_failure() from error
+                raise self.worker_failure(error) from error
             raise
         if result.get("status") == "invalid_input":
             raise InputRejected()
@@ -765,7 +790,18 @@ def run_native(config: dict[str, Any], inputs: list[Any]) -> dict[str, Any]:
             pass
         raise
     else:
-        runtime.close()
+        try:
+            runtime.close()
+        except Exception as error:
+            runner = getattr(runtime, "runner", None)
+            events = module("cli_events")
+            raise events.NativeFailure(
+                events.error_record(
+                    error,
+                    phase="shutdown",
+                    returncode=runner.process.poll() if runner is not None else None,
+                )
+            ) from error
         return result
 
 

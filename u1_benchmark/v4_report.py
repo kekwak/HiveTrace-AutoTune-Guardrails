@@ -22,6 +22,7 @@ from .v4_config import (PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, RESULT_VERSIO
                         ONNX_PLACEMENT_FORMAT, PROFILE_TRACES, QUALITY_EXCLUSIONS, supported_result)
 from .v4_evidence import assert_environment, environment_identity, reference_folder
 from .v4_planning import cells, schedule, smoke_plans, profile_plans, execution_plan, group_identity
+from .v4_privacy import TENSOR_ROLE_ENCODING, public_precision
 
 
 class InvalidArtifact(ValueError):
@@ -54,6 +55,24 @@ def _constant(_):
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs,
                       parse_constant=_constant)
+
+
+def archive_failed(record, receipt=None):
+    """Legacy runs may omit the receipt, but any recorded status must be unambiguous."""
+    require(isinstance(record, dict), "invalid_archive_receipt")
+    statuses = [record.get("archive_status", "created")]
+    if receipt is not None and receipt.is_symlink():
+        raise InvalidArtifact("invalid_archive_receipt")
+    if receipt is not None and receipt.exists():
+        require(receipt.is_file(), "invalid_archive_receipt")
+        try:
+            value = read(receipt)
+        except (ValueError, OSError) as error:
+            raise InvalidArtifact("invalid_archive_receipt") from error
+        require(isinstance(value, dict), "invalid_archive_receipt")
+        statuses.append(value.get("archive_status"))
+    require(all(s in ("created", "failed") for s in statuses), "invalid_archive_receipt")
+    return "failed" in statuses
 
 
 def finite(value, positive=False):
@@ -263,20 +282,50 @@ def response(value):
     return value
 
 
-def rule_effect_status(records):
-    """Only new explicit evidence can establish a no-op; historical reports stay unchanged."""
-    proofs = []
+def _rule_evidence(records):
+    """Project rule diagnostics from the same workers used for this run, never its reference."""
+    fields = ("requested", "applied", "already_active", "skipped", "compile_count",
+              "capture_count", "graph_policy", "observed_scopes", "target")
     for job, value in records:
-        if job.get("variant") != "candidate":
-            continue
-        proof = value.get("backend_proof", {}).get("team_rules", {})
-        if proof.get("evidence_version") != 2:
-            return None
-        proofs.append(proof)
-    if not proofs:
+        backend = value.get("backend_proof")
+        proof = backend.get("team_rules") if isinstance(backend, dict) else None
+        if isinstance(proof, dict):
+            yield {**{k: job[k] for k in ("variant", "bucket", "batch_size", "quality_batch_size", "stage") if k in job},
+                   **{k: proof[k] for k in fields if k in proof}}
+
+
+def _candidate_effect(value, required_rules=None):
+    proof = value.get("backend_proof", {}).get("team_rules", {})
+    if proof.get("evidence_version") != 2:
+        require(not required_rules, "missing_candidate_rule_proof")
         return None
-    return "applied" if any(p.get("applied") or any(s.get("applied")
-        for s in p.get("observed_scopes", [])) for p in proofs) else "no_changes"
+    requested = proof.get("requested")
+    scopes = proof.get("observed_scopes", [])
+    error = "invalid_candidate_rule_proof"
+    require(isinstance(requested, list) and bool(requested)
+            and all(isinstance(r, str) and re.fullmatch(r"[cu][0-9]+", r) for r in requested)
+            and len(requested) == len(set(requested))
+            and (not required_rules or requested == required_rules)
+            and isinstance(scopes, list), error)
+    applied = False
+    for item in (proof, *scopes):
+        # Decisions are exclusive within a shape, not across different shapes.
+        require(isinstance(item, dict) and isinstance(item.get("applied"), list)
+                and isinstance(item.get("already_active", []), list)
+                and isinstance(item.get("skipped", {}), dict), error)
+        decisions = [*item["applied"], *item.get("already_active", []), *item.get("skipped", {})]
+        require(all(rule in requested for rule in decisions) and len(decisions) == len(set(decisions)), error)
+        applied |= bool(item["applied"])
+    return "applied" if applied else "no_changes"
+
+
+def rule_effect_status(records, *, required_rules=None):
+    """Describe whether any rule ran, not whether every cell improved."""
+    effects = {_candidate_effect(value, required_rules) for job, value in records
+               if job.get("variant") == "candidate"}
+    if not effects or None in effects:
+        return None
+    return "applied" if "applied" in effects else "no_changes"
 
 
 def agreement(left, right):
@@ -324,6 +373,8 @@ class Evidence:
         require(r.get("schema_version") == 4 and r.get("result_version") in (4, 5, RESULT_VERSION),
                 "unsupported_old_format_explicit_migration_required")
         require(supported_result(r), "unsupported_protocol")
+        if "tensor_role_encoding" in r:
+            require(r["tensor_role_encoding"] == TENSOR_ROLE_ENCODING, "unsupported_tensor_role_encoding")
         self.legacy = r["result_version"] == 4
         self.v6 = r["result_version"] == 6
         self.excluded = r.get("excluded_cells", [])
@@ -344,10 +395,12 @@ class Evidence:
         require(checksum(r.get("data_manifest_sha256")), "missing_corpus_identity")
         self.precision = PrecisionTracker(self.cfg["comparison"])
         self.observed = {}
+        self.preflight_identities = {}
         self.measured = {}
         self.recorded_indices = set()
         self.data = {}
         self.records = []
+        self.rule_records = []
         require(isinstance(r["schedule"], list), "missing_schedule")
         self.paths = sorted(safe(root, "jobs").glob("*/job.json"))
         directories = [p for p in safe(root, "jobs").iterdir() if p.is_dir()]
@@ -457,6 +510,15 @@ class Evidence:
         if track:
             self.onnx_shapes.update(shapes)
 
+    def check_preflight_identity(self, job, value):
+        # Legacy runs have no digest. Mixing old and new proofs must not hide
+        # a change behind redaction, even if the first preflight ran out of memory.
+        identity = value.get("fixed_metadata_sha256")
+        require("fixed_metadata_sha256" not in value or checksum(identity),
+                "invalid_fixed_metadata_sha256")
+        require(self.preflight_identities.setdefault(job["variant"], identity) == identity,
+                "worker_fixed_metadata_mismatch")
+
     def checked(self, i, job, allow_partial=False, track=True):
         path = self.job_path(i, job)
         if not allow_partial:
@@ -483,7 +545,9 @@ class Evidence:
         require(isinstance(runtime, dict) and bool(runtime), "missing_worker_runtime")
         require(environment_identity(runtime) == environment_identity(self.resolved["environment"]),
                 "worker_environment_mismatch")
-        precision = validate_precision(value.get("metadata", {}).get("precision"))
+        passport = value.get("metadata", {}).get("precision")
+        precision = (public_precision(passport, encoded=True) if "tensor_role_encoding" in self.resolved
+                     else validate_precision(passport))
         try:
             tracker = self.precision if track else deepcopy(self.precision)
             tracker.add(job["variant"], value)
@@ -500,14 +564,20 @@ class Evidence:
             self.check_ort(job, value, {(job["batch_size"], b["padded_length"])
                                         for b in job["batches"]}, track=track)
         observed = {field: digest(metadata[field]) for field in fields if field in metadata}
-        previous = self.observed.get(job["variant"])
+        # Raw preflight digests bind all buckets. Redacted fields can only be
+        # compared for identical input pools; legacy runs lack that digest.
+        variant = job["variant"]
+        if track and job["stage"] == "preflight":
+            self.check_preflight_identity(job, value)
+        key = (variant, job.get("bucket") if self.preflight_identities.get(variant) else None)
+        previous = self.observed.get(key)
         if previous is not None:
             for field in fields:
                 # A variant may omit optional evidence entirely, but dropping it
                 # in later workers must not hide a changed observed identity.
                 require(previous.get(field) == observed.get(field), f"worker_{field}_mismatch")
         if track:
-            self.observed[job["variant"]] = observed
+            self.observed[key] = observed
             if i not in self.recorded_indices:
                 self.records.append((job, value))
                 self.recorded_indices.add(i)
@@ -542,7 +612,7 @@ def _preflights(evidence, cell, *, failed=()):
         return
     variants = ["candidate"] if cfg["mode"] == "search" else evidence.variants
     required = {(cell[0], cell[1], v) for v in variants}
-    seen = set()
+    seen, verified = set(), {}
     for i, job in enumerate(evidence.jobs):
         if job["stage"] != "preflight":
             continue
@@ -571,6 +641,7 @@ def _preflights(evidence, cell, *, failed=()):
             require(len(values) == len(plan["ids"]), "preflight_response_count_mismatch")
             for score in values:
                 response(score)
+        verified[job["variant"]] = (job, value)
         seen.add(key)
         for idx, latency in enumerate(evidence.jobs):
             if idx in failed:
@@ -579,6 +650,34 @@ def _preflights(evidence, cell, *, failed=()):
                 require(latency.get("preflight_sha256") == sha(evidence.job_path(i, job) / "result.json"),
                         "preflight_hash_mismatch")
     require(seen == required, "missing_preflight")
+    return verified
+
+
+def _legacy_latency_copy(value):
+    """Old workers scrubbed the already public copy again for private text 'input'."""
+    if isinstance(value, dict):
+        return {key: _legacy_latency_copy(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_legacy_latency_copy(item) for item in value]
+    if isinstance(value, str):
+        return value.replace("[redacted-input]", "[redacted-[redacted-input]]")
+    return value
+
+
+def _record_rule_proofs(evidence, preflights, latency):
+    # Latency workers copy the preflight proof. A copy is never independent
+    # evidence that another rule ran, even on replay of a partial OOM cell.
+    for job, value in latency:
+        if "backend_proof" not in value:
+            continue  # Older workers did not always persist the copy.
+        preflight = preflights[job["variant"]][1]
+        source = preflight["backend_proof"]
+        copied = digest(value["backend_proof"])
+        if copied != digest(source):
+            require(evidence.resolved.get("acceptance_version", 1) == 1
+                    and "fixed_metadata_sha256" not in preflight
+                    and copied == digest(_legacy_latency_copy(source)), "latency_backend_proof_mismatch")
+    evidence.rule_records.extend(preflights.values())
 
 
 def _check_traces(evidence, directory, value):
@@ -694,8 +793,11 @@ def _reference(evidence):
     if ref.resume:
         from .v4_resume import PARENT_FILES
         required.update(PARENT_FILES)
-    required.update(str(ref.job_path(i, job).relative_to(root) / filename)
-                    for i, job in enumerate(ref.jobs) for filename in ("job.json", "result.json"))
+    for i, job in enumerate(ref.jobs):
+        directory = ref.job_path(i, job)
+        required.add(str(directory.relative_to(root) / "job.json"))
+        if not (ref.legacy and job["stage"] == "memory" and not (directory / "result.json").exists()):
+            required.add(str(directory.relative_to(root) / "result.json"))
     require(required <= manifest["files"].keys(), "unhashed_reference_jobs")
     require(ref.cfg["mode"] == "baseline" and not ref.cfg["pilot"], "reference_not_full_baseline")
     verified = _build(root, embedded=True)[0]
@@ -732,13 +834,17 @@ def _reference(evidence):
     return ref, verified
 
 
-def _capacity_failure(evidence, bucket, size):
+def _capacity_failure(evidence, bucket, size, reference=None):
     """An incomplete worker is not a capacity measurement without a clean exit receipt."""
     key = f"{bucket}/{size}"
     if key in evidence.excluded:
+        # Copy only verified failure records from the embedded baseline replay.
+        require(reference is not None, "missing_reference")
+        original = reference[1]["cells"][key]
         return {"bucket": bucket, "batch_size": size, "complete": False, "faster": False,
                 "status": "unsupported_oom", "speed_status": "not_measured",
-                "oom_variants": ["baseline"], "origin": "reference", "errors": []}
+                "oom_variants": ["baseline"], "origin": "reference", "errors": [],
+                "failures": original["failures"]}
     if not evidence.v6 or evidence.cfg["pilot"]:
         return None
     stages = evidence.state["stages"]
@@ -748,6 +854,7 @@ def _capacity_failure(evidence, bucket, size):
     if not any(stages[i]["status"] == "oom" for i, _ in jobs):
         return None
     failures, stopped, skipped = [], set(), set()
+    measured = []
     preflight_oom = {}
     allowed = {"preflight": {"prepare", "verify", "repeat", "boundary"},
                "latency": {"prepare", "warmup", "inference"}}
@@ -769,7 +876,9 @@ def _capacity_failure(evidence, bucket, size):
             continue
         if entry["status"] == "passed":
             if job["stage"] == "latency":
-                latency_rows(job, evidence.checked(i, job))
+                value = evidence.checked(i, job)
+                latency_rows(job, value)
+                measured.append((job, value))
             continue
         value = evidence.checked(i, job, allow_partial=True, track=False)
         require(entry["status"] == "oom" and entry.get("controlled_exit") is True
@@ -777,13 +886,18 @@ def _capacity_failure(evidence, bucket, size):
                 and value.get("cuda_oom") is True and not value.get("close_error_type")
                 and value.get("error_type") in ("OutOfMemoryError", "CUDAOutOfMemoryError")
                 and value.get("failed_operation") in allowed[job["stage"]], "unproven_cuda_oom")
+        # checked(track=False) validated a copy. A proven OOM still constrains
+        # subsequent workers' precision, but is not a successful measurement.
+        evidence.precision.add(job["variant"], value)
         failures.append({"variant": job["variant"], "stage": job["stage"],
                          "operation": value["failed_operation"], "worker": worker})
         if job["stage"] == "preflight":
+            evidence.check_preflight_identity(job, value)
             preflight_oom[job["variant"]] = entry["result_sha256"]
         stopped.add(worker)
         skipped.add(i)
-    _preflights(evidence, (bucket, size), failed=skipped)
+    verified = _preflights(evidence, (bucket, size), failed=skipped)
+    _record_rule_proofs(evidence, verified, measured)
     variants = [v["variant"] for v in failures]
     return {"bucket": bucket, "batch_size": size, "complete": False, "faster": False,
             "status": "unsupported_oom" if "baseline" in variants else "candidate_oom",
@@ -793,8 +907,9 @@ def _capacity_failure(evidence, bucket, size):
 
 def _cell(evidence, bucket, size, reference=None):
     cfg = evidence.cfg
+    policy = evidence.resolved.get("acceptance_version", 1)
     require((bucket, size) not in evidence.invalid_cells, "latency_schedule_mismatch")
-    _preflights(evidence, (bucket, size))
+    verified = _preflights(evidence, (bucket, size))
     selected = [(i, j) for i, j in enumerate(evidence.jobs)
                 if j["stage"] == "latency" and (j["bucket"], j["batch_size"]) == (bucket, size)]
     expected = [j for j in evidence.resolved["schedule"] if (j["bucket"], j["batch_size"]) == (bucket, size)]
@@ -803,6 +918,7 @@ def _cell(evidence, bucket, size, reference=None):
     records = [(job, evidence.checked(i, job)) for i, job in selected]
     main_labels = defaultdict(lambda: defaultdict(list))
     series, labels, rates = _series(records, main_labels)
+    _record_rule_proofs(evidence, verified, records)
     resources = [_worker_evidence(job, value) for job, value in records]
     mode, pilot = cfg["mode"], cfg["pilot"]
     item = {"bucket": bucket, "batch_size": size, "complete": True, "faster": False,
@@ -829,7 +945,8 @@ def _cell(evidence, bucket, size, reference=None):
                     uncertainty_note="Separate runs are not paired; no paired confidence interval or final acceptance.")
         if not evidence.legacy and not pilot:
             threshold = .10 if cfg["comparison"] == "parameter" else .20
-            item.update(assess_reference(base["baseline"], series["search"], base["aa"], threshold))
+            item.update(assess_reference(base["baseline"], series["search"], base["aa"], threshold,
+                                         acceptance_version=policy))
             item["speed_status"] = item["status"]
             item["faster"] = not item["reasons"] and item["p95_reduction"] > 0
             item["reference_compatibility"] = {
@@ -841,7 +958,7 @@ def _cell(evidence, bucket, size, reference=None):
         item.update(status="baseline_complete", speed_status="measured_baseline")
     elif mode == "confirm" and not pilot:
         threshold = .10 if cfg["comparison"] == "parameter" else .20
-        item.update(assess(series["ab"], series["aa"], threshold))
+        item.update(assess(series["ab"], series["aa"], threshold, acceptance_version=policy))
         item["speed_status"] = item["status"]
         item["faster"] = not item["reasons"] and item["p95_reduction"] > 0
         item["paired"] = True
@@ -861,7 +978,7 @@ def _cell(evidence, bucket, size, reference=None):
         from .verdict_policy import assess as assess_verdicts
         require(all(set(main_labels[v]) == expected for v in evidence.variants), "incomplete_main_responses")
         verdict, status = assess_verdicts(main_labels["baseline"], main_labels["candidate"],
-                                          labels["baseline"], labels["candidate"])
+                                          labels["baseline"], labels["candidate"], acceptance_version=policy)
     else:
         verdict = agreement(labels["baseline"], labels["candidate"] if "candidate" in cfg else labels["baseline"])
         status = "unstable" if verdict["unstable_ids"] else "changed" if verdict["changed_count"] else "unchanged"
@@ -1036,7 +1153,7 @@ def _quality(evidence):
         try:
             value = evidence.checked(i, job, allow_partial=True)
             require(not any(value.get(k) == "PrecisionError" for k in
-                            ("error_type", "cleanup_error_type", "close_error_type")),
+                            ("error_type", "precision_error_type", "cleanup_error_type", "close_error_type")),
                     "quality_precision_failure")
             path = evidence.job_path(i, job)
             plan = read(safe(evidence.root, path / "quality_plan.json"))
@@ -1047,14 +1164,19 @@ def _quality(evidence):
                            for line in safe(evidence.root, path / "predictions.jsonl").read_text().splitlines() if line.strip()]
             require([p["id"] for p in predictions] == plan["ordered_ids"], "quality_prediction_order_mismatch")
             batched = {key for batch in plan["batches"] for key in batch["ids"]}
+            rejected = False
             for p in predictions:
                 if p["status"] == "passed":
                     require(p["id"] in batched, "unbatched_quality_prediction")
                 elif p["id"] in plan["excluded"]:
                     require(p["status"] == plan["excluded"][p["id"]], "quality_exclusion_mismatch")
+                elif p["status"] == "private_output_rejected":
+                    require(p["id"] in batched and set(p) == {"id", "status"},
+                            "invalid_private_output_rejection")
+                    rejected = True
                 elif value["status"] == "passed":
                     raise InvalidArtifact("unfinished_quality_prediction")
-            if any(p["status"] == "passed" for p in predictions):
+            if rejected or any(p["status"] == "passed" for p in predictions):
                 evidence.check_ort(job, value, {(b["actual_batch_size"], b["padded_length"])
                                                 for b in plan["batches"]})
                 require(isinstance(value.get("backend_proof"), dict) and bool(value["backend_proof"])
@@ -1063,8 +1185,11 @@ def _quality(evidence):
             require(calculated == value.get("quality"), "quality_summary_mismatch")
             if collected[key]:
                 require(collected[key][0]["plan"] == plan, "quality_repeat_plan_mismatch")
+            if value["status"] == "passed" and batched:
+                evidence.rule_records.append((job, value))
+            # The worker finished, but private responses cannot count as evaluated.
             collected[key].append({"plan": plan, "predictions": predictions, "quality": calculated,
-                                   "status": value["status"]})
+                                   "status": "incomplete" if rejected else value["status"]})
         except ARTIFACT_ERRORS as error:
             errors.append(_error(error))
     complete, covered = not errors, True
@@ -1299,6 +1424,42 @@ def _coverage(result, cfg):
             result["status"] = "inconclusive"
 
 
+def _mark_rule_cells(cells_by_key, records, mode):
+    """Apply per-cell decisions and recognize the old mixed-grid approval."""
+    passed = "reference_pass" if mode == "search" else "confirm_pass"
+    previously_passed = all(cell["status"] == passed for cell in cells_by_key.values())
+    effects = set()
+    for job, value in records:
+        if job["variant"] != "candidate":
+            continue
+        cell = cells_by_key[f"{job['bucket']}/{job['batch_size']}"]
+        effect = _candidate_effect(value)
+        if not cell["complete"] or effect is None:
+            continue
+        effects.add(effect)
+        cell["optimization_status"] = effect
+        if effect == "no_changes":
+            cell.update(speed_status="not_applicable", faster=False)
+            if cell["status"] != "rejected":
+                cell["status"] = "no_changes"
+    return passed if previously_passed and effects == {"applied", "no_changes"} else None
+
+
+def withdraw_speed_approval(result):
+    """Keep measured values for diagnosis, never endorse an unfinished replay."""
+    result.update(all_cells_faster=False, all_cells_meet_threshold=False)
+    if "all_available_cells_faster" in result:
+        result.update(all_available_cells_faster=False, all_available_cells_meet_threshold=False)
+    if result.get("speed_status") in ("pass", "pass_available_only", "measured_baseline"):
+        result["speed_status"] = "incomplete"
+    for item in result.get("cells", {}).values():
+        item["faster"] = False
+        if item.get("speed_status") == "pass":
+            item["speed_status"] = "incomplete"
+        if item["status"] in ("reference_pass", "confirm_pass"):
+            item["status"] = "provenance_unverified" if "onnx" in result else "incomplete"
+
+
 def _build(root, *, embedded=False):
     result = {"schema_version": 4, "result_version": 4, "protocol_version": PROTOCOL_VERSION,
               "resolved_sha256": None, "mode": None, "comparison": None, "status": "incomplete", "complete": False,
@@ -1331,6 +1492,12 @@ def _build(root, *, embedded=False):
                 "inconclusive", "rejected", "exploratory", "pilot_complete", "preflight_passed", "quality_complete",
                 "quantization_measured", "incomplete", "partial", "reference_pass", "no_changes",
                 "baseline_partial_oom", "smoke_partial_oom", "partial_oom", "provenance_unverified")
+        if run_finished and archive_failed(evidence.state, safe(root, "archive_status.json")):
+            # Keep the cells of an explicitly partial run inspectable, but never
+            # promote it to a successful run or reusable partial-OOM reference.
+            require(evidence.state["status"] in ("incomplete", "partial"), "archive_failed")
+            result["errors"].append("partial_run_archive_failed")
+            run_finished = False
         if evidence.v6:
             result["acceptance_version"] = evidence.resolved["acceptance_version"]
         if evidence.resume:
@@ -1371,6 +1538,7 @@ def _build(root, *, embedded=False):
                 "baseline_repeated": False}
             if ref.resume:
                 result["reference_compatibility"]["resume"] = ref.resume
+        old_mixed_pass = None
         if cfg["mode"] == "quality":
             require(all(j["stage"] == "quality" for j in evidence.jobs), "unexpected_quality_stage")
             result["quality"] = _quality(evidence)
@@ -1387,7 +1555,8 @@ def _build(root, *, embedded=False):
                     if failure:
                         item.update(failure)
                     else:
-                        _preflights(evidence, (bucket, size))
+                        verified = _preflights(evidence, (bucket, size))
+                        evidence.rule_records.extend(verified.values())
                 except ARTIFACT_ERRORS as error:
                     item.update(status="incomplete", complete=False, errors=[_error(error)])
                 _attach_profiles(evidence, item, (bucket, size))
@@ -1397,12 +1566,14 @@ def _build(root, *, embedded=False):
             for bucket, size in cells(cfg):
                 key = f"{bucket}/{size}"
                 try:
-                    result["cells"][key] = (_capacity_failure(evidence, bucket, size)
+                    result["cells"][key] = (_capacity_failure(evidence, bucket, size, reference)
                                             or _cell(evidence, bucket, size, reference))
                 except ARTIFACT_ERRORS as error:
                     item = result["cells"].setdefault(key, {"bucket": bucket, "batch_size": size})
                     item.update(status="incomplete", complete=False, faster=False, errors=[_error(error)])
                 _attach_profiles(evidence, result["cells"][key], (bucket, size))
+            if not cfg["pilot"] and cfg["mode"] in ("search", "confirm") and cfg["comparison"] != "quantization":
+                old_mixed_pass = _mark_rule_cells(result["cells"], evidence.rule_records, cfg["mode"])
             values = list(result["cells"].values())
             result["complete"] = all(v["complete"] for v in values)
             result["verdict_status"] = ("unstable" if any(v.get("verdict_status") == "unstable" for v in values)
@@ -1444,22 +1615,33 @@ def _build(root, *, embedded=False):
             result["errors"].append("run_not_completed")
         if not result["complete"] and any(v["complete"] for v in result["cells"].values()):
             result["status"] = "partial"
+        required_rules = None
+        if evidence.resolved.get("acceptance_version", 1) >= 2:
+            required_rules = cfg.get("candidate", {}).get("execution", {}).get("rules")
+        effect = rule_effect_status(evidence.rule_records, required_rules=required_rules)
         if evidence.v6 and run_finished and cfg["mode"] != "quality":
             _coverage(result, cfg)
-        effect = rule_effect_status(evidence.records)
+        rules = list(_rule_evidence(evidence.rule_records))
+        if rules:
+            result["rule_evidence"] = rules
         if effect is not None:
             result["optimization_status"] = effect
-        if effect == "no_changes" and cfg["mode"] in ("search", "confirm"):
+        if (effect == "no_changes" and cfg["mode"] in ("search", "confirm")
+                and not cfg["pilot"] and cfg["comparison"] != "quantization"):
             result.update(speed_status="not_applicable",
                           all_cells_faster=False, all_cells_meet_threshold=False)
             if evidence.v6:
                 result.update(all_available_cells_faster=False, all_available_cells_meet_threshold=False)
-                if result["status"] in ("reference_pass", "confirm_pass", "partial_oom"):
-                    result["status"] = "no_changes"
-            if (result["complete"] and result["verdict_status"] == "unchanged"
-                    and result["status"] != "rejected"):
+            available = [v for v in result["cells"].values() if v["status"] != "unsupported_oom"]
+            if run_finished and available and all(v["status"] == "no_changes" for v in available):
                 result["status"] = "no_changes"
         result["precision"] = evidence.precision.summary()
+        # Compare legacy evidence as recorded. Only project names in the public view.
+        if "tensor_role_encoding" not in evidence.resolved and "precision" in result["precision"]:
+            result["precision"]["precision"] = {
+                side: public_precision(value) if value is not None else None
+                for side, value in result["precision"]["precision"].items()
+            }
         resources = [_worker_evidence(job, value) for job, value in evidence.records]
         if reference:
             resources += [_worker_evidence(job, value, "reference") for job, value in reference[0].records]
@@ -1479,13 +1661,27 @@ def _build(root, *, embedded=False):
             result["quantization"] = _quantization(cfg, result["cells"])
             result["macro_verdict_change_fraction_by_batch_size"] = {
                 size: item["macro_changed_fraction"] for size, item in result["quantization"]["by_batch_size"].items()}
+        # External bytes cannot establish that this was a weights-preserving change.
+        if "onnx" in result and result["status"] in ("reference_pass", "confirm_pass"):
+            result["status"] = "provenance_unverified"
+        # The runner first builds under "completed", then stores the derived
+        # status. A later replay may reveal damage but cannot promote a failure.
+        if result["complete"] or result["status"] in ("baseline_partial_oom", "smoke_partial_oom", "partial_oom"):
+            downgraded = (old_mixed_pass is not None and evidence.state["status"] == old_mixed_pass
+                          and result["status"] == "inconclusive")
+            require(downgraded or evidence.state["status"] in ("completed", result["status"]),
+                    "terminal_status_mismatch")
+        if not run_finished or (not result["complete"] and result["errors"]):
+            withdraw_speed_approval(result)
     except ARTIFACT_ERRORS as error:
-        result.update(status="incomplete", complete=False, all_cells_faster=False, all_cells_meet_threshold=False)
+        result.update(status="incomplete", complete=False)
+        withdraw_speed_approval(result)
+        if _error(error) in ("invalid_candidate_rule_proof", "missing_candidate_rule_proof"):
+            result["speed_status"] = "incomplete"
         result["errors"].append(_error(error))
-    # Compute coverage, verdicts and speed under the usual protocol first.
-    # External bytes cannot establish that this was a weights-preserving change.
     if "onnx" in result:
-        for row in (result, *result["cells"].values()):
+        # Even a late replay failure must not leave individual cells approved.
+        for row in result["cells"].values():
             if row["status"] in ("reference_pass", "confirm_pass"):
                 row["status"] = "provenance_unverified"
         if evidence is not None and evidence.onnx_shapes:
@@ -1551,7 +1747,7 @@ def table(inputs, out):
             continue
         incomplete = [cell for cell in summary["cells"].values() if not cell["complete"]]
         partial_oom = (summary["result_version"] == 6
-                       and summary["status"] in ("baseline_partial_oom", "partial_oom", "rejected", "inconclusive")
+                       and summary["status"] in ("baseline_partial_oom", "partial_oom", "rejected", "inconclusive", "no_changes")
                        and not summary["errors"] and bool(incomplete)
                        and all(cell["status"] in ("unsupported_oom", "candidate_oom")
                                and cell.get("oom_variants") for cell in incomplete))

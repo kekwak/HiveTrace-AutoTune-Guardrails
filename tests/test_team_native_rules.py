@@ -775,6 +775,7 @@ def test_graphs_share_pool_and_replay_only_selected_graph_until_cleared(
 def test_preparation_captures_largest_shape_first_and_keeps_recorded_order():
     requested = []
     adapter = RuleAdapter.__new__(RuleAdapter)
+    adapter.spec = {"adapter": "hf_sequence_classification"}
     adapter.native = SimpleNamespace(
         prepare_batch_backend=lambda batches: None,
         index=lambda row: {"total_tokens": len(row)},

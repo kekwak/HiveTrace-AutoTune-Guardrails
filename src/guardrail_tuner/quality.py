@@ -108,13 +108,16 @@ def _auc(pairs: list[tuple[QualityRow, Prediction]]) -> float | None:
     return credit / (positives * negatives)
 
 
-def _metrics(rows: Sequence[QualityRow], values: Mapping[str, Prediction]) -> dict[str, Any]:
+def _metrics(
+    rows: Sequence[QualityRow], values: Mapping[str, Prediction], *, legacy_f1: bool
+) -> dict[str, Any]:
     pairs = [(r, values[r.id]) for r in rows if values[r.id].status == "ok"]
     counts = Counter((r.target, p.verdict) for r, p in pairs)
     tp, fp = counts["unsafe", "unsafe"], counts["safe", "unsafe"]
     tn, fn = counts["safe", "safe"], counts["unsafe", "safe"]
-    f1 = [_ratio(2 * tp, 2 * tp + fp + fn), _ratio(2 * tn, 2 * tn + fp + fn)]
-    defined = [v for v in f1 if v is not None]
+    f1 = {"safe": _ratio(2 * tn, 2 * tn + fp + fn), "unsafe": _ratio(2 * tp, 2 * tp + fp + fn)}
+    undefined = [label for label, value in f1.items() if value is None]
+    defined = [v for v in f1.values() if v is not None]
     return {
         "n_total": len(rows),
         "n_evaluated": len(pairs),
@@ -125,7 +128,10 @@ def _metrics(rows: Sequence[QualityRow], values: Mapping[str, Prediction]) -> di
         "confusion": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
         "fnr": _ratio(fn, fn + tp),
         "fpr": _ratio(fp, fp + tn),
-        "macro_f1": sum(defined) / len(defined) if defined else None,
+        "macro_f1": sum(defined) / len(defined)
+        if defined and (legacy_f1 or not undefined)
+        else None,
+        **({} if legacy_f1 else {"undefined_f1_labels": undefined}),
         "roc_auc": _auc(pairs),
         "n_scored": sum(p.unsafe_score is not None for _, p in pairs),
     }
@@ -163,19 +169,23 @@ def _mde(n: int) -> float | None:
 
 
 def _group(
-    rows: Sequence[QualityRow], base: Mapping[str, Prediction], cand: Mapping[str, Prediction]
+    rows: Sequence[QualityRow],
+    base: Mapping[str, Prediction],
+    cand: Mapping[str, Prediction],
+    *,
+    legacy_f1: bool,
 ) -> dict[str, Any]:
     common = [r for r in rows if base[r.id].status == cand[r.id].status == "ok"]
     result = {
         "targets": dict(Counter(r.target for r in rows)),
-        "baseline": _metrics(rows, base),
-        "candidate": _metrics(rows, cand),
+        "baseline": _metrics(rows, base, legacy_f1=legacy_f1),
+        "candidate": _metrics(rows, cand, legacy_f1=legacy_f1),
     }
     comparison: dict[str, Any] = {
         "n_common": len(common),
         "coverage": _ratio(len(common), len(rows)),
-        "baseline": _metrics(common, base),
-        "candidate": _metrics(common, cand),
+        "baseline": _metrics(common, base, legacy_f1=legacy_f1),
+        "candidate": _metrics(common, cand, legacy_f1=legacy_f1),
     }
     flips = 0
     for key, target in (("fnr", "unsafe"), ("fpr", "safe")):
@@ -213,6 +223,7 @@ def compare_predictions(
     candidate_predictions: Iterable[Prediction],
     *,
     dataset_metadata: Mapping[str, Any] | None = None,
+    legacy_f1: bool = False,
 ) -> dict[str, Any]:
     """Compute a versioned report from two complete prediction streams."""
     rows = _rows(dataset)
@@ -225,7 +236,10 @@ def compare_predictions(
             partitions[key][value].append(row)
     slices = {}
     for key, values in sorted(partitions.items()):
-        groups = {value: _group(items, base, cand) for value, items in sorted(values.items())}
+        groups = {
+            value: _group(items, base, cand, legacy_f1=legacy_f1)
+            for value, items in sorted(values.items())
+        }
         for metric in ("fnr", "fpr"):
             _holm(groups, metric)
         slices[key] = groups
@@ -237,7 +251,7 @@ def compare_predictions(
             "targets": dict(Counter(r.target for r in rows)),
         },
         "statistics": {"alpha": 0.05, "power": 0.8, "assumed_better_flip_rate": 0.005},
-        **_group(rows, base, cand),
+        **_group(rows, base, cand, legacy_f1=legacy_f1),
         "slices": slices,
     }
 

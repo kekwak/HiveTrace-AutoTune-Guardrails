@@ -88,7 +88,7 @@ def source_path(source, patterns=None):
 def external_module(spec):
     entry = spec['adapter']
     _keys(entry, ('module', 'source_sha256', 'dependencies'), 'external adapter')
-    path = Path(entry['module']).resolve()
+    path = Path(entry['module']).expanduser().resolve()
     if path.suffix != '.py' or sha(path) != entry.get('source_sha256'):
         raise ValueError('External adapter source hash mismatch')
     if not isinstance(entry.get('dependencies'), dict):

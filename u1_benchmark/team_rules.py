@@ -2,8 +2,11 @@
 
 import inspect
 import re
+import warnings
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
+from threading import get_ident
 from types import SimpleNamespace
 
 from .core import digest
@@ -72,6 +75,37 @@ def rules_module():
 
     load_cli()
     return importlib.import_module("guardrail_tuner.rules")
+
+
+@contextmanager
+def _flex_compile_scope():
+    """Keep Transformers' native block mask traceable under fullgraph."""
+    from torch._dynamo import callback_handler, config
+    from torch._dynamo.callback import CallbackTrigger
+
+    # Transformers passes _compile=True to create_block_mask. Torch 2.11
+    # warns inside the trace, but cannot trace warnings.warn or serialize it
+    # in the config recorded *after* tracing. Limit the patch to compilation.
+    owner = get_ident()
+    with ExitStack() as trace, ExitStack() as hooks:
+
+        def start(event):
+            if get_ident() == owner and event.callback_trigger == CallbackTrigger.DYNAMO:
+                trace.enter_context(
+                    config.patch(
+                        ignore_logging_functions=config.ignore_logging_functions | {warnings.warn}
+                    )
+                )
+
+        def end(event):
+            if get_ident() == owner and event.callback_trigger == CallbackTrigger.DYNAMO:
+                trace.close()
+
+        callback_handler.register_start_callback(start)
+        hooks.callback(callback_handler.remove_start_callback, start)
+        callback_handler.register_end_callback(end)
+        hooks.callback(callback_handler.remove_end_callback, end)
+        yield
 
 
 class RuleAdapter:
@@ -418,12 +452,11 @@ class RuleAdapter:
         self._attention_implementation("team_causal")
 
     def _flex_softcap(self):
-        """C6: soft-capped attention through flex_attention instead of eager T x T scores."""
+        """C6 eligibility; flex attention is selected only inside eligible forwards."""
         config = self.native.model.config.get_text_config()
         if not getattr(config, "attn_logit_softcapping", None):
             self.structural_skipped["c6"] = "Attention logits are not soft-capped"
             return
-        self._attention_implementation("flex_attention")
 
     def _packed_encoder(self, module):
         """U6: DeBERTa-v2 layers on real tokens; padding is restored only around attention."""
@@ -457,6 +490,34 @@ class RuleAdapter:
             before = target.get(key)
             target[key] = value
             self.restores.append(lambda t=target, k=key, b=before: t.__setitem__(k, b))
+
+    @contextmanager
+    def _attention_scope(self, name):
+        model, native = self.native.model, self.native
+        original = model.config._attn_implementation
+        saved = [
+            (target, key, key in target, target.get(key))
+            for target, key in (
+                (native.metadata, "attention"),
+                (native.spec["execution"], "attention"),
+            )
+        ]
+        try:
+            model.set_attn_implementation(name)
+            if model.config._attn_implementation != name:
+                raise ValueError("Requested scoped attention implementation was not selected")
+            native.metadata["attention"] = name
+            native.spec["execution"]["attention"] = "native"
+            yield
+        finally:
+            try:
+                model.set_attn_implementation(original)
+            finally:
+                for target, key, present, value in saved:
+                    if present:
+                        target[key] = value
+                    else:
+                        target.pop(key, None)
 
     def _prefix_attention(self, module, query, key, value, attention_mask, **kwargs):
         import torch
@@ -578,6 +639,8 @@ class RuleAdapter:
             "skipped": skipped,
         }
         self.metadata["team_rules"].update(self.observed[(rows, length)])
+        if self.spec["adapter"] == "shield" and "c6" in self.requested:
+            self.metadata["team_rules"].pop("attention", None)
         return active
 
     def _build_core(self):
@@ -616,12 +679,6 @@ class RuleAdapter:
         return core
 
     def _forward(self, *args, **kwargs):
-        from transformers.modeling_outputs import (
-            BaseModelOutput,
-            CausalLMOutputWithPast,
-            SequenceClassifierOutput,
-        )
-
         if self.diagnostic_native:
             return self.original(*args, **kwargs)
         bound = self._signature.bind_partial(*args, **kwargs)
@@ -640,6 +697,25 @@ class RuleAdapter:
                 raise ValueError("Optimized forward requires explicit input_ids")
             shape = tuple(ids.shape)
         active = self._active(*shape)
+        context = self._attention_scope("flex_attention") if "c6" in active else nullcontext()
+        with context:
+            output = self._forward_active(args, kwargs, values, shape, active)
+            if self.spec["adapter"] == "shield" and "c6" in self.requested:
+                attention = self.native.model.config.get_text_config()._attn_implementation
+                if "c6" in active and attention != "flex_attention":
+                    raise ValueError("C6 attention implementation changed during forward")
+                self.observed[shape]["attention"] = attention
+                self.metadata["team_rules"]["attention"] = attention
+            return output
+
+    def _forward_active(self, args, kwargs, values, shape, active):
+        from transformers.modeling_outputs import (
+            BaseModelOutput,
+            CausalLMOutputWithPast,
+            SequenceClassifierOutput,
+        )
+
+        boundary = self._rule_boundary
         family = self.spec["adapter"]
         tail = self._prefix_values(values) if "c15" in active and self.prefix else None
         if tail is not None:
@@ -653,6 +729,22 @@ class RuleAdapter:
             raise ValueError("Unsupported optimized output contract")
         from .team_tensor import TensorPath
 
+        compile_flex = "c6" in active and "u4" in active
+        if compile_flex:
+            # HF branches on fast_all(mask), which is data-dependent under fullgraph.
+            # Check every request before graph reuse; keep the native causal masks.
+            if values.get("use_cache") is not False or values.get("past_key_values") is not None:
+                raise ValueError("Compiled C6 requires use_cache=False and no past state")
+            mask = values.get("attention_mask")
+            if mask is not None:
+                if (
+                    len(shape) != 2
+                    or shape[0] != 1
+                    or tuple(mask.shape) != shape
+                    or not bool((mask == 1).all())
+                ):
+                    raise ValueError("Compiled C6 requires a single unpadded input")
+                values = {k: v for k, v in values.items() if k != "attention_mask"}
         key = ("u4" in active, "u1" in active)
         if key not in self.paths:
             self.paths[key] = TensorPath(
@@ -663,7 +755,8 @@ class RuleAdapter:
             )
         path = self.paths[key]
         path.preparing = self.preparing
-        output = path(values)
+        with _flex_compile_scope() if compile_flex else nullcontext():
+            output = path(values)
         if boundary is not None:
             evidence = self.metadata["team_rules"]["boundary"]
             observed = {
@@ -721,6 +814,9 @@ class RuleAdapter:
                 except Exception:
                     self.metadata["rule_cleanup_failed"] = True
                 raise
+        # Quality reuses the loaded model across sizes. Keep compiled paths,
+        # but only attest shapes prepared in this group, including its tail.
+        self.observed.clear()
         self.preparing = True
         try:
             self.native.prepare_batch_backend(batches)
@@ -731,6 +827,8 @@ class RuleAdapter:
             # Largest shapes first, so later CUDA graphs fit into blocks of the shared pool.
             for key in sorted(shapes, key=lambda s: s[0] * s[1], reverse=True):
                 self.request_batch(shapes[key])
+                if self.spec["adapter"] == "d3_decision":
+                    self._active(*key)
             if any("u4" in r["applied"] for r in self.observed.values()) and not self.compile_count:
                 raise ValueError("Requested compiled boundary did not execute")
             if any(
@@ -744,6 +842,7 @@ class RuleAdapter:
         self.metadata["prepared_compile_count"] = self.compile_count
         self.metadata["team_rules"].update(
             prepared_shapes=[list(s) for s in shapes],
+            observed_scopes=list(self.observed.values()),
             graph_policy=self.graph_policy,
             capture_count=self.capture_count,
             compiled_targets=sorted(
@@ -793,6 +892,9 @@ class RuleAdapter:
         if before != (self.compile_count, self.capture_count):
             raise ValueError("New compilation/capture during backend proof")
         evidence = deepcopy(self.metadata["team_rules"])
+        if self.spec["adapter"] == "shield" and "c6" in self.requested:
+            if not evidence.get("attention") or proof.get("attention") != evidence["attention"]:
+                raise ValueError("Backend proof differs from observed scoped attention")
         if "u1" in evidence["applied"] and not self.capture_count:
             raise ValueError("CUDA graph did not execute")
         if "u4" in evidence["applied"] and not self.compile_count:
@@ -808,7 +910,8 @@ class RuleAdapter:
             observed_scopes=list(self.observed.values()),
             graph_policy=self.graph_policy,
         )
-        proof["team_rules"] = evidence
+        # Later forwards (e.g. a singleton quality tail) update the live scope.
+        proof["team_rules"] = deepcopy(evidence)
         self.metadata.update(team_rules=evidence, backend_proof=proof, batch_backend_proof=proof)
         return proof
 

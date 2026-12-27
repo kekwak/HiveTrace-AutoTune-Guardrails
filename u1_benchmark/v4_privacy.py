@@ -4,7 +4,6 @@ from copy import deepcopy
 
 from .core import digest
 from .messages import payload, private_strings
-from .quality import validate_mapping
 
 PROMPT_KEYS = {"text", "system_prompt", "prompt", "cue", "guideline", "response_guideline",
                "instructions", "criteria", "api_key", "token", "password", "secret"}
@@ -20,6 +19,8 @@ EXTERNAL_FIELDS = {
     "quantization": ("baseline_identity",),
 }
 SETTINGS_HASH = "private_settings_sha256"
+TENSOR_ROLE_ENCODING = "sha256-v1"
+PUBLIC_TENSOR_ROLES = {"backbone", "backbone_buffers", "readout"}
 
 
 def _public_field(section, field, value):
@@ -101,6 +102,7 @@ def validate_public_metadata(config):
         if name in config and (not isinstance(config[name], str) or not config[name].strip()):
             raise ValueError(f"Expected {name} path")
     if "label_mapping" in config or "quality_data" in config:
+        from .quality import validate_mapping
         validate_mapping([], config.get("label_mapping"))
 
 
@@ -200,10 +202,16 @@ def private_values(rows, config=None):
         elif hidden and isinstance(value, str) and value:
             values.add(value)
     if config and "label_mapping" in config:
+        from .quality import validate_mapping
         validate_mapping([], config["label_mapping"])
         config = {k: v for k, v in config.items() if k != "label_mapping"}
     visit(config or {})
     return sorted(values, key=len, reverse=True)
+
+
+def _match_substring(text):
+    # Short absolute paths (e.g. /a) can occur in diagnostics such as "root=/a".
+    return len(text) >= 4 or (len(text) > 1 and text.startswith("/"))
 
 
 def contains_private(value, texts):
@@ -211,7 +219,81 @@ def contains_private(value, texts):
         return any(contains_private(k, texts) or contains_private(v, texts) for k, v in value.items())
     if isinstance(value, (list, tuple)):
         return any(contains_private(v, texts) for v in value)
-    return isinstance(value, str) and any(value == s or len(s) >= 4 and s in value for s in texts)
+    return isinstance(value, str) and any(value == s or _match_substring(s) and s in value for s in texts)
+
+
+def public_precision(value, *, encoded=False):
+    """Role names come from adapters and must be stable across different input buckets."""
+    from .precision import validate_precision
+
+    passport = validate_precision(value)
+    if "tensor_roles" not in passport:
+        return passport
+    roles = {}
+    for name, role in passport["tensor_roles"].items():
+        if name not in PUBLIC_TENSOR_ROLES:
+            if not encoded:
+                name = "role-sha256:" + digest(name)
+            elif not re.fullmatch(r"role-sha256:[0-9a-f]{64}", name):
+                raise ValueError("Invalid public tensor role")
+        if name in roles:
+            raise ValueError("Duplicate public tensor role")
+        roles[name] = role
+    passport["tensor_roles"] = roles
+    return passport
+
+
+def clean_metadata(metadata, texts, allowed=(), *, encoded=False):
+    # Only the worker's top-level passport has a typed contract. Other fields
+    # named precision (including adapter artifacts) are ordinary metadata.
+    result = clean_evidence({k: v for k, v in metadata.items() if k != "precision"}, texts, allowed)
+    if "precision" in metadata:
+        result["precision"] = public_precision(metadata["precision"], encoded=encoded)
+    return result
+
+
+def clean_backend_proof(proof, texts, allowed=()):
+    """Keep typed status and rule decisions despite private-text collisions."""
+    cleaned = clean_evidence(proof, texts, allowed)
+    if isinstance(proof, dict) and "status" in proof:
+        status = proof["status"]
+        cleaned["status"] = status if isinstance(status, str) and status in ("passed", "failed") else "failed"
+    rules = proof.get("team_rules") if isinstance(proof, dict) else None
+    if not isinstance(rules, dict) or rules.get("evidence_version") != 2:
+        return cleaned
+
+    from .team_rules import RULES
+
+    def public_scope(scope):
+        # Free-form reasons and adapter extensions remain subject to redaction.
+        result = clean_evidence(scope, texts, allowed)
+        for field in ("requested", "applied", "already_active"):
+            ids = scope.get(field)
+            if field in scope:
+                result[field] = ids if isinstance(ids, list) and all(rule in RULES for rule in ids) else None
+        if "skipped" in scope:
+            skipped = scope["skipped"]
+            result["skipped"] = (
+                {rule: clean_evidence(reason, texts, allowed) for rule, reason in skipped.items()}
+                if isinstance(skipped, dict) and all(rule in RULES for rule in skipped) else None
+            )
+        shape = scope.get("shape")
+        if isinstance(shape, list) and len(shape) == 2 and all(type(n) is int and n > 0 for n in shape):
+            result["shape"] = shape
+        return result
+
+    public = public_scope({k: v for k, v in rules.items() if k != "observed_scopes"})
+    public["evidence_version"] = 2
+    scopes = rules.get("observed_scopes")
+    if "observed_scopes" in rules:
+        # Preserve an invalid shape as invalid, not as an absent optional field.
+        public["observed_scopes"] = (
+            [public_scope(scope) for scope in scopes]
+            if isinstance(scopes, list) and all(isinstance(scope, dict) for scope in scopes)
+            else None
+        )
+    cleaned["team_rules"] = public
+    return cleaned
 
 
 def clean_evidence(value, texts, allowed=()):
@@ -222,16 +304,16 @@ def clean_evidence(value, texts, allowed=()):
                       ("probabilities", "logits", "independent_probabilities", "raw")
                       else clean_evidence(v, texts, allowed)) for k, v in value.items()
                   if k in RESPONSE_KEYS or k in allowed or not contains_private(k, texts)}
-        if "precision" in value:
-            from .precision import validate_precision
-            result["precision"] = validate_precision(value["precision"])
         return result
     if isinstance(value, (list, tuple)):
         return [clean_evidence(v, texts, allowed) for v in value]
     if isinstance(value, str):
+        # Insert markers last: a private value can itself be "input".
+        parts = [value]
         for text in texts:
             if value == text:
-                value = "[redacted-input]"
-            elif len(text) >= 4:
-                value = value.replace(text, "[redacted-input]")
+                return "[redacted-input]"
+            if _match_substring(text) and text in value:
+                parts = [piece for part in parts for piece in part.split(text)]
+        return "[redacted-input]".join(parts)
     return value

@@ -295,6 +295,13 @@ def report_view(
         ),
     }
     result["identity"] = identity or {"status": "unavailable"}
+    result.update(
+        pick(
+            report,
+            "all_cells_faster all_cells_meet_threshold "
+            "all_available_cells_faster all_available_cells_meet_threshold",
+        )
+    )
     if baseline_only:
         result["baseline_only"] = True
         for field in (
@@ -337,7 +344,7 @@ def report_view(
     for key, cell in report.get("cells", {}).items():
         item = pick(
             cell,
-            "bucket batch_size complete status speed_status faster timing_unit "
+            "bucket batch_size complete status optimization_status speed_status faster timing_unit "
             "throughput p50 p95 p95_reduction reasons comparison_design uncertainty_note "
             "baseline_series_p50_ms candidate_series_p50_ms baseline_series_p95_ms "
             "candidate_series_p95_ms baseline_drift_p95 candidate_drift_p95 aa_envelope_p95 "
@@ -409,8 +416,8 @@ def report_summary(view: dict[str, Any]) -> dict[str, Any]:
     for key, cell in view.get("cells", {}).items():
         item = pick(
             cell,
-            "status complete speed_status verdict_status p95_speedup reasons errors "
-            "oom_variants failures origin",
+            "status complete optimization_status speed_status verdict_status p95_speedup "
+            "reasons errors oom_variants failures origin",
         )
         for quantile in ("p50", "p95"):
             for side in ("baseline", "candidate"):

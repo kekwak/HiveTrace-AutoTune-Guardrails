@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 import zipfile
 
 from u1_benchmark.core import ROOT, digest, read, sha, write
+from u1_benchmark import cli_events
 from u1_benchmark import v4_config as config
 from u1_benchmark import v4_evidence as evidence
 from u1_benchmark import v4_planning as planning
@@ -83,6 +84,16 @@ class CPUAdapter:
 
     def close(self):
         self.closed = True
+
+
+def break_precision_on_timeout(adapter):
+    adapter.close = Mock(wraps=adapter.close)
+
+    def fail(group):
+        adapter.metadata["precision"] = SECRET
+        raise TimeoutError(SECRET)
+
+    adapter.request_batch = fail
 
 
 def create(spec, directory):
@@ -386,7 +397,86 @@ class ConfigurationTests(Fixture):
                     config.validate_config(cfg)
 
 
+class PrivacyTests(unittest.TestCase):
+    def test_invalid_optional_decisions_cannot_disappear_in_redaction(self):
+        from u1_benchmark.v4_report import rule_effect_status
+        for key, invalid in (("skipped", {"u4": "reason", PRIVATE_PROMPT: "other"}),
+                             ("already_active", ["u4", PRIVATE_PROMPT])):
+            proof = {"team_rules": {"evidence_version": 2, "requested": ["u4"],
+                                    "applied": ["u4"], key: invalid}}
+            clean = privacy.clean_backend_proof(proof, ["skip", "active", PRIVATE_PROMPT])
+            self.assertNotIn(PRIVATE_PROMPT, json.dumps(clean))
+            with self.assertRaisesRegex(ValueError, "invalid_candidate_rule_proof"):
+                rule_effect_status([({"variant": "candidate"}, {"backend_proof": clean})])
+
+    def test_backend_proof_status_projection_is_typed_and_legacy_optional(self):
+        for status in ("passed", "failed", PRIVATE_PROMPT, None, [PRIVATE_PROMPT]):
+            for rules in ({}, {"team_rules": {"evidence_version": 2}}):
+                with self.subTest(status=status, rules=rules):
+                    proof = {"status": status, "diagnostic": PRIVATE_PROMPT, **rules}
+                    clean = privacy.clean_backend_proof(proof, ["status", "pass", PRIVATE_PROMPT])
+                    expected = status if status in ("passed", "failed") else "failed"
+                    self.assertEqual(clean["status"], expected)
+                    self.assertEqual(clean["diagnostic"], "[redacted-input]")
+                    self.assertNotIn(PRIVATE_PROMPT, json.dumps(clean))
+        legacy = privacy.clean_backend_proof({"implementation": "native"}, ["status", "pass"])
+        self.assertEqual(legacy, {"implementation": "native"})
+
+    def test_skipped_rule_decisions_survive_private_key_collisions(self):
+        from u1_benchmark.v4_report import _candidate_effect
+        scope = {"requested": ["u4"], "applied": [], "already_active": [],
+                 "skipped": {"u4": PRIVATE_PROMPT}, "shape": [3, 8], "diagnostic": "u4"}
+        for overlap in (None, "root", "observed"):
+            with self.subTest(overlap=overlap):
+                rules = {"evidence_version": 2, **deepcopy(scope),
+                         "observed_scopes": [deepcopy(scope)]}
+                if overlap is not None:
+                    target = rules if overlap == "root" else rules["observed_scopes"][0]
+                    target["applied"] = ["u4"]
+                proof = {"status": "passed", "team_rules": rules}
+                original = deepcopy(proof)
+                clean = privacy.clean_backend_proof(proof, ["skip", "u4", PRIVATE_PROMPT])
+                self.assertEqual(proof, original)
+                for item in (clean["team_rules"], *clean["team_rules"]["observed_scopes"]):
+                    self.assertEqual(item["skipped"], {"u4": "[redacted-input]"})
+                    self.assertEqual(item["diagnostic"], "[redacted-input]")
+                if overlap is None:
+                    self.assertEqual(_candidate_effect({"backend_proof": clean}, ["u4"]), "no_changes")
+                else:
+                    with self.assertRaisesRegex(ValueError, "invalid_candidate_rule_proof"):
+                        _candidate_effect({"backend_proof": clean}, ["u4"])
+
+
 class WorkerTests(Fixture):
+    def test_backend_proof_status_is_checked_before_private_redaction(self):
+        cases = (({}, "passed"), ({"status": "passed"}, "passed"),
+                 ({"status": "failed"}, "failed"), ({"status": "untrusted-status"}, "failed"),
+                 ({"status": None}, "failed"), ({"status": [PRIVATE_PROMPT]}, "failed"))
+        for stage, private_text, (fields, expected) in itertools.product(
+                ("preflight", "quality"), ("status", "pass"), cases):
+            with self.subTest(stage=stage, private_text=private_text, fields=fields):
+                source = input_rows()
+                source[0]["messages"][0]["content"] = private_text
+                source[0]["index"] = CPUAdapter(variant(), ".").index(source[0]["messages"])
+                proof = {"implementation": "cpu_fixture", "diagnostic": private_text, **fields}
+                def inject(adapter):
+                    adapter.prove_batch_backend = lambda group: deepcopy(proof)
+                self.adapter_hook = inject
+                path = self.worker_job(stage, source)
+                result = self.execute(path)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["backend_proof"]["diagnostic"], "[redacted-input]")
+                if "status" in fields:
+                    self.assertEqual(result["backend_proof"]["status"], expected)
+                else:
+                    self.assertNotIn("status", result["backend_proof"])
+                if expected == "failed":
+                    self.assertEqual(result["error_type"], "ValueError")
+                    if stage == "quality":
+                        self.assertEqual(self.adapters[-1].requests, [])
+                self.assertNotIn("untrusted-status", (path.parent / "result.json").read_text())
+                self.assertNotIn(PRIVATE_PROMPT, (path.parent / "result.json").read_text())
+
     def test_private_config_checksum_digest_projection_and_variant_binding(self):
         for layer in ("file_hash", "config_digest", "projection", "variant_identity"):
             path = self.private_config_job()
@@ -632,6 +722,49 @@ class WorkerTests(Fixture):
                 self.assertEqual(self.samplers[-1].events[-1], "stop")
                 self.assertNotIn(SECRET, (path.parent / "result.json").read_text())
 
+    def test_bad_precision_does_not_mask_timeout_or_prevent_close(self):
+        self.adapter_hook = break_precision_on_timeout
+        for stage in ("preflight", "quality", "latency"):
+            with self.subTest(stage=stage):
+                path = self.worker_job(stage)
+                with cli_events.Observation(quiet=True) as events:
+                    result = self.execute(path)
+                event, = events.errors
+                self.assertEqual((event["code"], event["error_type"]), ("timeout", "TimeoutError"))
+                self.assertEqual(event["precision_error_type"], "PrecisionError")
+                self.assertNotIn(SECRET, json.dumps(event))
+                self.assertEqual((result["status"], result["error_type"]), ("timeout", "TimeoutError"))
+                self.assertEqual(result["precision_error_type"], "PrecisionError")
+                self.assertNotIn("precision", result["metadata"])
+                self.assertNotIn(SECRET, (path.parent / "result.json").read_text())
+                self.adapters[-1].close.assert_called_once()
+
+    def test_malformed_precision_cannot_pass_or_break_final_checkpoint(self):
+        for invalid in ({}, None, SECRET):
+            with self.subTest(invalid=invalid):
+                self.adapter_hook = lambda a: a.metadata.update(precision=invalid)
+                path = self.worker_job("preflight")
+                result = self.execute(path)
+                self.assertEqual((result["status"], result["error_type"]), ("failed", "PrecisionError"))
+                self.assertNotIn("precision", result["metadata"])
+                self.assertTrue(self.adapters[-1].closed)
+
+    def test_missing_precision_during_final_size_cannot_pass(self):
+        def hook(adapter):
+            original = adapter.size
+
+            def size():
+                if adapter.requests:
+                    adapter.metadata.pop("precision", None)
+                return original()
+
+            adapter.size = size
+
+        self.adapter_hook = hook
+        result = self.execute(self.worker_job("preflight"))
+        self.assertEqual((result["status"], result["error_type"]), ("failed", "PrecisionError"))
+        self.assertTrue(self.adapters[0].closed)
+
     def test_preflight_checksum_tampering_rejected_without_requests(self):
         path = self.worker_job()
         job = read(path)
@@ -744,6 +877,33 @@ class MonitoringTests(Fixture):
 
 
 class EvidenceTests(Fixture):
+    def test_reference_projection_preserves_backend_status_and_skipped_rules(self):
+        for private_text, fields in itertools.product(
+                ("status", "pass"), ({}, {"status": "passed"}, {"status": "failed"})):
+            with self.subTest(private_text=private_text, fields=fields):
+                baseline = variant(module=self.external_module)
+                baseline["execution"]["hf_token"] = private_text
+                baseline["scoring"]["private_notes"] = ["skip", "u4", PRIVATE_PROMPT]
+                resolved = {"config": {"baseline": baseline}, "environment": RUNTIME,
+                            "result_version": 4}
+                scope = {"requested": ["u4"], "applied": [], "already_active": [],
+                         "skipped": {"u4": PRIVATE_PROMPT}, "shape": [3, 8]}
+                proof = {"implementation": "cpu_fixture", "diagnostic": PRIVATE_PROMPT, **fields,
+                         "team_rules": {"evidence_version": 2, **scope,
+                                        "observed_scopes": [deepcopy(scope)]}}
+                files = {"resolved_run.json": json.dumps(resolved), "summary.json": "{}",
+                         "status.json": json.dumps({"stages": [{}]}),
+                         "jobs/00000/job.json": json.dumps({"stage": "preflight"}),
+                         "jobs/00000/result.json": json.dumps({"backend_proof": proof})}
+                evidence._project_reference(files, resolved, None)
+                projected = json.loads(files["jobs/00000/result.json"])["backend_proof"]
+                self.assertEqual(projected.get("status"), fields.get("status"))
+                self.assertEqual("status" in projected, "status" in fields)
+                for item in (projected["team_rules"], *projected["team_rules"]["observed_scopes"]):
+                    self.assertEqual(item["skipped"], {"u4": "[redacted-input]"})
+                self.assertEqual(projected["diagnostic"], "[redacted-input]")
+                self.assertNotIn(PRIVATE_PROMPT, json.dumps(files))
+
     def test_immutable_snapshot_cannot_be_overwritten(self):
         path = self.root / "immutable.json"
         checksum = evidence.immutable(path, {"schema_version": 4})
@@ -959,6 +1119,18 @@ class RealReportRunnerTests(Fixture):
         self.assertEqual(read(target / "status.json"), state)
         self.assertEqual(sha(target / "resolved_run.json"), state["resolved_sha256"])
         return target, summary
+
+    def test_group_retains_original_timeout_and_owns_cleanup(self):
+        self.adapter_hook = break_precision_on_timeout
+        target, report = self.run_real(self.cfg("baseline", pilot=False), "timeout", input_rows(400))
+        self.assertFalse(report["complete"])
+        stage = read(target / "jobs/00000/result.json")
+        self.assertEqual((stage["status"], stage["error_type"]), ("timeout", "TimeoutError"))
+        self.assertEqual(stage["precision_error_type"], "PrecisionError")
+        self.assertNotIn("precision", stage["metadata"])
+        self.assertEqual(read(target / "jobs/00001/result.json")["status"], "not_run")
+        self.assertNotIn(SECRET, self.archive_text(target))
+        self.adapters[0].close.assert_called_once()
 
     def assert_archived_report(self, target, summary):
         archive_path = target.with_suffix(".zip")

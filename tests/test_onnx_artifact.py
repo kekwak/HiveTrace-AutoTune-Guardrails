@@ -999,9 +999,43 @@ def test_narrow_weight_integer_arithmetic_is_rejected(graph, after_gather, opera
         artifacts.describe(path, variant, [1, 2])
 
 
+@pytest.mark.parametrize('inferred', [False, True])
+@pytest.mark.parametrize('bounds', [[], ['clip_min'], ['', 'clip_max'],
+                                   ['clip_min', 'clip_max']])
+def test_narrow_weight_provenance_survives_clip(graph, inferred, bounds):
+    import numpy as np
+    import onnx
+    path, _, embedding = graph(adapter='hf_sequence_classification')
+    model = onnx.load(str(path))
+    model.graph.initializer[0].CopyFrom(onnx.numpy_helper.from_array(
+        embedding.astype(np.uint8), name='embedding'))
+    model.graph.initializer.extend([
+        onnx.helper.make_tensor('zero_point', onnx.TensorProto.INT32, [], [2]),
+        onnx.helper.make_tensor('clip_min', onnx.TensorProto.INT32, [], [-1]),
+        onnx.helper.make_tensor('clip_max', onnx.TensorProto.INT32, [], [1]),
+    ])
+    make = onnx.helper.make_node
+    del model.graph.node[:]
+    model.graph.node.extend([
+        make('Cast', ['embedding'], ['wide'], to=onnx.TensorProto.INT32),
+        make('Sub', ['wide', 'zero_point'], ['adjusted']),
+        make('Clip', ['adjusted', *bounds], ['clipped']),
+        make('Cast', ['clipped'], ['floating'], to=onnx.TensorProto.FLOAT),
+        make('Mul', ['input_ids', 'attention_mask'], ['ids']),
+        make('Gather', ['floating', 'ids'], ['tokens'], axis=0),
+        make('ReduceMean', ['tokens'], ['logits'], axes=[1], keepdims=0),
+    ])
+    onnx.checker.check_model(model, full_check=True)
+    if inferred:
+        model = onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+    with pytest.raises(artifacts.ONNXArtifactError, match='quantized.*FP32'):
+        artifacts._inspect(model, ('logits', 2, 3, {1, 2}), onnx, inferred=inferred)
+
+
 @pytest.mark.parametrize('dtype', ['UINT8', 'INT16'])
 @pytest.mark.parametrize('widen_first', [False, True])
-def test_narrow_mask_integer_arithmetic_remains_metadata(graph, dtype, widen_first):
+@pytest.mark.parametrize('clip_bounds', [None, [], ['zero'], ['', 'one'], ['zero', 'one']])
+def test_narrow_mask_integer_arithmetic_remains_metadata(graph, dtype, widen_first, clip_bounds):
     import numpy as np
     import onnx
     ort = pytest.importorskip('onnxruntime')
@@ -1011,6 +1045,7 @@ def test_narrow_mask_integer_arithmetic_remains_metadata(graph, dtype, widen_fir
     integer_type = onnx.TensorProto.INT32 if widen_first else getattr(onnx.TensorProto, dtype)
     model.graph.initializer.extend([
         onnx.helper.make_tensor('zero', integer_type, [], [0]),
+        onnx.helper.make_tensor('one', integer_type, [], [1]),
         onnx.helper.make_tensor('axes', onnx.TensorProto.INT64, [1], [2]),
     ])
     make = onnx.helper.make_node
@@ -1021,9 +1056,14 @@ def test_narrow_mask_integer_arithmetic_remains_metadata(graph, dtype, widen_fir
         model.graph.node.append(make('Cast', [source], ['wide_mask'],
                                      to=onnx.TensorProto.INT32))
         source = 'wide_mask'
+    model.graph.node.append(make('Sub', [source, 'zero' if widen_first else source],
+                                 ['adjusted']))
+    source = 'adjusted'
+    if clip_bounds is not None:
+        model.graph.node.append(make('Clip', [source, *clip_bounds], ['clipped']))
+        source = 'clipped'
     model.graph.node.extend([
-        make('Sub', [source, 'zero' if widen_first else source], ['adjusted']),
-        make('Cast', ['adjusted'], ['mask'], to=onnx.TensorProto.FLOAT),
+        make('Cast', [source], ['mask'], to=onnx.TensorProto.FLOAT),
         make('Unsqueeze', ['mask', 'axes'], ['expanded']),
         make('Mul', ['tokens', 'expanded'], ['hidden']),
     ])

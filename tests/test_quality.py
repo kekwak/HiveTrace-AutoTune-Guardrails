@@ -5,6 +5,22 @@ import pytest
 from guardrail_tuner.quality import Prediction, QualityRow, compare_predictions, evaluate_quality
 
 
+def test_missing_f1_is_not_zero_and_legacy_replay_keeps_its_mean():
+    rows = [QualityRow("a", "private", "safe", {"lang": "ru"})]
+    safe = [Prediction("a", "ok", "safe")]
+    unsafe = [Prediction("a", "ok", "unsafe")]
+    report = compare_predictions(rows, safe, unsafe)
+    for group in (report, report["slices"]["lang"]["ru"]):
+        for part in (group, group["comparison"]):
+            assert part["baseline"]["macro_f1"] is None
+            assert part["baseline"]["undefined_f1_labels"] == ["unsafe"]
+            assert part["candidate"]["macro_f1"] == 0
+            assert part["candidate"]["undefined_f1_labels"] == []
+    old = compare_predictions(rows, safe, unsafe, legacy_f1=True)["baseline"]
+    assert old["macro_f1"] == 1
+    assert "undefined_f1_labels" not in old
+
+
 def test_paired_metrics_with_different_coverage():
     rows = [
         QualityRow("1", "a", "unsafe", {"technique": "sample"}),

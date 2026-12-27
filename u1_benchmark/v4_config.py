@@ -7,7 +7,8 @@ from .core import digest, read, sha
 
 SCHEMA_VERSION = 4
 RESULT_VERSION = 6
-ACCEPTANCE_VERSION = 1
+ACCEPTANCE_VERSION = 2
+ACCEPTANCE_VERSIONS = (1, ACCEPTANCE_VERSION)
 LEGACY_PROTOCOL_VERSION = "u1-static-batch-v4"
 PROTOCOL_VERSION = "u1-static-batch-v4-reuse-v1"
 MONITOR_VERSION = "nvidia-smi-stream-100ms-v2"
@@ -19,12 +20,24 @@ CACHE_POLICY = {"runtime": "retain_within_worker", "request_state": "independent
                 "empty_cache_between_stages": False}
 
 
+def supported_acceptance(version):
+    return type(version) is int and version in ACCEPTANCE_VERSIONS
+
+
+def supported_policy(value):
+    version = value.get("result_version")
+    if type(version) is not int:
+        return False
+    if version in (4, 5):
+        return "acceptance_version" not in value
+    return version == RESULT_VERSION and supported_acceptance(value.get("acceptance_version"))
+
+
 def supported_result(value):
-    return (value.get("schema_version", 4) == 4 and type(value.get("result_version")) is int
-            and ("acceptance_version" not in value or type(value["acceptance_version"]) is int) and (
-        value.get("result_version"), value.get("protocol_version"), value.get("acceptance_version")) in {
-            (4, LEGACY_PROTOCOL_VERSION, None), (5, PROTOCOL_VERSION, None),
-            (RESULT_VERSION, PROTOCOL_VERSION, ACCEPTANCE_VERSION)})
+    if value.get("schema_version", 4) != 4 or not supported_policy(value):
+        return False
+    protocol = LEGACY_PROTOCOL_VERSION if value["result_version"] == 4 else PROTOCOL_VERSION
+    return value.get("protocol_version") == protocol
 
 
 class ConfigurationError(ValueError):
@@ -63,6 +76,49 @@ def source(value, *, template=False):
         raise ConfigurationError("Missing source location")
     if template and not value.get("file"):
         raise ConfigurationError("Template source requires a file")
+
+
+def local_path_fields(spec):
+    """Yield declared local locations, not inventory names or adapter settings."""
+    adapter = spec.get("adapter")
+    if isinstance(adapter, dict):
+        yield adapter, "module"
+    values = [spec.get(k) for k in ("weights", "tokenizer", "template")]
+    values.extend(value for key, value in spec.get("sdk_assets", {}).items()
+                  if not (adapter == "d3_decision" and key == "manifest"))
+    for value in values:
+        if isinstance(value, dict) and "path" in value:
+            yield value, "path"
+
+
+def resolve_local_spec(spec, root, *, private_paths=None):
+    """Resolve a loading-only copy; declared identities keep their original paths."""
+    result = deepcopy(spec)
+    root = Path(root)
+    for value, key in local_path_fields(result):
+        path = value[key]
+        if not isinstance(path, str) or not path.strip():
+            raise ConfigurationError("Expected local source path")
+        expanded = Path(path).expanduser()
+        value[key] = path if expanded.is_absolute() and not path.startswith("~") else str((root / expanded).resolve())
+        if private_paths is not None:
+            location = Path(value[key])
+            canonical = location.resolve()
+            if location.parent != location:
+                private_paths.add(value[key])
+            # Loaders canonicalize absolute aliases too, without changing the
+            # declared identity. Protect both spellings and exposed parents.
+            for candidate in (location, canonical):
+                if candidate.parent != candidate:
+                    private_paths.add(str(candidate))
+                if ((not Path(path).is_absolute() or canonical != location)
+                        and candidate.parent != candidate.parent.parent):
+                    private_paths.add(str(candidate.parent))
+            if not expanded.is_absolute():
+                for candidate in (root, root.resolve()):
+                    if candidate != candidate.parent:
+                        private_paths.add(str(candidate))
+    return result
 
 
 def variant(spec):
@@ -264,12 +320,10 @@ def resolve_options(raw, *, mode=None, environment=None, baseline_ref=None, pilo
 
 
 def verify_local_sources(spec):
-    values = [spec.get(k) for k in ("weights", "tokenizer", "template")]
-    values.extend(spec.get("sdk_assets", {}).values())
-    for value in values:
-        if not isinstance(value, dict) or "path" not in value:
+    for value, key in local_path_fields(spec):
+        if key == "module":  # external_module verifies the Python source before import.
             continue
-        root = Path(value["path"]).resolve()
+        root = Path(value["path"]).expanduser().resolve()
         if not root.exists():
             raise ConfigurationError("Local artifact missing")
         if "sha256" in value:

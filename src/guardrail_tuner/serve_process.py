@@ -18,6 +18,8 @@ class WorkerControl:
         self.runner: PersistentJSONLRunner | None = None
         self.deadline = 0.0
         self._closed = False
+        self._stop_by: float | None = None
+        self.force_requested = threading.Event()
         self._jobs: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
         # ThreadPoolExecutor joins even abandoned calls at interpreter shutdown.
         self._thread = threading.Thread(target=self._work, daemon=True)
@@ -39,7 +41,7 @@ class WorkerControl:
     def attach(self, runner: PersistentJSONLRunner) -> None:
         self.runner = runner
         if self._closed:  # The deadline may have elapsed during process creation.
-            runner.close()
+            runner.close(deadline=self._stop_by, force_requested=self.force_requested.is_set)
             raise WorkerDeadlineExceeded
         runner.deadline = self.deadline
 
@@ -71,8 +73,9 @@ class WorkerControl:
         finally:
             completion.cancel()
 
-    def stop(self, runtime: Any) -> asyncio.Future[None]:
+    def stop(self, runtime: Any, *, deadline: float | None = None) -> asyncio.Future[None]:
         if not self._closed:
+            self._stop_by = deadline
             self._closed = True
             self._jobs.put(None)
             self._shutdown.put(runtime)
@@ -80,12 +83,28 @@ class WorkerControl:
 
     def _terminate(self) -> None:
         runtime = self._shutdown.get()
+        failure: BaseException | None = None
         try:
             if self.runner is not None:
-                self.runner.close()
+                self.runner.close(
+                    deadline=self._stop_by, force_requested=self.force_requested.is_set
+                )
+        except BaseException as error:
+            failure = error
+        try:
             close = getattr(runtime, "close", None)
             if callable(close):
                 close()
-            self._thread.join(timeout=1)
-        finally:
+        except BaseException as error:
+            if failure is None:
+                failure = error
+        remaining = 1 if self._stop_by is None else max(0, self._stop_by - time.monotonic())
+        self._thread.join(timeout=min(1, remaining))
+        if failure is None and self._thread.is_alive():
+            failure = WorkerDeadlineExceeded("Worker call did not stop")
+        if failure is None and self._stop_by is not None and time.monotonic() >= self._stop_by:
+            failure = WorkerDeadlineExceeded("Worker shutdown deadline exceeded")
+        if failure is None:
             self._stopped.set_result(None)
+        else:
+            self._stopped.set_exception(failure)

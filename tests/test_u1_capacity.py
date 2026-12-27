@@ -45,12 +45,50 @@ class CapacityTests(fixture.Fixture):
             return fail() if len(batch) == 4 else original(batch)
         adapter.request_batch = gated
 
+    def test_oom_precision_must_match_in_either_order(self):
+        for failed_size, drift in itertools.product((3, 4), (False, True)):
+            with self.subTest(failed_size=failed_size, drift=drift):
+                self.adapters.clear()
+
+                def hook(adapter):
+                    if (3, 4)[len(self.adapters)] == failed_size:
+                        if drift:
+                            adapter.metadata["precision"].update(
+                                autocast_enabled=True, autocast_dtype="float16")
+                        adapter.request_batch = fail
+
+                self.adapter_hook = hook
+                target, report = self.run_real(
+                    self.grid("baseline"), f"oom-{failed_size}-{drift}", self.rows)
+                failed = [read(p) for p in (target / "jobs").glob("*/result.json")]
+                self.assertEqual([r["job"]["batch_size"] for r in failed if r["status"] == "oom"],
+                                 [failed_size])
+                for source in (target, target.with_suffix(".zip")):
+                    if drift:
+                        self.assertIn("worker_precision_mismatch", report["errors"])
+                        with self.assertRaises(v4_evidence.ReferenceMismatch):
+                            v4_evidence.read_reference(source)
+                    else:
+                        self.assertEqual(report["status"], "baseline_partial_oom")
+                        reference = v4_evidence.read_reference(source)
+                        self.assertEqual(reference["excluded_cells"], [f"custom/{failed_size}"])
+
     def test_search_only_schedules_available_cells_and_is_autonomous(self):
+        from guardrail_tuner.u1_bridge import offline_report
+
         self.adapter_hook = self.limit
         base, result = self.run_real(self.grid("baseline"), "base", self.rows)
         self.assertEqual(result["status"], "baseline_partial_oom", result["errors"])
         self.assertEqual(result["excluded_cells"], ["custom/4"])
+        failures = result["cells"]["custom/4"]["failures"]
+        self.assertTrue(failures[0]["operation"])
         self.assertFalse(result["complete"])
+        self.assertEqual(offline_report(base)["status"], "baseline_partial_oom")
+        state = read(base / "status.json")
+        write(base / "status.json", dict(state, status="incomplete"))
+        with self.assertRaisesRegex(ValueError, "Stage status differs"):
+            offline_report(base)
+        write(base / "status.json", state)
         self.assertEqual(table([base], self.root / "baseline-table.json")["rows"], 1)
         cfg = self.grid("search")
         cfg["baseline_ref"] = str(base.with_suffix(".zip"))
@@ -65,6 +103,8 @@ class CapacityTests(fixture.Fixture):
         self.assertEqual([(j["variant"], j["batch_size"]) for j in self.launched], [("candidate", 3)] * 4)
         self.assertEqual(len(self.adapters), 1)
         self.assertEqual(result["status"], "partial_oom", result["errors"])
+        self.assertEqual(result["cells"]["custom/4"]["failures"], failures)
+        self.assertEqual(result["cells"]["custom/4"]["origin"], "reference")
         self.assertTrue(result["all_available_cells_faster"])
         self.assertFalse(result["all_cells_faster"])
         base.with_suffix(".zip").unlink()
@@ -72,6 +112,123 @@ class CapacityTests(fixture.Fixture):
         shutil.rmtree(target)
         self.assertEqual(build(archive, save=False), result)
         self.assertEqual(table([archive], self.root / "table.json")["rows"], 1)
+
+    def test_metadata_compares_identity_not_bucket_specific_redaction(self):
+        indexer = fixture.CPUAdapter(fixture.variant(), ".")
+        cfg = self.cfg("smoke", pilot=False)
+        cfg["buckets"] = {"B1": {"min": 1, "max": 12}, "B2": {"min": 13, "max": 512}}
+        cfg["batch_sizes_by_bucket"] = {"B1": [1], "B2": [1]}
+        data = {"B1": fixture.input_rows(), "B2": fixture.input_rows()}
+        for row in data["B2"]:
+            row["messages"][0]["content"] += " more text" * 7
+            row["id"] = "long-" + row["id"]
+            row["index"] = indexer.index(row["messages"])
+        self.runner_inputs = lambda cfg, rows: (data, {"kind": "speed"}, v4_runner.input_indices(data))
+        for word, drift in (("attention", False), ("native", False), ("attention", True)):
+            with self.subTest(word=word, drift=drift):
+                row = data["B1"][0]
+                row["messages"][0]["content"] = word
+                row["index"] = indexer.index(row["messages"])
+                modes = iter(("native", "sdpa" if drift else "native"))
+                self.adapter_hook = lambda adapter: adapter.metadata.update(attention=next(modes))
+                _, report = self.run_real(cfg, f"{word}-{drift}", data)
+                if drift:
+                    self.assertIn("worker_fixed_metadata_mismatch", report["errors"])
+                else:
+                    self.assertEqual(report["status"], "preflight_passed", report["errors"])
+
+    def test_mixed_rule_grid_only_counts_the_changed_cell(self):
+        from guardrail_tuner.u1_bridge import display_report, offline_report
+
+        def install(adapter):
+            def proof(group):
+                active = len(group) == 3
+                return {"status": "passed", "team_rules": {
+                    "requested": ["u4"], "evidence_version": 2,
+                    "applied": ["u4"] if active else [],
+                    "skipped": {} if active else {"u4": "not applicable"}}}
+            adapter.prove_batch_backend = proof
+
+        self.run_real(self.grid("baseline"), "reference", self.rows)
+        self.adapter_hook = install
+        self.duration = 600000
+        target, report = self.run_real(self.grid("search"), "mixed", self.rows)
+        self.assertEqual(report["status"], "inconclusive", report["errors"])
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["cells"]["custom/3"]["status"], "reference_pass")
+        for flag in ("all_cells_faster", "all_available_cells_faster",
+                     "all_cells_meet_threshold", "all_available_cells_meet_threshold"):
+            self.assertFalse(report[flag])
+        archive = target.with_suffix(".zip")
+        view = display_report(offline_report(archive), archive)
+        self.assertEqual(view["passed_cells"], 1)
+        self.assertEqual(view["cells"]["custom/4"]["status"], "no_changes")
+        out = self.root / "table.json"
+        table([archive], out)
+        cell = next(iter(read(out)["groups"].values()))["runs"][0]["cells"]["custom/4"]
+        self.assertEqual(cell["speed_status"], "not_applicable")
+        self.assertFalse(cell["faster"])
+        self.assertIn("candidate_ms", cell["p95"])
+        state = read(target / "status.json")
+        write(target / "status.json", dict(state, status="reference_pass"))
+        self.assertEqual(offline_report(target)["status"], "inconclusive")
+        self.assertEqual(table([target], out)["rows"], 1)
+        write(target / "status.json", dict(state, status="rejected"))
+        with self.assertRaisesRegex(ValueError, "Stage status differs"):
+            offline_report(target)
+
+    def test_private_rows_cannot_erase_noop_evidence(self):
+        adapter = fixture.CPUAdapter(fixture.variant(), ".")
+        for row, word in zip(self.rows, ("rule", "applied", "version", "scopes", "u4")):
+            row["messages"][0]["content"] = word
+            row["index"] = adapter.index(row["messages"])
+        self.run_real(self.cfg(pilot=False), "reference", self.rows)
+
+        def noop(adapter):
+            adapter.metadata["backend_proof"]["team_rules"] = {
+                "requested": ["u4"], "evidence_version": 2, "applied": [],
+                "observed_scopes": [{"shape": [1, 3], "applied": []}],
+                "skipped": {"u4": "no matching rule"}, "detail": "applied"}
+
+        self.adapter_hook = noop
+        self.duration = 600000
+        target, result = self.run_real(self.cfg("search", pilot=False), "candidate", self.rows)
+        self.assertEqual(result["status"], "no_changes", result["errors"])
+        self.assertEqual(result["cells"]["custom/3"]["status"], "no_changes")
+        self.assertFalse(result["all_cells_faster"])
+        self.assertEqual(build(target.with_suffix(".zip"), save=False), result)
+        proof = read(target / "jobs/00000/result.json")["backend_proof"]["team_rules"]
+        self.assertEqual(proof["requested"], ["u4"])
+        self.assertEqual(proof["observed_scopes"][0]["applied"], [])
+        self.assertEqual(proof["detail"], "[redacted-input]")
+        self.assertNotIn("no matching rule", str(proof))
+
+    def test_conflicting_latency_proof_cannot_approve_noop(self):
+        self.run_real(self.cfg(pilot=False), "reference", self.rows)
+
+        def noop(adapter):
+            adapter.metadata["backend_proof"]["team_rules"] = {
+                "requested": ["u4"], "evidence_version": 2, "applied": [],
+                "skipped": {"u4": "not applicable"}}
+
+        self.adapter_hook = noop
+        self.duration = 600000
+        target, original = self.run_real(self.cfg("search", pilot=False), "candidate", self.rows)
+        self.assertEqual(original["status"], "no_changes")
+        self.assertEqual([p["stage"] for p in original["rule_evidence"]], ["preflight"])
+        path = target / "jobs/00001/result.json"
+        value = read(path)
+        value["backend_proof"]["team_rules"]["applied"] = ["u4"]
+        for status in ("passed", "failed"):
+            value["backend_proof"]["status"] = status
+            write(path, value)
+            archive = shutil.make_archive(str(self.root / ("altered-" + status)), "zip", target)
+            for source in (target, archive):
+                report = build(source, save=False)
+                self.assertFalse(report["complete"])
+                self.assertIn("latency_backend_proof_mismatch", report["errors"])
+                self.assertNotIn("rule_evidence", report)
+                self.assertNotIn("optimization_status", report)
 
     def test_candidate_oom_is_regression(self):
         base, _ = self.run_real(self.grid("baseline"), "reference", self.rows)
@@ -104,6 +261,17 @@ class CapacityTests(fixture.Fixture):
         self.assertTrue(report["cells"]["custom/3"]["complete"])
         self.assertEqual(len(self.adapters), 7)
         self.assertEqual(table([target], self.root / "paired-table.json")["rows"], 1)
+        # The baseline ran before the candidate failed. Its copied latency
+        # proof must still match, even on the partial-capacity replay path.
+        path = next(p for p in (target / "jobs").glob("*/result.json")
+                    if read(p)["job"]["stage"] == "latency" and read(p)["job"]["batch_size"] == 4
+                    and read(p)["status"] == "passed")
+        saved = read(path)
+        write(path, dict(saved, backend_proof={"status": "failed", "team_rules": {"applied": ["u4"]}}))
+        invalid = build(target, save=False)
+        self.assertIn("latency_backend_proof_mismatch", invalid["cells"]["custom/4"]["errors"])
+        self.assertNotIn("rule_evidence", invalid)
+        write(path, saved)
         skipped = [p for p in (target / "jobs").glob("*/result.json")
                    if read(p).get("reason") == "preflight_oom"]
         self.assertEqual(len(skipped), 1)
@@ -238,6 +406,17 @@ class CapacityTests(fixture.Fixture):
         self.assertFalse(report["excluded_cells"])
         with self.assertRaises(v4_evidence.ReferenceMismatch):
             v4_evidence.read_reference(target)
+
+    def test_profile_oom_cannot_keep_speed_pass(self):
+        self.run_real(self.cfg(pilot=False), "reference", self.rows)
+        self.duration = 600000
+        with patch.object(fixture.worker, "profile", side_effect=fail):
+            cfg = dict(self.cfg("search", pilot=False), profile_trace=True)
+            _, report = self.run_real(cfg, "profile", self.rows)
+        self.assertIn("profile_oom", report["errors"])
+        cell = report["cells"]["custom/3"]
+        self.assertEqual(cell["speed_status"], "incomplete")
+        self.assertIn("candidate_ms", cell["p95"])
 
     def test_process_death_after_checkpoint_cannot_grant_exclusion(self):
         self.adapter_hook = self.limit

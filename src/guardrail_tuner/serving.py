@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Any, TextIO
 from . import progress
 from .chat_api import MAX_INPUTS, APIError, ChatAPI, InputRejected, invalid_request
 from .jsonl_process import OperationDiagnostics, WorkerDeadlineExceeded, check_worker_stall
+from .resources import module
 from .serve_process import WorkerControl
 
 MAX_BODY_BYTES = 1_000_000
@@ -345,6 +347,13 @@ def create_app(
     queue_seconds = inference_seconds = 0.0
     operation = 0
     diagnostic_writer: _DiagnosticWriter | None = None
+    events = module("cli_events")
+
+    def report_native_failure(error: Exception) -> None:
+        if diagnostic_writer is not None and isinstance(error, events.NativeFailure):
+            record = events.sanitize(error.record)
+            if record and record["kind"] == "error":
+                diagnostic_writer.write("U1_DIAGNOSTIC " + json.dumps(record, allow_nan=False))
 
     def report_timeout(
         scope: str, diagnostic: _ServeOperation, stall: progress.StallTimeout | None = None
@@ -379,15 +388,19 @@ def create_app(
     def drain(force: bool = False) -> None:
         """Reject undispatched work; only a forced exit interrupts the active request."""
         nonlocal ready, stopping
+        if force and app.state.control is not None:
+            app.state.control.force_requested.set()
         ready = False
         stopping = True
         wake_worker.set()
         for reader in readers:
             reader.cancel()
         if force and app.state.active is not None:
-            active, _ = app.state.active
+            active, completion = app.state.active
             if not active.done():
                 active.set_result((503, {"error": "Inference unavailable"}))
+            if not completion.done():
+                completion.set_result(None)
         while pending:
             waiting, _ = pending.popitem(last=False)
             if not waiting.done():
@@ -407,24 +420,38 @@ def create_app(
         cleanup: asyncio.Future[None] | None = None
         stop_by = 0.0
 
+        def worker_exited() -> bool:
+            return control.runner is not None and control.runner.process.poll() is not None
+
+        def shutdown_result(completion: asyncio.Future[None]) -> None:
+            # Also retrieve errors that arrive after the shutdown wait has expired.
+            try:
+                completion.result()
+            except BaseException as error:
+                if not app.state.failure:
+                    app.state.failure = f"Worker shutdown failed: {type(error).__name__}"
+
         def stop() -> None:
-            nonlocal cleanup, stop_by
+            nonlocal cleanup, stop_by, failed
             if cleanup is not None:
                 return
             stop_by = time.monotonic() + SHUTDOWN_GRACE
             drain()
             if control.runner is not None:
                 control.runner.diagnostics.finish()
-            cleanup = control.stop(runtime)
+            # Draining disables health polls. Check once before we stop the worker ourselves.
+            failed = failed or worker_exited()
+            if failed and not app.state.failure:
+                app.state.failure = "Inference worker failed"
+            cleanup = control.stop(runtime, deadline=stop_by)
+            cleanup.add_done_callback(shutdown_result)
 
         def rule_report() -> Any:
             getter = getattr(runtime, "rule_report", None)
             return getter() if callable(getter) else None
 
         def refresh_health() -> None:
-            nonlocal failed
-            if ready and control.runner is not None and control.runner.process.poll() is not None:
-                failed = True
+            if ready and worker_exited():
                 stop()
 
         app.state.refresh_health = refresh_health
@@ -464,7 +491,8 @@ def create_app(
                     continue
                 queue_seconds += start - enqueued
                 model_deadline = start + inference_timeout
-                app.state.active = (future, min(deadline, model_deadline))
+                completion = asyncio.get_running_loop().create_future()
+                app.state.active = (future, completion)
                 diagnostic.dispatch(control, "worker")
                 progress.stage("request")
                 try:
@@ -500,12 +528,15 @@ def create_app(
                     finally:
                         app.state.request_exit()
                     return
-                except Exception:
+                except Exception as error:
+                    report_native_failure(error)
                     failed = True
                     stop()
                     result = (500, {"error": "Inference failed"})
                 finally:
                     progress.idle()
+                    if not completion.done():
+                        completion.set_result(None)
                     app.state.active = None
                     inference_seconds += time.monotonic() - start
                     timed_count += 1
@@ -526,7 +557,8 @@ def create_app(
             except asyncio.CancelledError:
                 if not app.state.exit_requested:
                     raise
-                raise RuntimeError("Model startup interrupted by shutdown") from None
+                app.state.failure = "Model startup interrupted by shutdown"
+                raise RuntimeError(app.state.failure) from None
             except (WorkerDeadlineExceeded, progress.StallTimeout) as error:
                 stall = error if isinstance(error, progress.StallTimeout) else None
                 report_timeout("startup", startup_diagnostic, stall)
@@ -536,7 +568,8 @@ def create_app(
                     else "Model startup deadline exceeded"
                 )
                 raise RuntimeError(app.state.failure) from None
-            except Exception:
+            except Exception as error:
+                report_native_failure(error)
                 app.state.failure = "Inference runtime failed to initialize"
                 raise RuntimeError(app.state.failure) from None
             finally:
@@ -556,12 +589,18 @@ def create_app(
                     await worker
             assert cleanup is not None
             done, _ = await asyncio.wait([cleanup], timeout=max(0, stop_by - time.monotonic()))
-            if not done:
+            if done:
+                shutdown_result(cleanup)
+            if (not done or time.monotonic() >= stop_by) and not app.state.failure:
                 app.state.failure = "Worker shutdown deadline exceeded"
             if app.state.server_writer is None:
                 await diagnostic_writer.close()
+        if failed and not app.state.failure:
+            app.state.failure = "Inference worker failed"
+        app.state.shutdown_complete = True
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.shutdown_complete = False
     app.state.server_writer = None
     app.add_middleware(_BoundedSend)
     app.state.failure = None
@@ -781,12 +820,16 @@ def serve_http(
     )
 
     class InferenceServer(uvicorn.Server):
+        received_sigint = False
+
         async def startup(self, sockets: Any = None) -> None:
             await super().startup(sockets=sockets)
             if self.started and not self.should_exit:
                 progress.notice("HTTP server ready")
 
         def handle_exit(self, sig: int, frame: Any) -> None:
+            if sig == signal.SIGINT:
+                self.received_sigint = True
             super().handle_exit(sig, frame)
             # A second Ctrl+C must break our wait, but Uvicorn's force_exit
             # would also skip the lifespan shutdown that reaps the model.
@@ -804,10 +847,11 @@ def serve_http(
         async def shutdown(self, sockets: Any = None) -> None:
             app.state.drain()
             # Uvicorn's send grace starts only after the active request settles.
-            # A fatal timeout resolves its future immediately, even during SIGTERM.
+            # Supervision owns the model deadline, independently of HTTP expiry.
+            # Only a second Ctrl+C may release this wait before supervision settles.
             if app.state.active is not None:
-                future, deadline = app.state.active
-                await asyncio.wait([future], timeout=max(0, deadline - time.monotonic()))
+                _, completion = app.state.active
+                await asyncio.wait([completion])
             await super().shutdown(sockets=sockets)
 
     with _server_logging() as writer:
@@ -824,7 +868,12 @@ def serve_http(
             )
         )
         app.state.request_exit = lambda: setattr(server, "should_exit", True)
-        server.run()
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            # Uvicorn replays SIGINT after cleanup. Keep the actual failure, if any.
+            if not (server.received_sigint and server.started and app.state.shutdown_complete):
+                raise
         if app.state.failure or not server.started:
             failure = app.state.failure or "HTTP server failed to start"
             writer.write(f"guardrail-tuner: {failure}")

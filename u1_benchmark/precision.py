@@ -12,6 +12,7 @@ PARAMETER_DTYPES = {
 
 class PrecisionError(ValueError):
     """A missing or changed execution mode invalidates the whole worker."""
+    operation_error = None
 
 
 def validate_precision(value):
@@ -65,9 +66,18 @@ class PrecisionGuard:
     def call(self, function, *args, **kwargs):
         self.check()
         try:
-            return function(*args, **kwargs)
-        finally:
-            self.check()
+            result = function(*args, **kwargs)
+        except BaseException as error:
+            # Drift must still abort callers that normally recover from an input
+            # error, but the worker needs the original failure for its ledger.
+            try:
+                self.check()
+            except PrecisionError as drift:
+                drift.operation_error = error
+                raise drift from error
+            raise
+        self.check()
+        return result
 
 
 class PrecisionTracker:

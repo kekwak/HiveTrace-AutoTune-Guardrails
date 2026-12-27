@@ -5,9 +5,11 @@ import json
 import re
 import shlex
 import sys
+import zlib
 from importlib import import_module
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 
 from . import progress
 from .model_env import EnvironmentError as ModelEnvironmentError
@@ -129,6 +131,10 @@ def read_model(model: str, revision: str | None) -> tuple[Path, str | None]:
 
 def inspect_model(model: str, revision: str | None) -> dict[str, Any]:
     path, resolved_revision = read_model(model, revision)
+    return _inspect_config(path, model, resolved_revision)
+
+
+def _inspect_config(path: Path, model: str, resolved_revision: str | None) -> dict[str, Any]:
     config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("config.json must contain a JSON object")
@@ -164,6 +170,7 @@ def _plan(args: argparse.Namespace) -> int:
         make_onnx_plan,
         make_plan,
         read_document,
+        require_full_run,
         resolve_preset,
         sdk_metadata,
         write_document,
@@ -194,6 +201,7 @@ def _plan(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
+    require_full_run(raw)
     spec = raw["baseline"]
     if not isinstance(spec, dict):
         raise ValueError("Expected a baseline object")
@@ -225,6 +233,9 @@ def _plan(args: argparse.Namespace) -> int:
             "nandi_generation",
         ):
             metadata = sdk_metadata(spec)
+        elif "subfolder" in source:
+            folder = module("v4_preparation").source_path(source, ["config.json"])
+            metadata = _inspect_config(folder / "config.json", model, source["revision"])
         else:
             metadata = inspect_model(model, source.get("revision"))
     except Exception as error:
@@ -474,14 +485,15 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         if args.command == "report":
             from .u1_bridge import display_report, offline_report
 
-            result = offline_report(args.input)
-            print(
-                json.dumps(
-                    result if args.debug else display_report(result, args.input),
-                    indent=2,
-                    ensure_ascii=False,
-                )
-            )
+            try:
+                result = offline_report(args.input)
+                shown = result if args.debug else display_report(result, args.input)
+            except (ValueError, KeyError, TypeError, BadZipFile, zlib.error, EOFError) as error:
+                events = module("cli_events")
+                raise events.NativeFailure(
+                    events.error_record(error, phase="report", code="invalid_archive")
+                ) from error
+            print(json.dumps(shown, indent=2, ensure_ascii=False))
             return 0
         if args.command in ("run", "serve"):
             from .u1_bridge import (
@@ -506,6 +518,11 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             ):
                 raise ValueError("Expected a native v2 plan or execution.version=2")
             native_command = True
+            if args.command == "run" and args.messages is not None:
+                if args.text is not None:
+                    raise UsageError("Use --messages or --text, not both")
+                if not args.messages.strip():
+                    raise UsageError("--messages requires a non-empty JSON file path")
             if "plan_version" in document and args.variant is None:
                 parser.error("Select --variant baseline or --variant candidate for a plan")
             try:
@@ -547,9 +564,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     warmup_text=args.warmup_text,
                 )
             else:
-                if args.messages and args.text:
-                    raise ValueError("Use --messages or --text, not both")
-                if args.messages:
+                if args.messages is not None:
                     with progress.interruptible():
                         inputs = [json.loads(Path(args.messages).read_text())]
                 elif args.text is not None:
@@ -572,6 +587,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     observation.errors[0]
                     if observation
                     and observation.errors
+                    and diagnostic_phase != "quality"
                     and not isinstance(exc, progress.StallTimeout)
                     else events.error_record(exc, phase=diagnostic_phase)
                 )
@@ -654,6 +670,16 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     {
                         "status": "failed",
                         **{k: diagnostic[k] for k in ("error_type", "code", "phase")},
+                        **(
+                            {"precision_error_type": "PrecisionError"}
+                            if diagnostic.get("precision_error_type") == "PrecisionError"
+                            else {}
+                        ),
+                        **(
+                            {"returncode": diagnostic["returncode"]}
+                            if type(diagnostic.get("returncode")) is int
+                            else {}
+                        ),
                         "command": args.command,
                         "action": action,
                         "diagnostic_path": path,

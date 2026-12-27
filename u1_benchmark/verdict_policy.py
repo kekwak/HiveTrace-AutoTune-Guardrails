@@ -2,7 +2,7 @@
 
 import math
 
-from .v4_config import ACCEPTANCE_VERSION
+from .v4_config import ACCEPTANCE_VERSION, supported_acceptance
 
 
 def _binomial_cdf(k, n, p):
@@ -39,7 +39,7 @@ def clopper_pearson(changed, n):
     return [lower, upper]
 
 
-def assess(main_baseline, main_candidate, all_baseline, all_candidate):
+def assess(main_baseline, main_candidate, all_baseline, all_candidate, *, acceptance_version=ACCEPTANCE_VERSION):
     """Assess one cell using unique main IDs, with all repeats (including AA).
 
     Inputs follow ``v4_report.agreement``: ID -> list of native responses.
@@ -49,6 +49,7 @@ def assess(main_baseline, main_candidate, all_baseline, all_candidate):
     """
     from .v4_report import agreement, require
 
+    require(supported_acceptance(acceptance_version), "unsupported_acceptance_policy")
     verdict = agreement(main_baseline, main_candidate)
     require(set(main_baseline) <= set(all_baseline), "response_id_mismatch")
     complete = agreement(all_baseline, all_candidate)
@@ -58,7 +59,7 @@ def assess(main_baseline, main_candidate, all_baseline, all_candidate):
               else "within_tolerance" if changed else "unchanged")
     verdict.update(
         status="ok" if status in ("unchanged", "within_tolerance") else "not_ok",
-        acceptance_version=ACCEPTANCE_VERSION,
+        acceptance_version=acceptance_version,
         max_changed_fraction=.01,
         within_tolerance=status in ("unchanged", "within_tolerance"),
         changed_fraction_ci95={

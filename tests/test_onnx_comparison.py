@@ -367,6 +367,17 @@ class ExternalComparison(fixture.Fixture):
                     assert marker not in content, name
         if not partial:
             candidate = output / "candidate"
+            original = v4_report.rule_effect_status
+
+            def fail_candidate(records, **kwargs):
+                if any(job["variant"] == "candidate" for job, _ in records):
+                    raise v4_report.InvalidArtifact("late_error")
+                return original(records, **kwargs)
+
+            with patch.object(v4_report, "rule_effect_status", fail_candidate):
+                failed = v4_report.build(candidate, save=False)
+            assert not failed["complete"] and "late_error" in failed["errors"]
+            assert failed["cells"]["custom/3"]["status"] == "provenance_unverified"
             assert result["candidate"]["profile_status"] == "passed"
             assert read(candidate / "resolved_run.json")["reference_manifest_sha256"] == sha(
                 candidate / "reference.json"

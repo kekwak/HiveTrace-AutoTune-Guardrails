@@ -2,11 +2,13 @@
 
 import math
 from copy import deepcopy
-from unittest.mock import patch
+from pathlib import Path
 
 import pytest
 
 from guardrail_tuner.u1_bridge import execution
+from u1_benchmark.core import read
+from u1_benchmark.statistics import assess as paired_speed, assess_reference
 from u1_benchmark.verdict_policy import ACCEPTANCE_VERSION, assess, clopper_pearson
 
 
@@ -36,7 +38,7 @@ def test_unique_main_id_boundary(n, changed, expected):
         "baseline": "safe", "candidate": "unsafe", "count": changed,
     }] if changed else [])
     assert verdict["status"] == ("not_ok" if expected == "changed" else "ok")
-    assert verdict["acceptance_version"] == ACCEPTANCE_VERSION == 1
+    assert verdict["acceptance_version"] == ACCEPTANCE_VERSION == 2
 
 
 @pytest.mark.parametrize("side", [0, 1])
@@ -138,9 +140,53 @@ def test_invalid_evidence_fails_closed(invalid):
         assess(baseline, candidate, baseline, candidate)
 
 
+@pytest.mark.parametrize("baseline,boundary,threshold", [(.875, .7, .20), (.65, .585, .10)])
+def test_strict_speed_threshold_policy(baseline, boundary, threshold):
+    control = [[baseline] * 5] * 3
+    aa = list(zip(control[:2], control[:2]))
+    for value, expected in ((math.nextafter(boundary, 0), "pass"), (boundary, "below_target"),
+                            (math.nextafter(boundary, math.inf), "below_target")):
+        candidate = [[value] * 5] * 3
+        for measure, args in ((paired_speed, (list(zip(control, candidate)), aa)),
+                              (assess_reference, (control, candidate, aa))):
+            assert measure(*args, threshold, acceptance_version=2)["status"] == expected
+            if value == boundary:
+                assert measure(*args, threshold, acceptance_version=1)["status"] == "pass"
+
+
+@pytest.mark.parametrize("measure", [paired_speed, assess_reference])
+@pytest.mark.parametrize("baseline_tail,candidate_low,candidate_tail,threshold", [
+    (1.1, .8, .88, .20), (1.3, .9, 1.17, .10),
+])
+@pytest.mark.parametrize("side", [0, 1])
+@pytest.mark.parametrize("direction", [-1, 0, 1])
+def test_strict_speed_threshold_interpolates_original_decimals(
+        measure, baseline_tail, candidate_low, candidate_tail, threshold, side, direction):
+    tails = [baseline_tail, candidate_tail]
+    if direction:
+        tails[side] = math.nextafter(tails[side], 0 if direction < 0 else math.inf)
+    baseline = [[1.] * 95 + [tails[0]] * 5] * 3
+    candidate = [[candidate_low] * 95 + [tails[1]] * 5] * 3
+    aa = list(zip(baseline[:2], baseline[:2]))
+    args = ((list(zip(baseline, candidate)), aa) if measure is paired_speed
+            else (baseline, candidate, aa))
+    current = measure(*args, threshold, acceptance_version=2)
+    expected = "pass" if (direction > 0 if side == 0 else direction < 0) else "below_target"
+    assert current["status"] == expected
+    assert current["reasons"] == []
+
+    legacy = measure(*args, threshold, acceptance_version=1)
+    assert measure(*args, threshold) == legacy
+    assert legacy["status"] == ("pass" if 1 - legacy["p95"]["ratio"] > threshold else "below_target")
+    assert {key: value for key, value in current.items() if key != "status"} == {
+        key: value for key, value in legacy.items() if key != "status"
+    }
+
+
 def saved(verdict="within_tolerance", **versions):
+    variant = read(Path(__file__).resolve().parents[1] / "configs/v4/protectai.json")["baseline"]
     return {
-        "execution": {"version": 2, "batch_size": 1, "variant": {}, "comparison": "engineering"},
+        "execution": {"version": 2, "batch_size": 1, "variant": variant, "comparison": "engineering"},
         "evaluation": {"verdict_status": verdict, **versions},
     }
 
@@ -149,18 +195,18 @@ def saved(verdict="within_tolerance", **versions):
     ({"result_version": 6, "acceptance_version": 1}, True),
     ({}, False), ({"result_version": 6}, False),
     ({"result_version": 5, "acceptance_version": 1}, False),
-    ({"result_version": 6, "acceptance_version": 2}, False),
+    ({"result_version": 6, "acceptance_version": 2}, True),
+    ({"result_version": 6, "acceptance_version": 3}, False),
     ({"result_version": 6, "acceptance_version": True}, False),
     ({"result_version": 6.0, "acceptance_version": 1}, False),
 ])
 def test_saved_tolerance_requires_exact_versions(versions, accepted):
     value = saved(**versions)
-    with patch("guardrail_tuner.u1_bridge.module"):
-        if accepted:
-            assert execution(value, "candidate")["batch_size"] == 1
-        else:
-            with pytest.raises(ValueError, match="agreement"):
-                execution(value, "candidate")
+    if accepted:
+        assert execution(value, "candidate")["batch_size"] == 1
+    else:
+        with pytest.raises(ValueError, match="agreement"):
+            execution(value, "candidate")
 
 
 @pytest.mark.parametrize("failure", ["status", "rules", "changed", "unstable"])
@@ -172,7 +218,7 @@ def test_tolerance_never_overrides_parity_or_bad_verdict(failure):
         value["rules"] = {"parity": {"passed": False}}
     else:
         value["evaluation"]["verdict_status"] = failure
-    with patch("guardrail_tuner.u1_bridge.module"), pytest.raises(ValueError, match="agreement"):
+    with pytest.raises(ValueError, match="agreement"):
         execution(value, "candidate")
 
 
@@ -185,9 +231,20 @@ def test_standalone_execution_cannot_claim_native_baseline_exemption():
         execution(value, "baseline")
 
 
+@pytest.mark.parametrize("invalid", [True, 1.0, 0, 3, "2", None])
+def test_unrecognized_policy_rejected_even_for_unchanged_verdicts(invalid):
+    with pytest.raises(ValueError, match="agreement"):
+        execution(saved("unchanged", result_version=6, acceptance_version=invalid), "candidate")
+    with pytest.raises(ValueError, match="acceptance"):
+        assess(*responses(), *responses(), acceptance_version=invalid)
+    with pytest.raises(ValueError, match="acceptance"):
+        paired_speed([], [], acceptance_version=invalid)
+    with pytest.raises(ValueError, match="acceptance"):
+        assess_reference([], [], [], acceptance_version=invalid)
+
+
 def test_legacy_unchanged_and_quantization_keep_existing_behavior():
-    with patch("guardrail_tuner.u1_bridge.module"):
-        assert execution(saved("unchanged"), "candidate")["batch_size"] == 1
-        value = saved("changed")
-        value["execution"]["comparison"] = "quantization"
-        assert execution(value, "candidate")["batch_size"] == 1
+    assert execution(saved("unchanged"), "candidate")["batch_size"] == 1
+    value = saved("changed")
+    value["execution"]["comparison"] = "quantization"
+    assert execution(value, "candidate")["batch_size"] == 1
