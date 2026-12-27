@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -407,24 +408,38 @@ def create_app(
         cleanup: asyncio.Future[None] | None = None
         stop_by = 0.0
 
+        def worker_exited() -> bool:
+            return control.runner is not None and control.runner.process.poll() is not None
+
+        def shutdown_result(completion: asyncio.Future[None]) -> None:
+            # Also retrieve errors that arrive after the shutdown wait has expired.
+            try:
+                completion.result()
+            except BaseException as error:
+                if not app.state.failure:
+                    app.state.failure = f"Worker shutdown failed: {type(error).__name__}"
+
         def stop() -> None:
-            nonlocal cleanup, stop_by
+            nonlocal cleanup, stop_by, failed
             if cleanup is not None:
                 return
             stop_by = time.monotonic() + SHUTDOWN_GRACE
             drain()
             if control.runner is not None:
                 control.runner.diagnostics.finish()
-            cleanup = control.stop(runtime)
+            # Draining disables health polls. Check once before we stop the worker ourselves.
+            failed = failed or worker_exited()
+            if failed and not app.state.failure:
+                app.state.failure = "Inference worker failed"
+            cleanup = control.stop(runtime, deadline=stop_by)
+            cleanup.add_done_callback(shutdown_result)
 
         def rule_report() -> Any:
             getter = getattr(runtime, "rule_report", None)
             return getter() if callable(getter) else None
 
         def refresh_health() -> None:
-            nonlocal failed
-            if ready and control.runner is not None and control.runner.process.poll() is not None:
-                failed = True
+            if ready and worker_exited():
                 stop()
 
         app.state.refresh_health = refresh_health
@@ -526,7 +541,8 @@ def create_app(
             except asyncio.CancelledError:
                 if not app.state.exit_requested:
                     raise
-                raise RuntimeError("Model startup interrupted by shutdown") from None
+                app.state.failure = "Model startup interrupted by shutdown"
+                raise RuntimeError(app.state.failure) from None
             except (WorkerDeadlineExceeded, progress.StallTimeout) as error:
                 stall = error if isinstance(error, progress.StallTimeout) else None
                 report_timeout("startup", startup_diagnostic, stall)
@@ -556,12 +572,18 @@ def create_app(
                     await worker
             assert cleanup is not None
             done, _ = await asyncio.wait([cleanup], timeout=max(0, stop_by - time.monotonic()))
-            if not done:
+            if done:
+                shutdown_result(cleanup)
+            if (not done or time.monotonic() >= stop_by) and not app.state.failure:
                 app.state.failure = "Worker shutdown deadline exceeded"
             if app.state.server_writer is None:
                 await diagnostic_writer.close()
+        if failed and not app.state.failure:
+            app.state.failure = "Inference worker failed"
+        app.state.shutdown_complete = True
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.shutdown_complete = False
     app.state.server_writer = None
     app.add_middleware(_BoundedSend)
     app.state.failure = None
@@ -781,12 +803,16 @@ def serve_http(
     )
 
     class InferenceServer(uvicorn.Server):
+        received_sigint = False
+
         async def startup(self, sockets: Any = None) -> None:
             await super().startup(sockets=sockets)
             if self.started and not self.should_exit:
                 progress.notice("HTTP server ready")
 
         def handle_exit(self, sig: int, frame: Any) -> None:
+            if sig == signal.SIGINT:
+                self.received_sigint = True
             super().handle_exit(sig, frame)
             # A second Ctrl+C must break our wait, but Uvicorn's force_exit
             # would also skip the lifespan shutdown that reaps the model.
@@ -824,7 +850,12 @@ def serve_http(
             )
         )
         app.state.request_exit = lambda: setattr(server, "should_exit", True)
-        server.run()
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            # Uvicorn replays SIGINT after cleanup. Keep the actual failure, if any.
+            if not (server.received_sigint and server.started and app.state.shutdown_complete):
+                raise
         if app.state.failure or not server.started:
             failure = app.state.failure or "HTTP server failed to start"
             writer.write(f"guardrail-tuner: {failure}")

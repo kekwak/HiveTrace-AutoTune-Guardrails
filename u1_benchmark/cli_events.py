@@ -45,6 +45,7 @@ STALL_PHASES = PHASES | {
     "evaluation",
 }
 ACTIONS = {
+    "unsupported_input": "Check the message roles and input token limit for this model.",
     "onnx_invalid": "Check the ONNX graph, external data and hashes; rebuild with gt plan --onnx.",
     "invalid_configuration": "Verify the configuration and input contract.",
     "environment_missing": "Use --setup-env with a supported lock or supply an environment.",
@@ -60,6 +61,8 @@ ACTIONS = {
     "runtime_failure": "Inspect the diagnostic file and pinned environment; no fallback was used.",
 }
 TYPE_CODES = {
+    "InputRejected": "unsupported_input",
+    "UsageError": "invalid_configuration",
     "ONNXArtifactError": "onnx_invalid",
     "PinnedEnvironmentMissing": "environment_missing",
     "ReferenceMismatch": "reference_incompatible",
@@ -190,6 +193,8 @@ def error_record(error=None, *, phase=None, code=None, returncode=None):
     kind = type(error).__name__ if error is not None else "UnknownError"
     # Generic ValueError during runtime is not proof of a configuration error.
     inferred = TYPE_CODES.get(kind, "runtime_failure")
+    if inferred == "unsupported_input":
+        phase = "validation"
     if inferred == "invalid_configuration" and (phase or _phase) not in (
         "startup",
         "environment",

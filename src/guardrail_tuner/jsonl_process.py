@@ -317,18 +317,25 @@ class PersistentJSONLRunner:
             raise ValueError("Runner response must be a JSON object")
         return value
 
-    def close(self) -> None:
+    def close(self, *, deadline: float | None = None) -> None:
         if self.closed:
             return
         self.closed = True
-        if self.process.poll() is None:
+
+        def remaining() -> float:
+            return 1 if deadline is None else min(1, max(0, deadline - time.monotonic()))
+
+        terminating = self.process.poll() is None
+        forced = False
+        if terminating:
             self._stop(force=False)
             try:
-                self.process.wait(timeout=1)
+                self.process.wait(timeout=remaining())
             except subprocess.TimeoutExpired:
+                forced = True
                 self._stop(force=True)
                 try:
-                    self.process.wait(timeout=1)
+                    self.process.wait(timeout=remaining())
                 except subprocess.TimeoutExpired:
                     self._diagnostic("worker_exit")
         if os.name == "posix":
@@ -341,10 +348,10 @@ class PersistentJSONLRunner:
         except queue.Full:
             pass
         if self.thread.ident is not None:
-            self.thread.join(timeout=1)
+            self.thread.join(timeout=remaining())
         stderr_thread = getattr(self, "stderr_thread", None)
         if stderr_thread is not None and stderr_thread.ident is not None:
-            stderr_thread.join(timeout=1)
+            stderr_thread.join(timeout=remaining())
         if stderr_thread is None or not stderr_thread.is_alive():
             if self.process.stderr is not None:
                 self.process.stderr.close()
@@ -356,6 +363,19 @@ class PersistentJSONLRunner:
                     except OSError:
                         # Closing stdin can flush buffered bytes into an exited child.
                         pass
+        code = self.process.poll()
+        if code is None:
+            raise WorkerDeadlineExceeded("Worker process termination was not confirmed")
+        if deadline is not None and code != 0:
+            # Only a signal sent by this shutdown is expected. In particular,
+            # a Python exception during adapter.close() exits with status 1.
+            if (
+                terminating
+                and os.name == "posix"
+                and (code == -signal.SIGTERM or (forced and code == -signal.SIGKILL))
+            ):
+                return
+            raise RuntimeError(f"Worker exited with status {code} during shutdown")
 
     def _stop(self, *, force: bool) -> None:
         try:

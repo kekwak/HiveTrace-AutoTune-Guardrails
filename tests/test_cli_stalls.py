@@ -243,6 +243,65 @@ def test_stall_diagnostic_rejects_arbitrary_content():
     assert "elapsed_seconds" not in record and "stall_timeout_seconds" not in record
 
 
+@pytest.mark.parametrize("extra", [[], ["--text", "PRIVATE"]])
+def test_empty_messages_never_waits_or_sets_up(monkeypatch, tmp_path, capsys, extra):
+    path = tmp_path / "plan.json"
+    bridge.write_document(path, plan())
+    args = ["gt", "run", "--config", str(path), "--variant", "baseline", "--messages", ""]
+    monkeypatch.setattr(sys, "argv", args + extra)
+    monkeypatch.setattr(sys, "stdin", Mock(read=Mock(side_effect=AssertionError)))
+    monkeypatch.setattr(cli, "resolve_environment", Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit) as err:
+        cli.main()
+    assert err.value.code == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["code"] == "invalid_configuration"
+    assert "--messages" in failure["action"]
+
+
+def test_empty_messages_exits_with_stdin_still_open(tmp_path):
+    path = tmp_path / "plan.json"
+    bridge.write_document(path, plan())
+    command = [
+        sys.executable,
+        "-m",
+        "guardrail_tuner",
+        "run",
+        "--config",
+        str(path),
+        "--variant",
+        "baseline",
+        "--messages",
+        "",
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            assert child.wait(timeout=10) == 1
+            assert not child.stdin.closed
+            assert "--messages" in json.load(child.stdout)["action"]
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def test_rejected_input_is_not_startup_failure(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "plan.json"
+    bridge.write_document(path, plan())
+    args = ["gt", "run", "--config", str(path), "--variant", "baseline", "--text", "PRIVATE"]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(cli, "resolve_environment", lambda c, **kw: c)
+    monkeypatch.setattr(bridge, "run_native", Mock(side_effect=bridge.InputRejected()))
+    with pytest.raises(SystemExit) as err:
+        cli.main()
+    assert err.value.code == 1
+    streams = capsys.readouterr()
+    failure = json.loads(streams.out)
+    assert failure["phase"] == "validation"
+    assert failure["code"] == "unsupported_input"
+    assert failure["error_type"] == "InputRejected"
+    assert "PRIVATE" not in streams.out + streams.err
+
+
 def test_stdin_is_not_an_active_worker(monkeypatch, tmp_path, capsys):
     path = tmp_path / "plan.json"
     bridge.write_document(path, plan())

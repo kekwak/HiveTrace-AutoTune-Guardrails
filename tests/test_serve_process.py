@@ -1,5 +1,6 @@
 """Loopback tests of the real CLI and its disposable inference process."""
 
+import asyncio
 import http.client
 import json
 import os
@@ -7,10 +8,13 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -117,6 +121,33 @@ if os.environ["GT_PROCESS_MODE"] == "blocked_diagnostics" and "serve" in sys.arg
             return False
 
     sys.stderr = StalledDiagnosticSink()
+
+if os.environ["GT_PROCESS_MODE"] in (
+    "runner_close_error", "runtime_close_error", "both_close_errors", "unconfirmed_stop"
+) and "serve" in sys.argv:
+    from guardrail_tuner.jsonl_process import PersistentJSONLRunner, WorkerDeadlineExceeded
+    from guardrail_tuner.u1_bridge import NativeInference
+
+    runner_close = PersistentJSONLRunner.close
+    runtime_close = NativeInference.close
+
+    def fail_runner_close(self, **kwargs):
+        runner_close(self, **kwargs)
+        if os.environ["GT_PROCESS_MODE"] == "unconfirmed_stop":
+            raise WorkerDeadlineExceeded("Worker process termination was not confirmed")
+        if os.environ["GT_PROCESS_MODE"] in ("runner_close_error", "both_close_errors"):
+            raise OSError("runner cleanup failed")
+
+    def fail_runtime_close(self):
+        record("runtime_close")
+        try:
+            runtime_close(self)
+        finally:
+            if os.environ["GT_PROCESS_MODE"] in ("runtime_close_error", "both_close_errors"):
+                raise RuntimeError("runtime cleanup failed")
+
+    PersistentJSONLRunner.close = fail_runner_close
+    NativeInference.close = fail_runtime_close
 """
 )
 
@@ -189,6 +220,18 @@ class Adapter:
 
     def close(self):
         self.runtime.close()
+        if os.environ["GT_PROCESS_MODE"] == "child_close_error":
+            raise RuntimeError("private child cleanup detail")
+
+if os.environ["GT_PROCESS_MODE"] == "child_close_error":
+    def interrupted(*_):
+        raise KeyboardInterrupt
+
+    original_load = load
+    def load(config):
+        value = original_load(config)
+        signal.signal(signal.SIGTERM, interrupted)
+        return value
 
 module("v4_adapters").load_adapter = lambda *args: Adapter()
 module("v4_evidence").configure_gpu = lambda *args: None
@@ -279,7 +322,7 @@ class Server:
             code = self.process.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             pytest.fail("serve did not exit within the fatal shutdown bound")
-        assert code != 0, "fatal inference deadline must produce a nonzero CLI exit"
+        assert code != 0, "server failure must produce a nonzero CLI exit"
 
     def assert_single_load(self):
         loads = [event for event in self.events() if event["kind"] == "load"]
@@ -351,6 +394,7 @@ def _serve(
         **os.environ,
         "GT_PROCESS_FIXTURE": str(fixture),
         "GT_PROCESS_MODE": mode,
+        "XDG_STATE_HOME": str(tmp_path / "state"),
         "PYTHONPATH": os.pathsep.join(
             (str(fixture), str(source), os.environ.get("PYTHONPATH", ""))
         ),
@@ -569,6 +613,24 @@ def test_idle_worker_exit_is_visible_on_probes(tmp_path):
         server.assert_children_stopped(deadline)
 
 
+def test_sigint_detects_worker_exit_before_next_health_poll(tmp_path):
+    with _serve(tmp_path) as server:
+        server.wait_for(server.ready)
+        pid = next(event["pid"] for event in server.events() if event["kind"] == "load")
+        # Pause only the HTTP process so it cannot observe the crash before SIGINT.
+        server.process.send_signal(signal.SIGSTOP)
+        try:
+            os.kill(pid, signal.SIGKILL)
+            server.wait_for(lambda: not _running(pid), seconds=3)
+            server.process.send_signal(signal.SIGINT)
+        finally:
+            server.process.send_signal(signal.SIGCONT)
+        deadline = time.monotonic() + 10
+        server.wait_failed_exit(deadline)
+        assert "Inference worker failed" in (tmp_path / "serve.log").read_text()
+        server.assert_children_stopped(deadline)
+
+
 def test_sigterm_drains_only_dispatched_request(tmp_path):
     with _serve(tmp_path, http_timeout=30, inference_timeout=30) as server:
         server.wait_for(server.ready)
@@ -586,6 +648,72 @@ def test_sigterm_drains_only_dispatched_request(tmp_path):
         server.process.wait(timeout=deadline - time.monotonic())
         server.assert_children_stopped(deadline)
         assert [e["inputs"] for e in server.events() if e["kind"] == "predict"] == [["slow"]]
+
+
+def test_sigint_after_inference_exits_cleanly(tmp_path):
+    with _serve(tmp_path) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["first"])[0] == 200
+        deadline = time.monotonic() + 10
+        os.killpg(server.process.pid, signal.SIGINT)
+        code = server.process.wait(timeout=10)
+        server.assert_children_stopped(deadline)
+        log = (tmp_path / "serve.log").read_text()
+        assert code == 0, log
+        assert '"status": "failed"' not in log
+        assert "Traceback" not in log
+
+
+@pytest.mark.parametrize(
+    "mode,error",
+    [
+        ("runner_close_error", "OSError"),
+        ("runtime_close_error", "RuntimeError"),
+        ("both_close_errors", "OSError"),
+        ("unconfirmed_stop", "WorkerDeadlineExceeded"),
+    ],
+)
+def test_sigint_after_http_success_reports_cleanup_failure(tmp_path, mode, error):
+    with _serve(tmp_path, mode=mode) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["first"])[0] == 200
+        deadline = time.monotonic() + 10
+        server.process.send_signal(signal.SIGINT)
+        server.wait_failed_exit(deadline)
+        assert server.process.returncode == 1
+        server.assert_children_stopped(deadline)
+        assert any(event["kind"] == "runtime_close" for event in server.events())
+        log = (tmp_path / "serve.log").read_text()
+        assert f"Worker shutdown failed: {error}" in log
+        assert "Future exception was never retrieved" not in log
+        assert "Exception in thread" not in log
+
+
+def test_sigint_detects_failed_adapter_close_in_child_after_http_200(tmp_path):
+    with _serve(tmp_path, mode="child_close_error", native_session=True) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["first"])[0] == 200
+        deadline = time.monotonic() + 10
+        server.process.send_signal(signal.SIGINT)
+        server.wait_failed_exit(deadline)
+        server.assert_children_stopped(deadline)
+        assert any(e["kind"] == "close" for e in server.events())
+        assert "Worker shutdown failed: RuntimeError" in (tmp_path / "serve.log").read_text()
+
+
+def test_inference_deadline_survives_simultaneous_cleanup_failures(tmp_path):
+    with _serve(tmp_path, mode="both_close_errors") as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["hang"])[0] == 504
+        deadline = time.monotonic() + 10
+        server.wait_failed_exit(deadline)
+        server.assert_children_stopped(deadline)
+        assert any(event["kind"] == "runtime_close" for event in server.events())
+        log = (tmp_path / "serve.log").read_text()
+        assert "guardrail-tuner: Inference deadline exceeded" in log
+        assert "Worker shutdown failed" not in log
+        assert "Future exception was never retrieved" not in log
+        assert "Exception in thread" not in log
 
 
 def test_second_interrupt_ends_drain_and_reaps_hung_worker(tmp_path):
@@ -610,8 +738,8 @@ def test_second_interrupt_ends_drain_and_reaps_hung_worker(tmp_path):
         server.assert_children_stopped(deadline)
 
 
-@pytest.mark.parametrize("sigterm", [False, True])
-def test_shutdown_rejects_unfinished_upload_and_preserves_fatal_deadline(tmp_path, sigterm):
+@pytest.mark.parametrize("shutdown_signal", [None, signal.SIGTERM, signal.SIGINT])
+def test_shutdown_rejects_unfinished_upload_and_preserves_fatal_deadline(tmp_path, shutdown_signal):
     with _serve(tmp_path, http_timeout=60, inference_timeout=2) as server:
         server.wait_for(server.ready)
         with socket.create_connection(("127.0.0.1", server.port), timeout=10) as upload:
@@ -625,13 +753,15 @@ def test_shutdown_rejects_unfinished_upload_and_preserves_fatal_deadline(tmp_pat
                 active = clients.submit(server.request, "/infer", ["hang"])
                 server.wait_event("descendant")
                 dispatched = next(e["at"] for e in server.events() if e["kind"] == "predict")
-                if sigterm:
-                    server.process.terminate()
+                if shutdown_signal is not None:
+                    server.process.send_signal(shutdown_signal)
                 assert response.readline().startswith(b"HTTP/1.1 503 ")
                 assert active.result(timeout=5)[0] == 504
         deadline = dispatched + 2 + 10
         server.wait_failed_exit(deadline)
         server.assert_children_stopped(deadline)
+        if shutdown_signal == signal.SIGINT:
+            assert "Inference deadline exceeded" in (tmp_path / "serve.log").read_text()
         assert any(event["kind"] == "term" for event in server.events())
 
 
@@ -741,13 +871,186 @@ def test_serve_startup_deadline_includes_loading_and_warmup(tmp_path, mode, warm
         assert predictions == ([] if mode == "load_hang" else [["hang"]])
 
 
+@pytest.mark.parametrize("shutdown_signal", [signal.SIGTERM, signal.SIGINT])
 @pytest.mark.parametrize("mode,warmup", [("load_hang", None), ("normal", "hang")])
-def test_sigterm_interrupts_startup(tmp_path, mode, warmup):
+def test_signal_interrupts_startup(tmp_path, mode, warmup, shutdown_signal):
     with _serve(tmp_path, mode=mode, warmup=warmup, load_timeout=600) as server:
         server.wait_event("descendant")
         assert not server.ready()
         deadline = time.monotonic() + 10
-        server.process.terminate()
-        server.process.wait(timeout=10)
+        server.process.send_signal(shutdown_signal)
+        server.wait_failed_exit(deadline)
         server.assert_single_load()
         server.assert_children_stopped(deadline)
+
+
+@pytest.mark.parametrize("runner_error", [None, OSError("runner close")])
+@pytest.mark.parametrize("runtime_error", [None, RuntimeError("runtime close")])
+def test_worker_stop_returns_first_error_and_always_closes_runtime(runner_error, runtime_error):
+    from guardrail_tuner.serve_process import WorkerControl
+
+    async def exercise():
+        control = WorkerControl()
+        runner = SimpleNamespace(close=Mock(side_effect=runner_error))
+        runtime = SimpleNamespace(close=Mock(side_effect=runtime_error))
+        control.runner = runner
+        deadline = time.monotonic() + 1
+        completion = control.stop(runtime, deadline=deadline)
+        error = runner_error or runtime_error
+        if error is None:
+            await completion
+        else:
+            with pytest.raises(type(error)) as caught:
+                await completion
+            assert caught.value is error
+        runner.close.assert_called_once_with(deadline=deadline)
+        runtime.close.assert_called_once_with()
+        await asyncio.sleep(0)
+        repeated = control.stop(runtime, deadline=deadline + 10)
+        if error is None:
+            await repeated
+        else:
+            with pytest.raises(type(error)) as caught:
+                await repeated
+            assert caught.value is error
+        runtime.close.assert_called_once_with()
+
+    asyncio.run(exercise())
+
+
+def test_runner_close_uses_one_deadline_and_rejects_unconfirmed_exit(monkeypatch):
+    import queue
+
+    from guardrail_tuner import jsonl_process
+
+    clock = [10.0]
+    monkeypatch.setattr(jsonl_process, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    waits = []
+
+    def wait(*, timeout):
+        waits.append(timeout)
+        clock[0] += timeout
+        raise subprocess.TimeoutExpired("fixture", timeout)
+
+    joins = []
+
+    def join(*, timeout):
+        joins.append(timeout)
+        clock[0] += timeout
+
+    runner = jsonl_process.PersistentJSONLRunner.__new__(jsonl_process.PersistentJSONLRunner)
+    runner.closed = False
+    runner.process = SimpleNamespace(
+        poll=lambda: None, wait=wait, stdin=None, stdout=None, stderr=None
+    )
+    runner.thread = SimpleNamespace(ident=1, join=join, is_alive=lambda: False)
+    runner.stderr_thread = SimpleNamespace(ident=2, join=join, is_alive=lambda: False)
+    runner.requests = queue.Queue()
+    runner.diagnostic_sink = None
+    runner.on_exit = Mock()
+    runner._stop = Mock()
+    with pytest.raises(jsonl_process.WorkerDeadlineExceeded, match="not confirmed"):
+        runner.close(deadline=10.5)
+    assert waits == [0.5, 0]
+    assert joins == [0, 0]
+    assert clock[0] == 10.5
+    assert [call.kwargs for call in runner._stop.call_args_list] == [
+        {"force": False},
+        {"force": True},
+        {"force": True},
+    ]
+    runner.on_exit.assert_not_called()
+
+
+def test_worker_stop_rejects_completion_after_shared_deadline(monkeypatch):
+    from guardrail_tuner import serve_process
+
+    clock = [1.0]
+    monkeypatch.setattr(serve_process, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    runner = SimpleNamespace(close=Mock())
+    runtime = SimpleNamespace(close=Mock(side_effect=lambda: clock.__setitem__(0, 4.0)))
+
+    async def exercise():
+        control = serve_process.WorkerControl()
+        control.runner = runner
+        try:
+            with pytest.raises(serve_process.WorkerDeadlineExceeded):
+                await control.stop(runtime, deadline=3.0)
+            runner.close.assert_called_once_with(deadline=3.0)
+            runtime.close.assert_called_once_with()
+        finally:
+            control._thread.join(timeout=1)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("primary", [None, "Inference deadline exceeded"])
+@pytest.mark.parametrize("late_error", [False, True])
+def test_shutdown_deadline_preserves_primary_and_consumes_late_errors(
+    monkeypatch, primary, late_error
+):
+    from guardrail_tuner import serving
+
+    release = threading.Event()
+    entered = threading.Event()
+    runtime = SimpleNamespace(predict=lambda inputs: inputs)
+
+    def close():
+        entered.set()
+        assert release.wait(5)
+        if late_error:
+            raise RuntimeError("late close failure")
+
+    runtime.close = close
+    monkeypatch.setattr(serving, "SHUTDOWN_GRACE", 0.05)
+    app = serving.create_app(lambda control: runtime)
+
+    async def exercise():
+        errors = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda loop, context: errors.append(context))
+        try:
+            started = time.monotonic()
+            async with app.router.lifespan_context(app):
+                app.state.failure = primary
+            assert entered.is_set()
+            assert time.monotonic() - started < 1
+            expected = primary or "Worker shutdown deadline exceeded"
+            assert app.state.failure == expected
+            assert app.state.shutdown_complete
+            release.set()
+            completion = asyncio.wrap_future(app.state.control._stopped)
+            with pytest.raises((RuntimeError, serving.WorkerDeadlineExceeded)):
+                await asyncio.wait_for(asyncio.shield(completion), 1)
+            await asyncio.sleep(0)
+            assert app.state.failure == expected
+            assert not errors
+        finally:
+            release.set()
+
+    asyncio.run(exercise())
+
+
+def test_startup_failure_is_not_replaced_by_cleanup_error():
+    from guardrail_tuner.serving import create_app
+
+    runner = SimpleNamespace(
+        process=SimpleNamespace(poll=lambda: None),
+        diagnostics=SimpleNamespace(finish=lambda: None),
+        close=Mock(side_effect=OSError("cleanup failed")),
+    )
+
+    def load(control):
+        control.runner = runner
+        raise ValueError("startup failed")
+
+    app = create_app(load)
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match="Inference runtime failed to initialize"):
+            async with app.router.lifespan_context(app):
+                pytest.fail("startup unexpectedly succeeded")
+        assert app.state.failure == "Inference runtime failed to initialize"
+        assert isinstance(app.state.control._stopped.exception(), OSError)
+
+    asyncio.run(exercise())

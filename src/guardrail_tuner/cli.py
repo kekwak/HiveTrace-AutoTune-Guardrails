@@ -506,6 +506,11 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
             ):
                 raise ValueError("Expected a native v2 plan or execution.version=2")
             native_command = True
+            if args.command == "run" and args.messages is not None:
+                if args.text is not None:
+                    raise UsageError("Use --messages or --text, not both")
+                if not args.messages.strip():
+                    raise UsageError("--messages requires a non-empty JSON file path")
             if "plan_version" in document and args.variant is None:
                 parser.error("Select --variant baseline or --variant candidate for a plan")
             try:
@@ -547,9 +552,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     warmup_text=args.warmup_text,
                 )
             else:
-                if args.messages and args.text:
-                    raise ValueError("Use --messages or --text, not both")
-                if args.messages:
+                if args.messages is not None:
                     with progress.interruptible():
                         inputs = [json.loads(Path(args.messages).read_text())]
                 elif args.text is not None:
