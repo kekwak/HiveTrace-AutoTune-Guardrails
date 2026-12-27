@@ -129,6 +129,10 @@ def read_model(model: str, revision: str | None) -> tuple[Path, str | None]:
 
 def inspect_model(model: str, revision: str | None) -> dict[str, Any]:
     path, resolved_revision = read_model(model, revision)
+    return _inspect_config(path, model, resolved_revision)
+
+
+def _inspect_config(path: Path, model: str, resolved_revision: str | None) -> dict[str, Any]:
     config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("config.json must contain a JSON object")
@@ -225,6 +229,9 @@ def _plan(args: argparse.Namespace) -> int:
             "nandi_generation",
         ):
             metadata = sdk_metadata(spec)
+        elif "subfolder" in source:
+            folder = module("v4_preparation").source_path(source, ["config.json"])
+            metadata = _inspect_config(folder / "config.json", model, source["revision"])
         else:
             metadata = inspect_model(model, source.get("revision"))
     except Exception as error:

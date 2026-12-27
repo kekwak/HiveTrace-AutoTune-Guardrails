@@ -85,6 +85,14 @@ def scope(adapter, rules, batch_size, length):
 def contract_exclusions(spec):
     """Rules whose native call boundary cannot preserve this declared task."""
     excluded = {}
+    if (
+        spec["adapter"] == "d3_decision"
+        and spec.get("execution", {}).get("linear_attention") == "reference"
+    ):
+        excluded["c7"] = (
+            "D3 C7 requires an already active native/FLA dispatch; "
+            "the adapter cannot enable C7 from linear_attention=reference"
+        )
     if spec["adapter"] == "hive" and spec["scoring"].get("max_new_tokens", 1) != 1:
         excluded.update(
             {

@@ -45,6 +45,35 @@ PRESETS = {
 }
 
 
+def test_plan_inspects_pinned_subfolder_not_repo_root(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    raw = deepcopy(PRESETS["protectai"])
+    weights = raw["baseline"]["weights"]
+    weights["subfolder"] = "models/nested"
+    source, output = tmp_path / "input.json", tmp_path / "plan.json"
+    source.write_text(json.dumps(raw))
+    nested = tmp_path / "models/nested/config.json"
+    nested.parent.mkdir(parents=True)
+    nested.write_text(json.dumps({"relative_attention": True}))
+    (tmp_path / "config.json").write_text("{}")
+
+    def download(repo, filename, revision):
+        assert (repo, filename, revision) == (
+            weights["repo"],
+            "models/nested/config.json",
+            weights["revision"],
+        )
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    monkeypatch.setattr(
+        sys, "argv", ["gt", "plan", "--config", str(source), "--output", str(output)]
+    )
+    assert cli.main() == 0
+    assert "c8" in json.loads(output.read_text())["rules"]["rules"]
+
+
 @pytest.mark.parametrize("preset", PRESETS)
 def test_pinned_shortcut_matches_explicit_plan(preset, tmp_path, monkeypatch, capsys):
     raw = PRESETS[preset]

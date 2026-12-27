@@ -2,6 +2,7 @@
 
 import inspect
 import re
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import wraps
 from types import SimpleNamespace
@@ -418,12 +419,11 @@ class RuleAdapter:
         self._attention_implementation("team_causal")
 
     def _flex_softcap(self):
-        """C6: soft-capped attention through flex_attention instead of eager T x T scores."""
+        """C6 eligibility; flex attention is selected only inside eligible forwards."""
         config = self.native.model.config.get_text_config()
         if not getattr(config, "attn_logit_softcapping", None):
             self.structural_skipped["c6"] = "Attention logits are not soft-capped"
             return
-        self._attention_implementation("flex_attention")
 
     def _packed_encoder(self, module):
         """U6: DeBERTa-v2 layers on real tokens; padding is restored only around attention."""
@@ -457,6 +457,34 @@ class RuleAdapter:
             before = target.get(key)
             target[key] = value
             self.restores.append(lambda t=target, k=key, b=before: t.__setitem__(k, b))
+
+    @contextmanager
+    def _attention_scope(self, name):
+        model, native = self.native.model, self.native
+        original = model.config._attn_implementation
+        saved = [
+            (target, key, key in target, target.get(key))
+            for target, key in (
+                (native.metadata, "attention"),
+                (native.spec["execution"], "attention"),
+            )
+        ]
+        try:
+            model.set_attn_implementation(name)
+            if model.config._attn_implementation != name:
+                raise ValueError("Requested scoped attention implementation was not selected")
+            native.metadata["attention"] = name
+            native.spec["execution"]["attention"] = "native"
+            yield
+        finally:
+            try:
+                model.set_attn_implementation(original)
+            finally:
+                for target, key, present, value in saved:
+                    if present:
+                        target[key] = value
+                    else:
+                        target.pop(key, None)
 
     def _prefix_attention(self, module, query, key, value, attention_mask, **kwargs):
         import torch
@@ -578,6 +606,8 @@ class RuleAdapter:
             "skipped": skipped,
         }
         self.metadata["team_rules"].update(self.observed[(rows, length)])
+        if self.spec["adapter"] == "shield" and "c6" in self.requested:
+            self.metadata["team_rules"].pop("attention", None)
         return active
 
     def _build_core(self):
@@ -616,12 +646,6 @@ class RuleAdapter:
         return core
 
     def _forward(self, *args, **kwargs):
-        from transformers.modeling_outputs import (
-            BaseModelOutput,
-            CausalLMOutputWithPast,
-            SequenceClassifierOutput,
-        )
-
         if self.diagnostic_native:
             return self.original(*args, **kwargs)
         bound = self._signature.bind_partial(*args, **kwargs)
@@ -640,6 +664,25 @@ class RuleAdapter:
                 raise ValueError("Optimized forward requires explicit input_ids")
             shape = tuple(ids.shape)
         active = self._active(*shape)
+        context = self._attention_scope("flex_attention") if "c6" in active else nullcontext()
+        with context:
+            output = self._forward_active(args, kwargs, values, shape, active)
+            if self.spec["adapter"] == "shield" and "c6" in self.requested:
+                attention = self.native.model.config.get_text_config()._attn_implementation
+                if "c6" in active and attention != "flex_attention":
+                    raise ValueError("C6 attention implementation changed during forward")
+                self.observed[shape]["attention"] = attention
+                self.metadata["team_rules"]["attention"] = attention
+            return output
+
+    def _forward_active(self, args, kwargs, values, shape, active):
+        from transformers.modeling_outputs import (
+            BaseModelOutput,
+            CausalLMOutputWithPast,
+            SequenceClassifierOutput,
+        )
+
+        boundary = self._rule_boundary
         family = self.spec["adapter"]
         tail = self._prefix_values(values) if "c15" in active and self.prefix else None
         if tail is not None:
@@ -793,6 +836,9 @@ class RuleAdapter:
         if before != (self.compile_count, self.capture_count):
             raise ValueError("New compilation/capture during backend proof")
         evidence = deepcopy(self.metadata["team_rules"])
+        if self.spec["adapter"] == "shield" and "c6" in self.requested:
+            if not evidence.get("attention") or proof.get("attention") != evidence["attention"]:
+                raise ValueError("Backend proof differs from observed scoped attention")
         if "u1" in evidence["applied"] and not self.capture_count:
             raise ValueError("CUDA graph did not execute")
         if "u4" in evidence["applied"] and not self.compile_count:

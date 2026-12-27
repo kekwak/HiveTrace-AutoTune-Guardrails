@@ -293,6 +293,10 @@ def prepare_ort(a, batches):
 def profile_backend(a, batch):
     import torch
     before = a.compile_count
+    scoped_attention = (a.name == 'shield'
+                        and 'c6' in a.metadata.get('team_rules', {}).get('requested', []))
+    if scoped_attention:
+        a.metadata['team_rules'].pop('attention', None)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                            torch.profiler.ProfilerActivity.CUDA]) as profiler:
         a.request_batch(batch)
@@ -308,6 +312,11 @@ def profile_backend(a, batch):
     if not kernels:
         raise ValueError('No CUDA kernels in backend proof')
     e = a.spec['execution']
+    rules = a.metadata.get('team_rules', {})
+    attention = rules.get('attention') if scoped_attention else a.metadata.get('attention')
+    if scoped_attention:
+        if not attention:
+            raise ValueError('Scoped attention lacks successful forward evidence')
     required = {'math': 'aten::_scaled_dot_product_attention_math',
                 'efficient': 'aten::_scaled_dot_product_efficient_attention'}.get(e['sdpa_backend'])
     # ORT replaces the full classifier, unlike the encoder-only GLiNER adapter.
@@ -320,7 +329,7 @@ def profile_backend(a, batch):
     # Keep concrete kernel names; do not infer a particular SDPA kernel from FX.
     compiled_sdpa = [op for op in a.metadata.get('team_rules', {}).get('compiled_targets', [])
                      if 'scaled_dot_product_attention' in op]
-    if (not ort_classifier and a.metadata.get('attention') == 'sdpa'
+    if (not ort_classifier and attention == 'sdpa'
             and not sdpa_operators and not compiled_sdpa):
         raise ValueError('Loaded SDPA implementation was not observed')
     with gzip.open(str(trace) + '.gz', 'wb') as output:
@@ -328,6 +337,6 @@ def profile_backend(a, batch):
     trace.unlink()
     return {'kernels': kernels, 'operators': operators, 'trace': trace.name + '.gz',
             'input': a.metadata['batch_verification'], 'runtime': e['runtime'],
-            'attention': a.metadata.get('attention'), 'sdpa_operators': sdpa_operators,
+            'attention': attention, 'sdpa_operators': sdpa_operators,
             'compiled_sdpa_nodes': compiled_sdpa,
             'linear_attention': e['linear_attention']}

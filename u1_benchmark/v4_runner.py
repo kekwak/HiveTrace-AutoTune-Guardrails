@@ -8,7 +8,7 @@ import uuid
 from .core import ROOT, digest, read, sha, write
 from .process import check_archive_target, finish_archive, invoke
 from .v4_config import (ACCEPTANCE_VERSION, ONNX_PLACEMENT_FORMAT, PROTOCOL_VERSION,
-                        RESULT_VERSION, validate_config)
+                        RESULT_VERSION, local_path_fields, resolve_local_spec, validate_config)
 from .v4_data import DataError, load_speed, verified
 from .v4_evidence import check_reference, check_requested_lock, copy_reference, immutable, read_reference, source_inventory, source_path, ReferenceMismatch
 from .v4_planning import cells, execution_plan, group_identity
@@ -99,6 +99,10 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
         resume_baseline=None, resume_sha256=None):
     from . import cli_events
     cfg = validate_config(config)
+    source_root = Path.cwd()
+    relative_sources = any(isinstance(value[key], str) and not Path(value[key]).expanduser().is_absolute()
+                           for side in ("baseline", "candidate") if side in cfg
+                           for value, key in local_path_fields(cfg[side]))
     if preflight_only:
         cfg["mode"] = "smoke"
         cfg.pop("baseline_ref", None)
@@ -157,6 +161,8 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
                       "reference_compatibility": state.get("reference_compatibility")})
         private_config = private / "config.json"
         private_config_sha = immutable(private_config, cfg)
+        local_sources = ({"local_sources_sha256": immutable(private / "local_sources.json", {"root": str(source_root)})}
+                         if relative_sources else {})
         resolved = {"schema_version": 4, "result_version": RESULT_VERSION, "protocol_version": PROTOCOL_VERSION,
                     "acceptance_version": ACCEPTANCE_VERSION, "excluded_cells": excluded,
                     "config": public_config(cfg), "config_sha256": digest(cfg),
@@ -195,7 +201,7 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
             spec = cfg.get(name, {})
             adapter = spec.get("adapter")
             if isinstance(adapter, dict):
-                path = Path(adapter["module"])
+                path = Path(resolve_local_spec(spec, source_root)["adapter"]["module"])
                 if sha(path) != adapter["source_sha256"]:
                     raise ValueError("External adapter source changed")
                 target = directory / "sources" / "external" / (adapter["source_sha256"] + ".py")
@@ -219,6 +225,7 @@ def run(config, output_dir, *, preflight_only=False, launcher=invoke, progress=N
                 job = {**stage, "seed": cfg["seed"], "lifecycle_id": lifecycle_id, "stage_order": order,
                        "resolved_path": str(directory / "resolved_run.json"), "resolved_sha256": state["resolved_sha256"],
                        "private_config_path": str(private_config), "private_config_sha256": private_config_sha,
+                       **local_sources,
                        "input_path": str(input_path), "input_file_sha256": sha(input_path)}
                 key = (job["variant"], job.get("bucket"), job.get("batch_size"))
                 if job["stage"] == "preflight":

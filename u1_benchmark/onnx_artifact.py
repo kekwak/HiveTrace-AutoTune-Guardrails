@@ -318,7 +318,7 @@ def _check_quantization(graph, onnx, inherited_types=None, *, inferred,
                 state = 'narrow'
         elif node.op_type == 'Concat':
             state = join(origin(name) for name in node.input if name)
-        elif node.op_type in ('Add', 'Sub', 'Mul', 'Div', 'Mod', 'Pow',
+        elif node.op_type in ('Add', 'Sub', 'Mul', 'Div', 'Mod', 'Pow', 'Clip',
                               'Neg', 'Abs', 'Min', 'Max'):
             states = tuple(origin(name) for name in node.input if name)
             # A scalar in 1 - attention_mask is not a weight table. Never

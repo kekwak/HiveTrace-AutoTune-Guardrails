@@ -598,6 +598,7 @@ def infer_session(config, stream, output, directory):
 
     from .precision import PrecisionGuard
     from .v4_adapters import load_adapter
+    from .v4_config import resolve_local_spec, verify_local_sources
     from .v4_evidence import check_requested_lock, configure_gpu
     from .v4_worker import responses, safe_metadata
 
@@ -656,13 +657,18 @@ def infer_session(config, stream, output, directory):
                 if adapter is not None:
                     raise ValueError("Runtime already loaded")
                 check_requested_lock(config)
+                variant = resolve_local_spec(config["variant"], Path.cwd())
+                verify_local_sources(variant)
                 configure_gpu(config["environment"])
-                variant = config["variant"]
                 bounded_ort = (
                     variant.get("adapter") in ("gliner", "hf_sequence_classification")
                     and variant.get("execution", {}).get("runtime") == "ort"
                 )
                 adapter = load_adapter(variant, directory)
+                if variant != config["variant"] and adapter.metadata.get(
+                    "variant_sha256"
+                ) == digest(variant):
+                    adapter.metadata["variant_sha256"] = digest(config["variant"])
                 if bounded_ort:
                     adapter._ort_inference = True
                 if callable(getattr(adapter, "set_graph_policy", None)):

@@ -65,6 +65,32 @@ def source(value, *, template=False):
         raise ConfigurationError("Template source requires a file")
 
 
+def local_path_fields(spec):
+    """Yield declared local locations, not inventory names or adapter settings."""
+    adapter = spec.get("adapter")
+    if isinstance(adapter, dict):
+        yield adapter, "module"
+    values = [spec.get(k) for k in ("weights", "tokenizer", "template")]
+    values.extend(value for key, value in spec.get("sdk_assets", {}).items()
+                  if not (adapter == "d3_decision" and key == "manifest"))
+    for value in values:
+        if isinstance(value, dict) and "path" in value:
+            yield value, "path"
+
+
+def resolve_local_spec(spec, root):
+    """Resolve a loading-only copy; declared identities keep their original paths."""
+    result = deepcopy(spec)
+    root = Path(root)
+    for value, key in local_path_fields(result):
+        path = value[key]
+        if not isinstance(path, str) or not path.strip():
+            raise ConfigurationError("Expected local source path")
+        expanded = Path(path).expanduser()
+        value[key] = path if expanded.is_absolute() and not path.startswith("~") else str((root / expanded).resolve())
+    return result
+
+
 def variant(spec):
     required = {"adapter", "weights", "tokenizer", "template", "preparation", "scoring", "execution"}
     if not isinstance(spec, dict) or not required <= spec.keys() or set(spec) - required - {"sdk_assets", "quantization"}:
@@ -264,12 +290,10 @@ def resolve_options(raw, *, mode=None, environment=None, baseline_ref=None, pilo
 
 
 def verify_local_sources(spec):
-    values = [spec.get(k) for k in ("weights", "tokenizer", "template")]
-    values.extend(spec.get("sdk_assets", {}).values())
-    for value in values:
-        if not isinstance(value, dict) or "path" not in value:
+    for value, key in local_path_fields(spec):
+        if key == "module":  # external_module verifies the Python source before import.
             continue
-        root = Path(value["path"]).resolve()
+        root = Path(value["path"]).expanduser().resolve()
         if not root.exists():
             raise ConfigurationError("Local artifact missing")
         if "sha256" in value:

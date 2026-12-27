@@ -13,7 +13,7 @@ from .messages import payload
 from .precision import PrecisionGuard
 from .v4_evidence import assert_environment, check_sources, configure_gpu
 from .v4_planning import materialize, smoke_plans
-from .v4_config import PROFILE_TRACES, supported_result, verify_local_sources
+from .v4_config import PROFILE_TRACES, local_path_fields, resolve_local_spec, supported_result, verify_local_sources
 from .v4_privacy import clean_evidence, contains_private, private_values, public_config, restore_ort_identity
 
 
@@ -273,14 +273,20 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
               "resolved_sha256": job["resolved_sha256"]}
     adapter, sampler, rows = None, None, []
     config = {}
+    runtime_spec = {}
     start = time.monotonic()
 
     def checkpoint():
         if adapter is not None:
             result["metadata"] = safe_metadata(adapter)
+            if (runtime_spec != config[job["variant"]]
+                    and result["metadata"].get("variant_sha256") == digest(runtime_spec)):
+                # Report the declared identity, not a hash of worker-local absolute paths.
+                result["metadata"]["variant_sha256"] = resolved["variant_identities"][job["variant"]]
             result['precision_policy_version'] = adapter.metadata.get('precision', {}).get('version', 1)
         snapshot = deepcopy(result)
         texts = private_values(rows, config)
+        texts.extend(value[key] for value, key in local_path_fields(runtime_spec))
         spec = config.get(job["variant"], {})
         allowed = public_labels(adapter, spec) if adapter is not None else ()
         for field in ("metadata", "backend_proof", "size", "responses"):
@@ -335,10 +341,21 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         rows = read(job["input_path"])
         from .v4_evidence import check_requested_lock
         check_requested_lock(config)
+        source_root = Path.cwd()
+        if "local_sources_sha256" in job:
+            source_path = resolved_path.parent / ".private/local_sources.json"
+            if sha(source_path) != job["local_sources_sha256"]:
+                raise ValueError("Private local source directory changed")
+            locations = read(source_path)
+            if (not isinstance(locations, dict) or set(locations) != {"root"}
+                    or not isinstance(locations["root"], str) or not Path(locations["root"]).is_absolute()):
+                raise ValueError("Invalid private local source directory")
+            source_root = Path(locations["root"])
+        runtime_spec = resolve_local_spec(config[job["variant"]], source_root)
+        verify_local_sources(runtime_spec)
         actual = (runtime_factory or configure_gpu)(config["environment"])
         assert_environment(actual, resolved["environment"])
         result["runtime"] = actual
-        verify_local_sources(config[job["variant"]])
         if torch_module is None:
             import torch as torch_module
         if adapter_factory is None:
@@ -356,7 +373,7 @@ def execute(job_path, *, adapter_factory=None, runtime_factory=None, torch_modul
         if lifecycle is None or lifecycle.adapter is None:
             cli_events.stage("load")
         load_start = time.monotonic()
-        adapter = adapter_factory(config[job["variant"]], directory / ".private")
+        adapter = adapter_factory(runtime_spec, directory / ".private")
         if "onnx_artifact" in config[job["variant"]]["execution"]:
             adapter._ort_evidence_root = resolved_path.parent
         owns_load = lifecycle is None or job["stage_order"] == 0
