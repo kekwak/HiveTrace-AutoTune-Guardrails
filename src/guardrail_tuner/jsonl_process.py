@@ -14,6 +14,9 @@ from typing import IO, Any
 
 from . import progress
 
+_CLEANUP_GRACE = 5.0
+_ABORT_GRACE = 1.0
+
 
 def drain_diagnostics(stream: IO[str], sink: Callable[[dict[str, Any]], None]) -> None:
     """Drain arbitrary stderr with bounded buffers; forward only protocol records."""
@@ -181,6 +184,7 @@ class PersistentJSONLRunner:
         self.response_limit = response_limit
         self.deadline: float | None = None
         self.closed = False
+        self._response_received = False
         self.diagnostic_sink = diagnostic_sink
         self.diagnostic_operations = diagnostic_operations
         self.on_exit = on_exit
@@ -188,6 +192,7 @@ class PersistentJSONLRunner:
         self.diagnostics = OperationDiagnostics(track_worker=diagnostic_operations)
         self.diagnostics.finish()
         self.stderr_thread: threading.Thread | None = None
+        self._diagnostic_ready = threading.Event()
         self.requests: queue.Queue[str | None] = queue.Queue(maxsize=1)
         self.responses: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
         try:
@@ -238,8 +243,18 @@ class PersistentJSONLRunner:
             self.diagnostics.receive(record)
             assert self.diagnostic_sink is not None
             self.diagnostic_sink(record)
+            if record.get("kind") == "error":
+                self._diagnostic_ready.set()
 
-        drain_diagnostics(self.process.stderr, receive)
+        try:
+            drain_diagnostics(self.process.stderr, receive)
+        finally:
+            self._diagnostic_ready.set()
+
+    def wait_for_startup_diagnostic(self, deadline: float) -> None:
+        # A worker may keep stderr open while cleaning up after the error.
+        if self.stderr_thread is not None:
+            self._diagnostic_ready.wait(timeout=min(1.0, max(0.0, deadline - time.monotonic())))
 
     def _worker(self) -> None:
         assert self.process.stdin is not None and self.process.stdout is not None
@@ -266,6 +281,9 @@ class PersistentJSONLRunner:
                 return
 
     def run(self, row: dict[str, Any]) -> dict[str, Any]:
+        self._response_received = False
+        if self.closed:
+            raise ValueError("Runner is closed")
         if self.process.poll() is not None:
             self._diagnostic("worker_exit")
             raise ValueError(f"Runner exited with status {self.process.returncode}")
@@ -329,7 +347,26 @@ class PersistentJSONLRunner:
         if not isinstance(value, dict):
             self._diagnostic("worker_response")
             raise ValueError("Runner response must be a JSON object")
+        self._response_received = True
         return value
+
+    def _wait_for_exit(
+        self, grace: float, deadline: float | None, force_requested: Callable[[], bool] | None
+    ) -> None:
+        stop_by = time.monotonic() + grace
+        if deadline is not None:
+            stop_by = min(stop_by, deadline)
+        while True:
+            remaining = max(0.0, stop_by - time.monotonic())
+            if force_requested is not None:
+                # A second Ctrl+C during serve must interrupt the grace period.
+                remaining = 0.0 if force_requested() else min(remaining, 0.1)
+            try:
+                self.process.wait(timeout=remaining)
+                return
+            except subprocess.TimeoutExpired:
+                if force_requested is None or not remaining or time.monotonic() >= stop_by:
+                    raise
 
     def close(
         self,
@@ -345,12 +382,26 @@ class PersistentJSONLRunner:
             return 1 if deadline is None else min(1, max(0, deadline - time.monotonic()))
 
         terminating = self.process.poll() is None
+        term_sent = False
         force_authorized = False
+        interrupted = None
         if terminating:
-            self._stop(force=False)
             try:
-                self.process.wait(timeout=remaining())
-            except subprocess.TimeoutExpired:
+                if self._response_received:
+                    # The writer flushed before reading the reply. EOF lets the
+                    # native worker finish adapter.close() without interrupting it.
+                    assert self.process.stdin is not None
+                    with suppress(OSError):
+                        self.process.stdin.close()
+                    grace = _CLEANUP_GRACE
+                else:
+                    # The writer may be blocked; never close its pipe here.
+                    term_sent = self._stop(force=False)
+                    grace = _ABORT_GRACE
+                self._wait_for_exit(grace, deadline, force_requested)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                if isinstance(error, KeyboardInterrupt):
+                    interrupted = error
                 # A second interrupt after the kill cannot authorize it retroactively.
                 force_authorized = force_requested is not None and force_requested()
                 self._stop(force=True)
@@ -384,6 +435,8 @@ class PersistentJSONLRunner:
                         # Closing stdin can flush buffered bytes into an exited child.
                         pass
         code = self.process.poll()
+        if interrupted is not None:
+            raise interrupted
         if code is None:
             raise WorkerDeadlineExceeded("Worker process termination was not confirmed")
         if code != 0:
@@ -392,12 +445,15 @@ class PersistentJSONLRunner:
             if (
                 terminating
                 and os.name == "posix"
-                and (code == -signal.SIGTERM or (force_authorized and code == -signal.SIGKILL))
+                and (
+                    (term_sent and code == -signal.SIGTERM)
+                    or (force_authorized and code == -signal.SIGKILL)
+                )
             ):
                 return
             raise RuntimeError(f"Worker exited with status {code} during shutdown")
 
-    def _stop(self, *, force: bool) -> None:
+    def _stop(self, *, force: bool) -> bool:
         try:
             if os.name == "posix":
                 os.killpg(self.process.pid, signal.SIGKILL if force else signal.SIGTERM)
@@ -406,7 +462,8 @@ class PersistentJSONLRunner:
             else:
                 self.process.terminate()
         except ProcessLookupError:
-            pass
+            return False
+        return True
 
     def __enter__(self) -> "PersistentJSONLRunner":
         return self

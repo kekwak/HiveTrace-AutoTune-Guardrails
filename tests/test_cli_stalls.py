@@ -44,7 +44,8 @@ def test_post_kill_interrupt_cannot_hide_failed_close():
 
     runner = PersistentJSONLRunner.__new__(PersistentJSONLRunner)
     runner.closed = False
-    runner.process = Mock(stdin=None, stdout=None, stderr=None)
+    runner._response_received = True
+    runner.process = Mock(stdin=Mock(), stdout=None, stderr=None)
     runner.process.poll.side_effect = [None, -signal.SIGKILL, -signal.SIGKILL]
     runner.process.wait.side_effect = [subprocess.TimeoutExpired("worker", 1), -signal.SIGKILL]
     runner._stop = Mock()
@@ -53,8 +54,60 @@ def test_post_kill_interrupt_cannot_hide_failed_close():
     interrupt = threading.Event()
     runner.on_exit = interrupt.set
     with pytest.raises(RuntimeError, match="during shutdown"):
-        runner.close(force_requested=interrupt.is_set)
+        runner.close(deadline=time.monotonic(), force_requested=interrupt.is_set)
     assert interrupt.is_set()
+    assert runner._stop.call_args_list[0].kwargs == {"force": True}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal status")
+def test_worker_killed_by_unexpected_term_after_eof_is_not_success():
+    from guardrail_tuner.jsonl_process import PersistentJSONLRunner
+
+    script = """
+import os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+input()
+print('{}', flush=True)
+sys.stdin.read()
+os.kill(os.getpid(), signal.SIGTERM)
+"""
+    runner = PersistentJSONLRunner([sys.executable, "-u", "-c", script], 5)
+    with pytest.raises(RuntimeError, match="during shutdown"), runner:
+        assert runner.run({"operation": "predict"}) == {}
+    assert runner.process.returncode == -signal.SIGTERM
+    with pytest.raises(ValueError, match="closed"):
+        runner.run({"operation": "predict"})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal status")
+def test_interrupt_during_worker_shutdown_reaps_child_before_propagating(monkeypatch):
+    from guardrail_tuner.jsonl_process import PersistentJSONLRunner
+
+    script = """
+import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+input()
+print('{}', flush=True)
+time.sleep(30)
+"""
+    runner = PersistentJSONLRunner([sys.executable, "-u", "-c", script], 5)
+    wait = runner.process.wait
+    try:
+        assert runner.run({"operation": "predict"}) == {}
+
+        def interrupt_once(*, timeout):
+            monkeypatch.setattr(runner.process, "wait", wait)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(runner.process, "wait", interrupt_once)
+        with pytest.raises(KeyboardInterrupt):
+            runner.close()
+        assert runner.process.returncode == -signal.SIGKILL
+        assert not runner.thread.is_alive()
+    finally:
+        if runner.process.poll() is None:
+            runner.process.kill()
+            wait(timeout=5)
 
 
 def test_runner_start_failure_survives_cleanup_failure(monkeypatch):
