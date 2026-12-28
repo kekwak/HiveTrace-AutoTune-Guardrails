@@ -79,7 +79,7 @@ def rules_module():
 
 @contextmanager
 def _flex_compile_scope():
-    """Keep Transformers' native block mask traceable under fullgraph."""
+    """Keep the native FlexAttention mask and score subgraphs compilable."""
     from torch._dynamo import callback_handler, config
     from torch._dynamo.callback import CallbackTrigger
 
@@ -93,7 +93,11 @@ def _flex_compile_scope():
             if get_ident() == owner and event.callback_trigger == CallbackTrigger.DYNAMO:
                 trace.enter_context(
                     config.patch(
-                        ignore_logging_functions=config.ignore_logging_functions | {warnings.warn}
+                        ignore_logging_functions=config.ignore_logging_functions | {warnings.warn},
+                        # With dynamic shapes, Dynamo otherwise lifts Gemma's softcap
+                        # into a tensor. Inductor cannot lower the resulting scalar
+                        # read inside score_mod. Keep sequence dimensions symbolic.
+                        specialize_float=True,
                     )
                 )
 

@@ -81,8 +81,12 @@ class Runtime:
 
     def close(self):
         record("close")
-        if os.environ["GT_PROCESS_MODE"] == "child_slow_close":
-            time.sleep(2)
+        if os.environ["GT_PROCESS_MODE"] == "child_ignores_term":
+            # A fully unresponsive worker neither exits on EOF nor handles TERM.
+            while True:
+                time.sleep(1)
+        if os.environ["GT_PROCESS_MODE"] in ("child_slow_close", "load_failure_slow_close"):
+            time.sleep(3 if os.environ["GT_PROCESS_MODE"] == "load_failure_slow_close" else 2)
             record("cleanup_done")
 
 def load(config):
@@ -209,6 +213,8 @@ class Adapter:
 
     def set_graph_policy(self, policy):
         self.graph_policy = policy
+        if os.environ["GT_PROCESS_MODE"] == "load_failure_slow_close":
+            raise NotImplementedError("private load detail")
         if os.environ["GT_PROCESS_MODE"] == "load_slow_close_error":
             time.sleep(7)
 
@@ -250,6 +256,16 @@ def diagnostic(typ, error, tb):
 
 sys.excepthook = diagnostic
 config = json.loads(Path(sys.argv[sys.argv.index("--config") + 1]).read_text())
+if os.environ["GT_PROCESS_MODE"] in ("load_early_eof", "load_open_stderr"):
+    sys.stdin.readline()
+    record("load")
+    os.close(1)
+    time.sleep(0.2)
+    if os.environ["GT_PROCESS_MODE"] == "load_open_stderr":
+        diagnostic(None, NotImplementedError("private startup detail"), None)
+        time.sleep(5)
+        sys.exit(1)
+    raise NotImplementedError("private startup detail")
 module("cli_integration").infer_session(config, sys.stdin, sys.stdout, root)
 """
         )
@@ -471,7 +487,7 @@ def _serve(
         ("child_close_error", "fail", 10, 10, "unsupported_backend", "NotImplementedError"),
         ("child_close_error", "slow", 1, 10, "timeout", "UnknownError"),
         ("child_close_error", "slow", 10, 1, "stall_timeout", "StallTimeout"),
-        ("child_slow_close", "first", 10, 10, "runtime_failure", "RuntimeError"),
+        ("child_slow_close", "first", 10, 10, None, None),
         ("child_slow_close", "fail", 10, 10, "unsupported_backend", "NotImplementedError"),
         ("child_slow_close", "slow", 1, 10, "timeout", "UnknownError"),
         ("child_ignores_term", "first", 10, 10, "runtime_failure", "RuntimeError"),
@@ -549,10 +565,11 @@ def test_run_checks_child_close_and_preserves_primary_failure(
                 [] if mode == "load_slow_close_error" else [[text]]
             )
             assert sum(e["kind"] == "load" for e in events) == 1
-            if mode != "child_ignores_term":
-                assert sum(e["kind"] == "close" for e in events) == 1
+            assert sum(e["kind"] == "close" for e in events) == 1
             if mode == "child_slow_close":
-                assert not any(e["kind"] == "cleanup_done" for e in events)
+                # A valid failure response also allows cleanup; a timeout does not.
+                expected_cleanups = 0 if code == "timeout" else 1
+                assert sum(e["kind"] == "cleanup_done" for e in events) == expected_cleanups
             for event in events:
                 if event["kind"] == "staged":
                     assert not Path(event["directory"]).exists()
@@ -806,7 +823,19 @@ def test_sigint_after_http_success_reports_cleanup_failure(tmp_path, mode, error
         assert "Exception in thread" not in log
 
 
-@pytest.mark.parametrize("mode", ["child_close_error", "child_slow_close", "child_ignores_term"])
+def test_sigint_waits_for_slow_adapter_cleanup_after_http_200(tmp_path):
+    with _serve(tmp_path, mode="child_slow_close", native_session=True) as server:
+        server.wait_for(server.ready)
+        assert server.request("/infer", ["first"])[0] == 200
+        deadline = time.monotonic() + 10
+        server.process.send_signal(signal.SIGINT)
+        assert server.process.wait(timeout=10) == 0
+        server.assert_children_stopped(deadline)
+        assert sum(e["kind"] == "cleanup_done" for e in server.events()) == 1
+        assert "Worker shutdown failed" not in (tmp_path / "serve.log").read_text()
+
+
+@pytest.mark.parametrize("mode", ["child_close_error", "child_ignores_term"])
 def test_sigint_detects_failed_adapter_close_in_child_after_http_200(tmp_path, mode):
     with _serve(tmp_path, mode=mode, native_session=True) as server:
         server.wait_for(server.ready)
@@ -816,8 +845,7 @@ def test_sigint_detects_failed_adapter_close_in_child_after_http_200(tmp_path, m
         server.wait_failed_exit(deadline)
         assert server.process.returncode == 1
         server.assert_children_stopped(deadline)
-        if mode != "child_ignores_term":
-            assert any(e["kind"] == "close" for e in server.events())
+        assert any(e["kind"] == "close" for e in server.events())
         assert "Worker shutdown failed: RuntimeError" in (tmp_path / "serve.log").read_text()
 
 
@@ -974,6 +1002,33 @@ def test_real_session_reports_hung_stage_then_drains_queue_without_progress(tmp_
         server.assert_children_stopped(time.monotonic() + 2)
 
 
+@pytest.mark.parametrize("mode", ["load_early_eof", "load_open_stderr"])
+def test_load_eof_preserves_delayed_worker_diagnostic(tmp_path, mode):
+    with _serve(tmp_path, mode=mode, native_session=True, load_timeout=1) as server:
+        deadline = time.monotonic() + 8
+        server.wait_failed_exit(deadline)
+        server.assert_single_load()
+        server.assert_children_stopped(deadline)
+        assert [r.get("code") for r in server.diagnostics()] == ["unsupported_backend"]
+        assert "private startup detail" not in (tmp_path / "serve.log").read_text()
+
+
+def test_failed_load_reports_original_error_before_slow_cleanup(tmp_path):
+    with _serve(
+        tmp_path, mode="load_failure_slow_close", native_session=True, load_timeout=2
+    ) as server:
+        deadline = time.monotonic() + 10
+        server.wait_failed_exit(deadline)
+        server.assert_single_load()
+        server.assert_children_stopped(deadline)
+        assert [r.get("code") for r in server.diagnostics()] == ["unsupported_backend"]
+        assert "private load detail" not in (tmp_path / "serve.log").read_text()
+        events = server.events()
+        assert sum(e["kind"] == "cleanup_done" for e in events) == 1
+        staged = next(e for e in events if e["kind"] == "staged")
+        assert not Path(staged["directory"]).exists()
+
+
 def test_startup_timeout_exits_with_undrained_stderr(tmp_path):
     with (
         _full_pipe() as stderr,
@@ -1077,8 +1132,9 @@ def test_runner_close_uses_one_deadline_and_rejects_unconfirmed_exit(monkeypatch
 
     runner = jsonl_process.PersistentJSONLRunner.__new__(jsonl_process.PersistentJSONLRunner)
     runner.closed = False
+    runner._response_received = True
     runner.process = SimpleNamespace(
-        poll=lambda: None, wait=wait, stdin=None, stdout=None, stderr=None
+        poll=lambda: None, wait=wait, stdin=Mock(), stdout=None, stderr=None
     )
     runner.thread = SimpleNamespace(ident=1, join=join, is_alive=lambda: False)
     runner.stderr_thread = SimpleNamespace(ident=2, join=join, is_alive=lambda: False)
@@ -1092,7 +1148,6 @@ def test_runner_close_uses_one_deadline_and_rejects_unconfirmed_exit(monkeypatch
     assert joins == [0, 0]
     assert clock[0] == 10.5
     assert [call.kwargs for call in runner._stop.call_args_list] == [
-        {"force": False},
         {"force": True},
         {"force": True},
     ]

@@ -497,15 +497,18 @@ def test_flex_compile_scope_restores_callbacks_and_options_on_failure():
 
     starts = list(callback_handler.start_callbacks)
     ends = list(callback_handler.end_callbacks)
-    with config.patch(ignore_logging_functions={print}):
+    with config.patch(ignore_logging_functions={print}, specialize_float=False):
         with pytest.raises(RuntimeError, match="trace failed"), team_rules._flex_compile_scope():
             assert config.ignore_logging_functions == {print}
             with callback_handler.install_callbacks(CallbackTrigger.CUDAGRAPH_RECORDING, "test"):
                 assert config.ignore_logging_functions == {print}
+                assert not config.specialize_float
             with callback_handler.install_callbacks(CallbackTrigger.DYNAMO, "test"):
                 assert config.ignore_logging_functions == {print, warnings.warn}
+                assert config.specialize_float
                 raise RuntimeError("trace failed")
         assert config.ignore_logging_functions == {print}
+        assert not config.specialize_float
     assert callback_handler.start_callbacks == starts
     assert callback_handler.end_callbacks == ends
 
@@ -544,9 +547,32 @@ def tiny_gemma(monkeypatch):
 
 
 @pytest.mark.parametrize("rules", [["c6", "u4"], ["c3", "c6", "u4"]])
-def test_compiled_flex_native_masks_and_replay(tiny_gemma, rules):
+def test_compiled_flex_native_masks_and_replay(tiny_gemma, rules, monkeypatch):
     import torch
     from test_u1_v4_adapters import NativeCPU
+    from torch._dynamo.backends import debugging, registry
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._inductor.compile_fx import select_decomp_table
+
+    softcap = 41.5
+    for layer in tiny_gemma.model.layers:
+        layer.self_attn.attn_logit_softcapping = softcap
+
+    # Inspect the subgraphs passed to Inductor, before the GPU-only lowering.
+    scores = []
+
+    def inspect_flex(graph, inputs):
+        for node in graph.graph.nodes:
+            if node.target is torch.ops.higher_order.flex_attention:
+                assert isinstance(node.args[0].meta["val"].shape[2], torch.SymInt)
+                scores.append(graph.get_submodule(node.args[3].target))
+        return debugging.boxed_nop(graph, inputs)
+
+    backend = aot_autograd(fw_compiler=inspect_flex, decompositions=select_decomp_table())
+    lookup = registry.lookup_backend
+    monkeypatch.setattr(
+        registry, "lookup_backend", lambda name: backend if name == "inductor" else lookup(name)
+    )
 
     fixture = NativeCPU()
     fixture.setUp()
@@ -554,18 +580,30 @@ def test_compiled_flex_native_masks_and_replay(tiny_gemma, rules):
         native = fixture.adapter("shield")
         native.model = native.target = tiny_gemma
         single = ["The public library opens every morning ."]
+        shorter = ["The library opens ."]
         multi = [*single, "library"]
-        expected = [native.request_batch(group) for group in (single, multi)]
+        expected = [native.request_batch(group) for group in (single, multi, shorter)]
         variant = deepcopy(native.spec)
         variant["execution"]["rules"] = rules
         wrapped = RuleAdapter(native, variant, rules)
         fixture.addCleanup(wrapped.close)
-        wrapped.prepare_batch_backend([single, multi])
+        wrapped.prepare_batch_backend([single, multi, shorter])
+        assert len(scores) >= tiny_gemma.config.num_hidden_layers
+        value, index = torch.tensor(100.0), torch.tensor(0, dtype=torch.int32)
+        for score in scores:
+            assert all(
+                node.target != torch.ops.aten._local_scalar_dense.default
+                for node in score.graph.nodes
+            )
+            torch.testing.assert_close(
+                score(value, index, index, index, index), softcap * torch.tanh(value / softcap)
+            )
         count = wrapped.compile_count
         assert count > 0
         for group, reference in (
             (single, expected[0]),
             (multi, expected[1]),
+            (shorter, expected[2]),
             (single, expected[0]),
         ):
             actual = wrapped.verify_batch(group, [native.index(row) for row in group])

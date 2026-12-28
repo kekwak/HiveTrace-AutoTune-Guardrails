@@ -669,6 +669,7 @@ class NativeInference:
         self.temp = tempfile.TemporaryDirectory(prefix="u1-inference-", dir="/tmp")
         self.runner: PersistentJSONLRunner | None = None
         self.diagnostics: list[dict[str, Any]] = []
+        supervised = False
         try:
             path = Path(self.temp.name) / "execution.json"
             write_document(path, config)
@@ -693,6 +694,7 @@ class NativeInference:
             )
             if control is not None:
                 control.attach(self.runner)
+                supervised = True
             ready = self.runner.run({"operation": "load"})
             if ready.get("status") != "ready":
                 raise module("cli_events").NativeFailure(ready.get("diagnostic", {}))
@@ -701,13 +703,20 @@ class NativeInference:
             # The HTTP supervisor must be notified before transport cleanup.
             raise
         except BaseException as error:
-            try:
-                self.close()
-            except Exception:
-                pass
-            if self.diagnostics and not isinstance(
-                error, (module("cli_events").NativeFailure, progress.StallTimeout)
-            ):
+            # After attach, serve owns cleanup under its shutdown deadline, not the load deadline.
+            if not supervised:
+                try:
+                    self.close()
+                except Exception:
+                    pass
+            if isinstance(error, (module("cli_events").NativeFailure, progress.StallTimeout)):
+                raise
+            if supervised and isinstance(error, ValueError):
+                # The worker can close its JSONL pipe before reporting a startup
+                # exception on stderr. Only drain within the original load budget.
+                assert control is not None and self.runner is not None
+                self.runner.wait_for_startup_diagnostic(control.deadline)
+            if self.diagnostics:
                 raise self.worker_failure(error) from error
             raise
 
